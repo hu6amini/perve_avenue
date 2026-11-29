@@ -333,9 +333,6 @@ function getGroupClass(user) {
             const liClass = li.className || '';
             if (shouldSkipMenuItem({ href: href, className: className, liClass: liClass })) continue;
 
-            const href = a.getAttribute('href') || '';
-            if (shouldSkipMenuHref(href)) continue;
-
             const submenu = li.querySelector(':scope > ul');
 
             // ── FIX: ONLY DECLARE em ONCE ──
