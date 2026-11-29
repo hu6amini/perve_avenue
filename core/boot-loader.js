@@ -1,4 +1,7 @@
-/* Optimised Boot Loader – v8 (ordered release)
+/* Optimised Boot Loader – v8.1 (ordered release, attributes preserved)
+ *
+ * v8.1: released scripts keep all attributes of the trapped element
+ *       (crossorigin, integrity, nonce, id, data-*), see cloneScriptAttributes.
  *
  * Key change vs. v7:
  *   - Released scripts now use `async = false` instead of `defer = true`.
@@ -105,6 +108,19 @@
     if (src.includes(config.perveAvenueCDN)) return true;
     const fileName = getFileName(src);
     return config.neverTrap.some((item) => fileName.includes(item) || src.includes(item));
+  };
+
+  // Carry every attribute of the trapped element over to its replacement
+  // (crossorigin, integrity, nonce, id, referrerpolicy, data-*). Without this
+  // e.g. Cloudflare's analytics beacon loses its data-cf-beacon config and
+  // scripts that read their own id/dataset break. Only what the trapper itself
+  // added (type / data-original) and the loading-mode flags are left behind.
+  const cloneScriptAttributes = (from, to) => {
+    const skip = { type: 1, src: 1, "data-original": 1, async: 1, defer: 1 };
+    Array.prototype.forEach.call(from.attributes, (attr) => {
+      if (skip[attr.name]) return;
+      try { to.setAttribute(attr.name, attr.value); } catch (e) { /* ignore */ }
+    });
   };
 
   const shouldSkipRelease = (src) =>
@@ -417,6 +433,7 @@
         if (src.includes("media-optimizer.js") && !src.includes(".min.js")) {
           const minSrc = src.replace(/media-optimizer\.js$/, "media-optimizer.min.js");
           const newScript = document.createElement("script");
+          cloneScriptAttributes(oldScript, newScript);
           newScript.src = minSrc;
           newScript.type = "module";
           oldScript.parentNode.replaceChild(newScript, oldScript);
@@ -427,6 +444,7 @@
         if (src.includes("event-bus.js") && !src.includes(".min.js")) {
           const minSrc = src.replace(/event-bus\.js$/, "event-bus.min.js");
           const newScript = document.createElement("script");
+          cloneScriptAttributes(oldScript, newScript);
           newScript.src = minSrc;
           newScript.async = false;
           oldScript.parentNode.replaceChild(newScript, oldScript);
@@ -438,6 +456,7 @@
         // This is the equivalent of defer for a dynamically-inserted
         // classic script. Setting .defer here would be a no-op.
         const newScript = document.createElement("script");
+        cloneScriptAttributes(oldScript, newScript);
         newScript.src = src;
         newScript.async = false;
         oldScript.parentNode.replaceChild(newScript, oldScript);
