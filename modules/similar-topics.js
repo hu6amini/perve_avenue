@@ -3,19 +3,20 @@
  *
  * Scans the current topic's section via /api.php?f=<sectionId>, ranks
  * candidate topics using title/description token overlap, section-level
- * token rarity (IDF), and adjacent-token phrase bonuses, then renders up
- * to `limit` matches as compact .latest-post-card rows inside a modern
- * section header.
+ * token rarity (IDF), and adjacent-token phrase bonuses, and fills any
+ * remaining slots up to `limit` with random threads from the same
+ * section (reserving the empty state only when no other topics exist in
+ * the section or a fetch error occurs)[cite: 7].
  *
  * Starter avatars are resolved through /api.php?mid=<starterId>, so
  * every card gets the same mini-avatar + group-class border the rest
- * of the theme uses. Expansion previews reuse .modern-quote.
+ * of the theme uses. Expansion previews reuse .modern-quote[cite: 7].
  *
  * Read-only, per-page-load operation — no forumObserver registration,
- * no re-runs.
+ * no re-runs[cite: 7].
  *
  * Registered with ForumEnhancer via registerModule(), not via the
- * observer.
+ * observer[cite: 7].
  */
 var SimilarTopicsModule = (function () {
     'use strict';
@@ -152,6 +153,17 @@ var SimilarTopicsModule = (function () {
                 "'": '&#39;'
             }[c];
         });
+    }
+
+    function shuffleCopy(list) {
+        var arr = list.slice();
+        for (var i = arr.length - 1; i > 0; i--) {
+            var j = Math.floor(Math.random() * (i + 1));
+            var tmp = arr[i];
+            arr[i] = arr[j];
+            arr[j] = tmp;
+        }
+        return arr;
     }
 
     /* ================================================================
@@ -403,7 +415,6 @@ var SimilarTopicsModule = (function () {
     function getTokenIdf(token) {
         if (corpusDocCount <= 1) return 1;
         var df = docFreq[token] || 1;
-        // Smooth IDF in [0.35, ~2.0+]: very common section words carry less weight
         return 0.35 + Math.log(1 + corpusDocCount / df);
     }
 
@@ -424,6 +435,8 @@ var SimilarTopicsModule = (function () {
     }
 
     function scoreCandidate(thread) {
+        if (!queryTokens.length) return null;
+
         var titleTokens = tokenize(decodeHtmlEntities(thread.title || ''));
         var descTokens  = tokenize(decodeHtmlEntities(thread.desc  || ''));
 
@@ -461,6 +474,32 @@ var SimilarTopicsModule = (function () {
         };
     }
 
+    function selectThreadsWithFallback(scoredCandidates) {
+        var picked = [];
+        var pickedIds = {};
+
+        scoredCandidates.sort(function (a, b) { return b.score - a.score; });
+
+        for (var i = 0; i < scoredCandidates.length && picked.length < CONFIG.limit; i++) {
+            var t = scoredCandidates[i].thread;
+            if (!t || !t.id || pickedIds[t.id]) continue;
+            pickedIds[t.id] = true;
+            picked.push(t);
+        }
+
+        if (picked.length < CONFIG.limit && rawCandidates.length > 0) {
+            var shuffled = shuffleCopy(rawCandidates);
+            for (var j = 0; j < shuffled.length && picked.length < CONFIG.limit; j++) {
+                var fallbackThread = shuffled[j];
+                if (!fallbackThread || !fallbackThread.id || pickedIds[fallbackThread.id]) continue;
+                pickedIds[fallbackThread.id] = true;
+                picked.push(fallbackThread);
+            }
+        }
+
+        return picked;
+    }
+
     /* ================================================================
        FETCH
        ================================================================ */
@@ -482,7 +521,7 @@ var SimilarTopicsModule = (function () {
             : (data.threads || []);
         for (var i = 0; i < threads.length; i++) {
             var t = threads[i];
-            if (!t || seen[t.id]) continue;
+            if (!t || !t.id || seen[t.id]) continue;
             seen[t.id] = true;
             recordCorpusThread(t);
             rawCandidates.push(t);
@@ -528,14 +567,13 @@ var SimilarTopicsModule = (function () {
         var sectionAtStart = sectionId;
 
         collect(function (threadsSeen) {
-            var scored = [];
-            for (var i = 0; i < rawCandidates.length; i++) {
-                var item = scoreCandidate(rawCandidates[i]);
-                if (item) scored.push(item);
-            }
-
-            if (scored.length > 0) {
-                finish(scored);
+            if (rawCandidates.length > 0) {
+                var scored = [];
+                for (var i = 0; i < rawCandidates.length; i++) {
+                    var item = scoreCandidate(rawCandidates[i]);
+                    if (item) scored.push(item);
+                }
+                finish(selectThreadsWithFallback(scored));
                 return;
             }
 
@@ -580,13 +618,11 @@ var SimilarTopicsModule = (function () {
         });
     }
 
-    async function finish(scoredCandidates) {
-        if (!scoredCandidates || scoredCandidates.length === 0) {
+    async function finish(threads) {
+        if (!threads || threads.length === 0) {
             renderEmpty(hadError);
             return;
         }
-        scoredCandidates.sort(function (a, b) { return b.score - a.score; });
-        var threads = scoredCandidates.slice(0, CONFIG.limit).map(function (e) { return e.thread; });
 
         await prefetchStarterUsers(threads);
 
@@ -979,7 +1015,6 @@ var SimilarTopicsModule = (function () {
         domain    = document.domain;
 
         queryTokens = tokenize(ctx.title);
-        if (!queryTokens.length) return Promise.resolve();
 
         effectiveMinHits = (queryTokens.length > CONFIG.minHits)
             ? CONFIG.minHits
