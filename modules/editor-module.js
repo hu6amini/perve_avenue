@@ -14,6 +14,7 @@ var EditorModule = (function (Utils, EventBus) {
     var _observerIds = [];
     var _mentionSearchAbort = null;
     var _quoteQueue = Promise.resolve();
+    var _tiptapDepsPromise = null;
 
     var CONFIG = {
         OG_FETCH_TIMEOUT: 8000,
@@ -1873,52 +1874,68 @@ function transformLegacyEmbedLinks(html) {
         ':)':'1f642',':(':'1f61e','<3':'2764','(y)':'1f44d',"B-)":'1f60e','-_-':'1f611'
     };
 
-    async function loadTipTapDeps() {
-        const core = await import('https://esm.sh/@tiptap/core@2.5.2');
-        const Editor = core.Editor || (core.default && core.default.Editor);
-        const Node = core.Node || (core.default && core.default.Node);
-        const Mark = core.Mark || (core.default && core.default.Mark);
-        const Extension = core.Extension || (core.default && core.default.Extension);
-        const InputRule = core.InputRule || (core.default && core.default.InputRule);
-        if (!Editor || !Node || !Mark || !Extension || !InputRule) throw new Error('TipTap core missing');
+    // Loaded once and shared by every editor (reply, full, fast edit, quote).
+    // The imports are independent, so they are requested together instead of one
+    // after another — the old sequential awaits made the editor wait for ~15
+    // network round trips back to back.
+    function loadTipTapDeps() {
+        if (_tiptapDepsPromise) return _tiptapDepsPromise;
+        _tiptapDepsPromise = (async function () {
+            const [
+                core, pmState, pmView, sk, ph, ul, im, lk, mn, cbl, lh, ccl, typo, bq
+            ] = await Promise.all([
+                import('https://esm.sh/@tiptap/core@2.5.2'),
+                import('https://esm.sh/prosemirror-state@1.4.3'),
+                import('https://esm.sh/prosemirror-view@1.33.0'),
+                import('https://esm.sh/@tiptap/starter-kit@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-placeholder@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-underline@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-image@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-link@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-mention@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-code-block-lowlight@2.5.2'),
+                import('https://esm.sh/lowlight@3'),
+                import('https://esm.sh/@tiptap/extension-character-count@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-typography@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-blockquote@2.5.2')
+            ]);
 
-        const { Plugin, PluginKey, TextSelection, NodeSelection } = await import('https://esm.sh/prosemirror-state@1.4.3');
-        const { Decoration, DecorationSet } = await import('https://esm.sh/prosemirror-view@1.33.0');
+            const Editor = core.Editor || (core.default && core.default.Editor);
+            const Node = core.Node || (core.default && core.default.Node);
+            const Mark = core.Mark || (core.default && core.default.Mark);
+            const Extension = core.Extension || (core.default && core.default.Extension);
+            const InputRule = core.InputRule || (core.default && core.default.InputRule);
+            if (!Editor || !Node || !Mark || !Extension || !InputRule) throw new Error('TipTap core missing');
 
-        const sk = await import('https://esm.sh/@tiptap/starter-kit@2.5.2');
-        const ph = await import('https://esm.sh/@tiptap/extension-placeholder@2.5.2');
-        const ul = await import('https://esm.sh/@tiptap/extension-underline@2.5.2');
-        const im = await import('https://esm.sh/@tiptap/extension-image@2.5.2');
-        const lk = await import('https://esm.sh/@tiptap/extension-link@2.5.2');
-        const mn = await import('https://esm.sh/@tiptap/extension-mention@2.5.2');
-        const cbl = await import('https://esm.sh/@tiptap/extension-code-block-lowlight@2.5.2');
-        const lh = await import('https://esm.sh/lowlight@3');
-        const ccl = await import('https://esm.sh/@tiptap/extension-character-count@2.5.2');
-        const typo = await import('https://esm.sh/@tiptap/extension-typography@2.5.2');
-        const bq = await import('https://esm.sh/@tiptap/extension-blockquote@2.5.2');
+            const { Plugin, PluginKey, TextSelection, NodeSelection } = pmState;
+            const { Decoration, DecorationSet } = pmView;
 
-        const BlockquoteClass = bq.Blockquote
-            || (bq.default && bq.default.Blockquote)
-            || bq.default
-            || bq;
+            const BlockquoteClass = bq.Blockquote
+                || (bq.default && bq.default.Blockquote)
+                || bq.default
+                || bq;
 
-        return {
-            Editor, Node, Mark, Extension, InputRule,
-            Plugin, PluginKey, TextSelection, NodeSelection,
-            Decoration, DecorationSet,
-            StarterKit: sk.StarterKit || (sk.default && sk.default.StarterKit),
-            Placeholder: ph.Placeholder || (ph.default && ph.default.Placeholder),
-            Underline: ul.Underline || (ul.default && ul.default.Underline),
-            BaseImage: im.Image || (im.default && im.default.Image),
-            Link: lk.Link || (lk.default && lk.default.Link),
-            Mention: mn.Mention || (mn.default && mn.default.Mention),
-            CodeBlockLowlight: cbl.CodeBlockLowlight || (cbl.default && cbl.default.CodeBlockLowlight),
-            createLowlight: lh.createLowlight,
-            common: lh.common,
-            CharacterCount: ccl.CharacterCount || (ccl.default && ccl.default.CharacterCount),
-            Typography: typo.Typography || (typo.default && typo.default.Typography),
-            Blockquote: BlockquoteClass
-        };
+            return {
+                Editor, Node, Mark, Extension, InputRule,
+                Plugin, PluginKey, TextSelection, NodeSelection,
+                Decoration, DecorationSet,
+                StarterKit: sk.StarterKit || (sk.default && sk.default.StarterKit),
+                Placeholder: ph.Placeholder || (ph.default && ph.default.Placeholder),
+                Underline: ul.Underline || (ul.default && ul.default.Underline),
+                BaseImage: im.Image || (im.default && im.default.Image),
+                Link: lk.Link || (lk.default && lk.default.Link),
+                Mention: mn.Mention || (mn.default && mn.default.Mention),
+                CodeBlockLowlight: cbl.CodeBlockLowlight || (cbl.default && cbl.default.CodeBlockLowlight),
+                createLowlight: lh.createLowlight,
+                common: lh.common,
+                CharacterCount: ccl.CharacterCount || (ccl.default && ccl.default.CharacterCount),
+                Typography: typo.Typography || (typo.default && typo.default.Typography),
+                Blockquote: BlockquoteClass
+            };
+        })();
+        // A failed load must not be cached forever — let the next editor retry.
+        _tiptapDepsPromise.catch(function () { _tiptapDepsPromise = null; });
+        return _tiptapDepsPromise;
     }
 
    // ─────────────────────────────────────────────────────────────────────────
@@ -2751,6 +2768,38 @@ function buildPollBuilder(legacyForm) {
 
         async function buildEditorInto(host, opts) {
         var editorRef = { current: null };
+
+        // ── Legacy-textarea sync ─────────────────────────────────────────
+        // Converting the whole document to legacy markup (and writing it to the
+        // textarea / localStorage draft) on every keystroke is O(post length),
+        // which makes long posts feel sluggish. Do it once the typing pauses,
+        // and flush immediately whenever the page could go away or the form is
+        // submitted, so the forum's own draft (localStorage 't<id>') never loses
+        // text.
+        var _syncTimer = null;
+        var _baselineHtml = null;   // doc at creation time, for the unsaved-changes check
+        function syncToLegacyNow() {
+            if (_syncTimer) { clearTimeout(_syncTimer); _syncTimer = null; }
+            var ed = editorRef.current;
+            if (!ed || ed.isDestroyed) return;
+            var html = ed.getHTML();
+            var legacy = editorContentIsEmpty(html) ? '' : htmlToLegacy(html);
+            if (opts.onSync) opts.onSync(legacy);
+        }
+        function scheduleSync() {
+            if (_syncTimer) clearTimeout(_syncTimer);
+            _syncTimer = setTimeout(syncToLegacyNow, 300);
+        }
+        function isDirty() {
+            var ed = editorRef.current;
+            if (!ed || ed.isDestroyed) return false;
+            var html = ed.getHTML();
+            return !editorContentIsEmpty(html) && html !== _baselineHtml;
+        }
+        addGlobalListener(window, 'pagehide', syncToLegacyNow);
+        addGlobalListener(document, 'visibilitychange', function () {
+            if (document.visibilityState === 'hidden') syncToLegacyNow();
+        });
 
         // ── Sticky Docked Editor Logic ──────────────────────────────────────
         if (opts.mode === 'reply' || opts.mode === 'full') {
@@ -4902,9 +4951,7 @@ function buildPollBuilder(legacyForm) {
                 editor.commands.focus('end');
             },
             onUpdate: function ({ editor }) {
-                var html = editor.getHTML();
-                var legacy = editorContentIsEmpty(html) ? '' : htmlToLegacy(html);
-                if (opts.onSync) opts.onSync(legacy);
+                scheduleSync();
                 updateSendState();
                 scheduleLivePreviewRefresh();
                 if (opts.metaSection && typeof opts.metaSection.onEditorUpdate === 'function') {
@@ -4914,6 +4961,7 @@ function buildPollBuilder(legacyForm) {
         });
 
         editorRef.current = editor;
+        _baselineHtml = editor.getHTML();
 
         if (opts.metaSection) {
             if (typeof opts.metaSection.attachEditor === 'function') {
@@ -5369,19 +5417,60 @@ function buildPollBuilder(legacyForm) {
         submitBtn.onclick = function (e) {
             e.preventDefault();
             if (!editorRef.current) return;
+            if (submitBtn.hasAttribute('data-saving')) return;          // already posting
             if (editorContentIsEmpty(editorRef.current.getHTML())) return;
-            var legacy = htmlToLegacy(editorRef.current.getHTML());
-            if (opts.onSync) opts.onSync(legacy);
+            syncToLegacyNow();                                           // flush the debounced sync
             var sig = document.getElementById('enablesig');
             var trk = document.getElementById('track_topic');
             if (sig) sig.checked = true;
             if (trk) trk.checked = true;
-            if (opts.onSubmit) opts.onSubmit();
+
+            // Fast edit saves over fetch and manages its own "Saving…" state
+            // (and restores its own label), so it keeps its original flow.
+            if (opts.mode === 'fastedit') {
+                if (opts.onSubmit) opts.onSubmit();
+                return;
+            }
+
+            // Posting state: the native submit navigates away, so without this a
+            // double click (or Ctrl+Enter twice) can send the post twice.
+            var originalLabel = submitBtn.innerHTML;
+            function restoreSubmit() {
+                submitBtn.removeAttribute('data-saving');
+                submitBtn.removeAttribute('aria-busy');
+                submitBtn.innerHTML = originalLabel;
+                updateSendState();
+            }
+            submitBtn.setAttribute('data-saving', '1');
+            submitBtn.setAttribute('aria-busy', 'true');
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<i class="fa-regular fa-spinner fa-spin" aria-hidden="true"></i> Posting…';
+
+            var aborted = false;
+            try {
+                if (opts.onSubmit && opts.onSubmit() === false) aborted = true;   // e.g. title validation failed
+            } catch (err) {
+                console.error('[EditorModule] Submit failed:', err);
+                aborted = true;
+            }
+            if (aborted) { restoreSubmit(); return; }
+
+            // If the page is still here shortly after (blocked submit, or restored
+            // from the back/forward cache), give the button back.
+            var restoreTimer = setTimeout(restoreSubmit, 15000);
+            window.addEventListener('pageshow', function onShow(ev) {
+                if (!ev.persisted) return;
+                clearTimeout(restoreTimer);
+                window.removeEventListener('pageshow', onShow);
+                restoreSubmit();
+            });
         };
 
         if (cancelBtn) {
             cancelBtn.onclick = function (e) {
                 e.preventDefault();
+                if (opts.mode === 'full' && isDirty() &&
+                    !window.confirm('Discard your changes?')) return;
                 if (editorRef.current) {
                     editorRef.current.destroy();
                     editorRef.current = null;
@@ -5392,6 +5481,18 @@ function buildPollBuilder(legacyForm) {
 
         updateSendState();
 
+        // Leaving the full composer (new topic / edit opening post / send page)
+        // with unposted changes asks first. Replies and fast edits are covered by
+        // the forum's own draft, so they are not affected.
+        if (opts.mode === 'full') {
+            addGlobalListener(window, 'beforeunload', function (ev) {
+                if (submitBtn && submitBtn.hasAttribute('data-saving')) return;
+                if (!isDirty()) return;
+                ev.preventDefault();
+                ev.returnValue = '';
+            });
+        }
+
         host.__editorInstance = editor;
         host.__editorSync = function () {
             if (editor) {
@@ -5401,6 +5502,7 @@ function buildPollBuilder(legacyForm) {
         };
         
         host.__editorDestroy = function () {
+            if (_syncTimer) { clearTimeout(_syncTimer); _syncTimer = null; }
             if (editor) {
                 try { editor.destroy(); } catch (e) {}
             }
@@ -5597,7 +5699,7 @@ function buildPollBuilder(legacyForm) {
                 onSubmit: function () {
                     // Validate meta fields before submitting
                     if (metaSection && typeof metaSection.validate === 'function') {
-                        if (!metaSection.validate()) return;
+                        if (!metaSection.validate()) return false;
                     }
                     if (metaSection && typeof metaSection.flush === 'function') {
                         metaSection.flush();
