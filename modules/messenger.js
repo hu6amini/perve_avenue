@@ -1188,12 +1188,22 @@ var MessengerModule = (function(Utils, EventBus) {
         }
     }
 
+    var ALLOWED_MSG_BODY_CLASSES = ['code-04', 'code-01', 'code-02'];
+
+    function isAllowedMessengerBody() {
+        var body = document.body;
+        if (!body || body.id !== 'msg') return false;
+        return ALLOWED_MSG_BODY_CLASSES.some(function(cls) {
+            return body.classList.contains(cls);
+        });
+    }
+    
     // ------------------------------------------------------------------------
     // PUBLIC API
     // ------------------------------------------------------------------------
     function initialize() {
         if (isInitialized) return Promise.resolve();
-        if (document.body.id !== 'msg') return Promise.resolve();
+        if (!isAllowedMessengerBody()) return Promise.resolve();
         if (document.getElementById('modern-messenger')) {
             isInitialized = true;
             return Promise.resolve();
