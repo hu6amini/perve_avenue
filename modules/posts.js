@@ -5071,7 +5071,12 @@ async function fetchTopicPage(topicId, st) {
             ? globalThis.ForumApiPrefetch.start(url) : null;
         if (prefetched) data = await prefetched;
         if (!data) {
-            const r = await fetch(url, {
+            // Just posted / edited in this session (e.g. first-post edit on the
+            // send page): the plain URL may still be served stale, so bust it.
+            const dirty = globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.isDirty
+                && globalThis.ForumApiPrefetch.isDirty();
+            const fetchUrl = (dirty && !params.has('_t')) ? url + '&_t=' + Date.now() : url;
+            const r = await fetch(fetchUrl, {
                 credentials: 'same-origin',
                 cache: 'no-store'
             });
