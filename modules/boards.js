@@ -102,12 +102,18 @@ const ForumBoardsModule = (function () {
         if (_forumIndexPromise) return _forumIndexPromise;
         _forumIndexPromise = (async () => {
             try {
-                const r = await fetch('/api.php', {
-                    credentials: 'same-origin',
-                    cache: 'no-store'
-                });
-                if (!r.ok) return null;
-                const data = await r.json();
+                // Join the request media-optimizer / media-dimensions already
+                // started (fresh, no-store); fetch ourselves only if none exists.
+                let data = globalThis.ForumApiPrefetch
+                    ? await globalThis.ForumApiPrefetch.start('/api.php') : null;
+                if (!data) {
+                    const r = await fetch('/api.php', {
+                        credentials: 'same-origin',
+                        cache: 'no-store'
+                    });
+                    if (!r.ok) return null;
+                    data = await r.json();
+                }
                 // Seed the shared cache so top-menu (section filter) and the
                 // media scripts reuse this response instead of refetching.
                 try { if (globalThis.ForumApiCache) globalThis.ForumApiCache.set('/api.php', data); } catch (e) {}
