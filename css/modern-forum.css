@@ -8565,3 +8565,240 @@ body.has-docked-editor {
         animation-duration: 0.01ms !important;
     }
 }
+/* ============================================================
+   TOP MENU — mobile drawer
+   Add after the existing .mfn rules (modern-forum.css or equivalent).
+   Breakpoint must match MOBILE_MQ in top-menu.js (max-width: 900px).
+   ============================================================ */
+
+/* Hamburger — hidden on desktop, shown on mobile */
+.mfn-menu-toggle { display: none; position: relative; }
+.mfn-menu-dot {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--danger-color, #DC2626);
+    box-shadow: 0 0 0 2px var(--mfn-bg, #1F2937);
+    display: none;
+}
+.mfn-menu-toggle.has-badge .mfn-menu-dot { display: block; }
+
+@media (max-width: 900px) {
+    .mfn-menu-toggle { display: inline-flex; }
+
+    /* Everything except theme toggle + hamburger moves into the drawer */
+    .mfn-actions > .mfn-dropdown,
+    .mfn-actions > .mfn-action:not(.mfn-theme-toggle):not(.mfn-menu-toggle) {
+        display: none !important;
+    }
+
+    /* Search lives in the drawer now. Delete these two selectors if you would
+       rather keep the older inline search + toggle on mobile. */
+    .mfn-search-wrap,
+    .mfn-search-toggle { display: none !important; }
+}
+
+/* ------------------------------------------------------------
+   Scrim + drawer
+   ------------------------------------------------------------ */
+html.mfn-drawer-open { overflow: hidden; }
+
+.mfn-scrim[hidden],
+.mfn-drawer[hidden] { display: none !important; }
+
+.mfn-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 1190;
+    background: rgba(0, 0, 0, .55);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+    opacity: 0;
+    transition: opacity .25s var(--mfn-ease, ease);
+}
+.mfn-scrim.is-open { opacity: 1; }
+
+.mfn-drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1200;
+    width: min(88vw, 360px);
+    display: flex;
+    flex-direction: column;
+    background: var(--mfn-bg, #1F2937);
+    color: var(--mfn-fg, #F9FAFB);
+    border-left: 1px solid var(--mfn-border, rgba(255, 255, 255, .1));
+    box-shadow: var(--mfn-shadow, 0 8px 28px rgba(0, 0, 0, .28));
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    overscroll-behavior: contain;
+    transform: translateX(100%);
+    transition: transform .25s var(--mfn-ease, ease);
+}
+.mfn-drawer.is-open { transform: none; }
+
+/* Never show on desktop, even if the class gets stuck */
+@media (min-width: 901px) {
+    .mfn-scrim,
+    .mfn-drawer { display: none !important; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .mfn-scrim,
+    .mfn-drawer { transition: none; }
+}
+
+/* Head */
+.mfn-drawer-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-sm, .618rem);
+    padding: var(--space-md, 1rem);
+    border-bottom: 1px solid var(--mfn-border, rgba(255, 255, 255, .1));
+}
+.mfn-drawer-meta { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.mfn-drawer-name {
+    color: var(--mfn-fg, #F9FAFB);
+    font-weight: 600;
+    text-decoration: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.mfn-drawer-name:hover { text-decoration: underline; }
+.mfn-drawer-sub { font-size: var(--text-xs, .75rem); color: var(--mfn-fg-muted, #97A8A0); }
+.mfn-drawer-close {
+    flex: none;
+    width: 40px;
+    height: 40px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: var(--radius-full, 9999px);
+    background: transparent;
+    color: var(--mfn-fg, #F9FAFB);
+    font-size: 1.1rem;
+    cursor: pointer;
+}
+.mfn-drawer-close:hover { background: var(--hover-color, rgba(255, 255, 255, .05)); }
+.mfn-drawer-close:focus-visible,
+.mfn-drawer .mfn-dd-link:focus-visible,
+.mfn-drawer .mfn-submenu-summary:focus-visible {
+    outline: 2px solid var(--mfn-accent, #10B981);
+    outline-offset: -2px;
+}
+
+/* Search */
+.mfn-drawer-search {
+    position: relative;
+    margin: var(--space-sm, .618rem) var(--space-md, 1rem);
+}
+.mfn-drawer-search > i {
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--mfn-fg-muted, #97A8A0);
+    pointer-events: none;
+}
+.mfn-drawer-search input[type="search"] {
+    width: 100%;
+    height: 42px;
+    padding: 0 12px 0 36px;
+    border-radius: var(--mfn-radius, 12px);
+    border: 1px solid var(--mfn-border, rgba(255, 255, 255, .1));
+    background: var(--mfn-bg-elev, #374151);
+    color: var(--mfn-fg, #F9FAFB);
+    font: inherit;
+    font-size: 16px; /* stops iOS zoom-on-focus */
+}
+.mfn-drawer-search input[type="search"]:focus {
+    outline: 2px solid var(--mfn-accent, #10B981);
+    outline-offset: 0;
+}
+
+/* Body */
+.mfn-drawer-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: var(--space-xs, .382rem) var(--space-sm, .618rem) var(--space-lg, 1.618rem);
+    -webkit-overflow-scrolling: touch;
+}
+.mfn-drawer-section {
+    padding: var(--space-md, 1rem) var(--space-sm, .618rem) var(--space-2xs, .236rem);
+    font-size: var(--text-xs, .75rem);
+    font-weight: 600;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--mfn-fg-muted, #97A8A0);
+}
+.mfn-drawer .mfn-sep {
+    border: 0;
+    border-top: 1px solid var(--mfn-border, rgba(255, 255, 255, .1));
+    margin: var(--space-xs, .382rem) 0;
+}
+
+/* Rows — large touch targets */
+.mfn-drawer .mfn-dd-link,
+.mfn-drawer .mfn-submenu-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm, .618rem);
+    min-height: 44px;
+    padding: 0 var(--space-sm, .618rem);
+    border-radius: var(--radius, 8px);
+    color: var(--mfn-fg, #F9FAFB);
+    text-decoration: none;
+    cursor: pointer;
+    list-style: none;
+    background: transparent;
+}
+.mfn-drawer .mfn-submenu-summary::-webkit-details-marker { display: none; }
+.mfn-drawer .mfn-dd-link:hover,
+.mfn-drawer .mfn-submenu-summary:hover { background: var(--hover-color, rgba(255, 255, 255, .05)); }
+.mfn-drawer .mfn-dd-link-left,
+.mfn-drawer .mfn-submenu-left {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-xs, .382rem);
+    min-width: 0;
+}
+.mfn-drawer .mfn-dd-link-left i,
+.mfn-drawer .mfn-submenu-left i { width: 1.25em; text-align: center; opacity: .8; }
+.mfn-drawer .mfn-dd-link--bold { font-weight: 600; }
+
+/* Accordions */
+.mfn-drawer .mfn-chev { margin-left: auto; transition: transform .2s ease; }
+.mfn-drawer .mfn-submenu[open] > .mfn-submenu-summary .mfn-chev { transform: rotate(180deg); }
+.mfn-drawer .mfn-submenu-body {
+    margin: 2px 0 var(--space-xs, .382rem) 18px;
+    padding-left: var(--space-xs, .382rem);
+    border-left: 1px solid var(--mfn-border, rgba(255, 255, 255, .1));
+}
+
+/* Badges — plain pills inside rows (desktop styles position them absolutely) */
+.mfn-drawer .mfn-badge {
+    position: static;
+    transform: none;
+    margin-left: auto;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-full, 9999px);
+    background: var(--danger-color, #DC2626);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+}
+.mfn-drawer .mfn-chev + .mfn-badge { margin-left: 0; }
