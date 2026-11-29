@@ -347,7 +347,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.topicAndBlog)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@c265d1b599b303bf77d85a6d1c84cbd168f9bc1f/modules/similar-topics.min.js")
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@03fb62c90b91fbd3757755d98e2203b2ab1ea18d/modules/similar-topics.min.js")
                     );
                 }
 
