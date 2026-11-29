@@ -1494,6 +1494,7 @@ const ForumBoardsModule = (function () {
 
             html += '</div></section>';
             container.innerHTML = html;
+            applyEmojiNow(container);
             attachProfileTipsToCards(container);
             console.log('[BoardsModule] Members page modernized (' + rows.length + ' members)');
         } catch (err) {
@@ -1905,6 +1906,7 @@ const ForumBoardsModule = (function () {
 
         const modernHtml = buildModernBoardList(categories);
         container.innerHTML = modernHtml || '';
+        applyEmojiNow(container);
 
         attachCategoryToggleEvents();
         restoreCategoryStates();
@@ -1943,6 +1945,7 @@ const ForumBoardsModule = (function () {
         if (categories.length === 0) return null;
 
         container.innerHTML = renderBoardCategories(categories);
+        applyEmojiNow(container);
 
         attachCategoryToggleEvents();
         restoreCategoryStates();
@@ -2079,6 +2082,33 @@ const ForumBoardsModule = (function () {
     // Only two things still come from the legacy rows, because the API has
     // no equivalent: the per-row status icon class and the unread (.on) flag.
     // Rows are optional — without them sensible defaults are used.
+    // Swap emoticons / Unicode emoji in freshly rendered markup. Everything in
+    // boards.js is built from strings *after* twemoji.js's one-off body pass
+    // and none of the observer selectors cover these containers, so each
+    // render has to ask for the swap itself. If twemoji.js isn't ready yet the
+    // node is queued; its initial body pass (or the ready event) covers it.
+    const _emojiPending = [];
+    let _emojiListenerAttached = false;
+    function applyEmojiNow(node) {
+        if (!node) return;
+        const r = window.emojiReplacer;
+        if (r && typeof r.replaceSync === 'function') {
+            try { r.replaceSync(node); } catch (e) {}
+            return;
+        }
+        _emojiPending.push(node);
+        if (!_emojiListenerAttached) {
+            _emojiListenerAttached = true;
+            window.addEventListener('emoji-replacer-ready', function () {
+                _emojiPending.splice(0).forEach(function (n) {
+                    if (n.isConnected && window.emojiReplacer) {
+                        try { window.emojiReplacer.replaceSync(n); } catch (e) {}
+                    }
+                });
+            }, { once: true });
+        }
+    }
+
     const TOPIC_PAGE_SIZE = 15; // posts per topic page on this board
 
     async function fetchSectionFromApi(forumId, st) {
@@ -2214,11 +2244,7 @@ const ForumBoardsModule = (function () {
 
         container.innerHTML = html;
         // Titles from the API may contain Unicode emoji — swap them now.
-        try {
-            if (window.emojiReplacer && typeof window.emojiReplacer.replaceSync === 'function') {
-                window.emojiReplacer.replaceSync(container);
-            }
-        } catch (e) {}
+        applyEmojiNow(container);
         attachProfileTipsToCards(container);
         return { count: topics.length };
     }
@@ -2259,6 +2285,7 @@ const ForumBoardsModule = (function () {
 
             const modernHtml = buildModernTopicList(forumWrapper);
             container.innerHTML = modernHtml || '';
+        applyEmojiNow(container);
             attachProfileTipsToCards(container);
             console.log('[BoardsModule] Topic list modernized (' + topicRows.length + ' topics)');
         } catch (err) {
@@ -2308,6 +2335,7 @@ const ForumBoardsModule = (function () {
 
         const modernHtml = buildLatestPostsList(limitedDivs);
         container.innerHTML = modernHtml || '';
+        applyEmojiNow(container);
         attachProfileTipsToCards(container);
         console.log('[BoardsModule] Latest posts modernized (' + limitedDivs.length + ' shown)');
     }
@@ -2474,6 +2502,7 @@ const ForumBoardsModule = (function () {
         html += '</div></section>';
 
         container.innerHTML = html;
+        applyEmojiNow(container);
         attachProfileTipsToCards(container);
 
         return { count: postsData.length };
@@ -2587,6 +2616,7 @@ const ForumBoardsModule = (function () {
 
             var modernHtml = buildModernStats(onlineData, statsData);
             container.innerHTML = modernHtml || '';
+        applyEmojiNow(container);
             attachProfileTipsToCards(container);
 
             setTimeout(function () {
@@ -2647,6 +2677,7 @@ const ForumBoardsModule = (function () {
 
             var modernHtml = buildModernOnlineList(legacyOnline);
             container.innerHTML = modernHtml || '';
+        applyEmojiNow(container);
             attachProfileTipsToCards(container);
             console.log('[BoardsModule] Online page modernized');
         } catch (err) {
