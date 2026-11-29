@@ -5152,7 +5152,15 @@ function hydrateIpFromLegacy(postsData, container) {
         return 0; // firstpost, or unknown → page 1
     }
 
-  async function convertAllPostsViaApi() {
+  function applyEmojiNow(node) {
+    try {
+        if (window.emojiReplacer && typeof window.emojiReplacer.replaceSync === 'function') {
+            window.emojiReplacer.replaceSync(node);
+        }
+    } catch (e) { /* observer path will still handle it */ }
+}
+
+async function convertAllPostsViaApi() {
     if (document.body.id !== 'topic' && document.body.id !== 'blog') return null;
     const urlParams = new URLSearchParams(window.location.search);
     const topicId = urlParams.get('t');
@@ -5202,6 +5210,10 @@ const mids = [...new Set(
         container.appendChild(card);
         cards.push(card);
 
+        // API content never went through twemoji's initial body pass, so swap
+        // emoticons / Unicode emoji now instead of waiting for the low-priority
+        // observer (no flash, and later steps see .twemoji and skip them).
+        applyEmojiNow(card);
         fixMissingImageDimensions(card);
         applyFaviconsToMessageLinks(card);
         wrapImagesWithDimensions(card);
