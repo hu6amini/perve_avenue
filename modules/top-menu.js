@@ -30,6 +30,9 @@ const ForumTopMenuModule = (function () {
     let ticking = false;
     let openDropdownTrigger = null;
     let cachedSections = null; // Cache for the Sections API
+    let drawerEl = null;       // mobile off-canvas menu
+    let scrimEl = null;
+    const MOBILE_MQ = '(max-width: 900px)'; // keep in sync with top-menu-mobile.css
 
     // ─── Helpers ──────────────────────────────────────────────
     const escapeHtml = (s) => {
@@ -117,7 +120,34 @@ const ForumTopMenuModule = (function () {
         return `https://images.weserv.nl/?url=${encodeURIComponent(finalUrl)}&output=webp&maxage=1y&q=85&w=${width}&h=${height}&fit=cover&a=attention&il`;
     }
 
+    // The user's own entry in the legacy menu. Desktop state: an <a> with
+    // href="...act=Profile&MID=…". Responsive state: the same <a> has NO href
+    // (it only wraps .avatar + .nick), so an href-based lookup finds nothing —
+    // which made the user's submenu fall through to the generic actions (the
+    // stray "O" button) and left the real user dropdown empty.
+    function findUserAnchor(menuWrap) {
+        const root = menuWrap || document.querySelector(CONFIG.LEGACY_MENU_SELECTOR);
+        if (!root) return null;
+        const byProfile = root.querySelector('.left > li.menu > a[href*="act=Profile"]');
+        if (byProfile) return byProfile;
+        const anchors = root.querySelectorAll('.left > li.menu > a');
+        for (const a of anchors) {
+            if (a.querySelector('.avatar, .nick')) return a;
+        }
+        return null;
+    }
+
     function getCurrentUserId() {
+        const userAnchor = findUserAnchor();
+        if (userAnchor) {
+            const hm = (userAnchor.getAttribute('href') || '').match(/MID=(\d+)/);
+            if (hm) return hm[1];
+            const ai = userAnchor.querySelector('.avatar img');
+            if (ai) {
+                const o = (ai.getAttribute('data-original') || ai.getAttribute('src') || '').match(/\/fc(\d{5,})\//);
+                if (o) return o[1];
+            }
+        }
         const menuLink = document.querySelector('.menuwrap a[href*="MID="]');
         if (menuLink) {
             const m = menuLink.getAttribute('href').match(/MID=(\d+)/);
@@ -273,7 +303,7 @@ function getGroupClass(user) {
     function extractUser() {
         const mid = getCurrentUserId();
         if (!mid) return null;
-        const link = document.querySelector('.menuwrap a[href*="MID="]');
+        const link = findUserAnchor() || document.querySelector('.menuwrap a[href*="MID="]');
         let username = 'User';
         let avatarSrc = '';
         let profileUrl = '/?act=Profile&MID=' + mid;
@@ -283,7 +313,9 @@ function getGroupClass(user) {
             if (nick) username = nick.textContent.trim();
             const img = link.querySelector('.avatar img');
             if (img) avatarSrc = img.getAttribute('data-original') || img.getAttribute('src') || '';
-            profileUrl = link.getAttribute('href') || profileUrl;
+            // Only trust the href when this really is the user's own entry
+            // (the last-resort MID= match can be a "My topics" style link).
+            if (nick || img) profileUrl = link.getAttribute('href') || profileUrl;
         } else {
             const img = document.querySelector('.menuwrap .avatar img');
             if (img) avatarSrc = img.getAttribute('data-original') || img.getAttribute('src') || '';
@@ -292,35 +324,6 @@ function getGroupClass(user) {
     }
 
     // ─── Recursive menu-item extractor ────────────────────────
-    const SKIPPED_MENU_HREFS = [
-        'act=Msg&CODE=07',
-        'act=Msg&CODE=14',
-        'act=UserCP&CODE=00',
-        'act=image'
-    ];
-
-    function shouldSkipMenuItem(itemOrHref, className) {
-        var href = '';
-        var cls = '';
-
-        if (typeof itemOrHref === 'string') {
-            href = itemOrHref;
-            cls = className || '';
-        } else if (itemOrHref && typeof itemOrHref === 'object') {
-            href = itemOrHref.href || '';
-            cls = (itemOrHref.className || '') + ' ' + (itemOrHref.liClass || '');
-        }
-
-        if (/(?:^|\s)sn-open-modal(?:\s|$)/.test(cls)) {
-            return true;
-        }
-
-        if (!href) return false;
-        return SKIPPED_MENU_HREFS.some(function (pattern) {
-            return href.indexOf(pattern) !== -1;
-        });
-    }
-
     function extractItems(ul) {
         const out = [];
         for (const li of ul.children) {
@@ -328,18 +331,14 @@ function getGroupClass(user) {
             if (li.querySelector(':scope > hr')) { out.push({ type: 'separator' }); continue; }
             const a = li.querySelector(':scope > a');
             if (!a) continue;
-            const href = a.getAttribute('href') || '';
-            const className = a.className || '';
-            const liClass = li.className || '';
-            if (shouldSkipMenuItem({ href: href, className: className, liClass: liClass })) continue;
 
             const submenu = li.querySelector(':scope > ul');
-
+            
             // ── FIX: ONLY DECLARE em ONCE ──
-            const em = a.querySelector('em');
+            const em = a.querySelector('em'); 
             let badge = null;
             let rawLabel = a.textContent.replace(/\s+/g, ' ').trim();
-
+            
             if (em && /^\d+$/.test(em.textContent.trim())) {
                 badge = em.textContent.trim();
                 rawLabel = rawLabel.replace(badge, '').trim();
@@ -351,6 +350,7 @@ function getGroupClass(user) {
                 }
             }
 
+            const href = a.getAttribute('href') || '';
             const label = getEnglishLabel(rawLabel, href);
 
             if (submenu) {
@@ -365,7 +365,7 @@ function getGroupClass(user) {
                 out.push({
                     type: 'link',
                     label,
-                    href,
+                    href: href,
                     id: a.getAttribute('id') || '',
                     liClass: li.className || '',
                     onclick: a.getAttribute('onclick') || '',
@@ -381,7 +381,7 @@ function getGroupClass(user) {
         }
         return out;
     }
-   
+
     function getEnglishLabel(originalLabel, href, isTopLevel = false) {
         if (!href) href = '';
         const lower = originalLabel.toLowerCase();
@@ -1016,11 +1016,176 @@ function getGroupClass(user) {
         if (data.loggedIn) {
             data.actions.forEach(item => actions.appendChild(buildTopAction(item)));
             actions.appendChild(buildUserDropdown(data.user, data.userDropdown, data.apiUser)); 
+            // Mobile: everything above except theme/search collapses into this.
+            actions.appendChild(h('button', {
+                type: 'button', className: 'mfn-action mfn-menu-toggle',
+                'aria-label': 'Open menu', 'aria-expanded': 'false', 'aria-controls': 'mfn-drawer',
+                innerHTML: icon('fa-bars') + '<span class="mfn-menu-dot" aria-hidden="true"></span>'
+            }));
         }
 
         inner.appendChild(actions);
         nav.appendChild(inner);
         return nav;
+    }
+
+    // ─── Mobile drawer ────────────────────────────────────────
+    function legacySelectorFor(item) {
+        if (item.id && item.id.startsWith('n')) return '#' + item.id;
+        if (item.label === 'Notifications') return '.menuwrap a[id^="n"]';
+        if (item.dataToggle) return '.menuwrap [data-toggle="' + item.dataToggle + '"]';
+        if (item.liClass && item.liClass.includes('st-emoji-notice')) return '.menuwrap .st-emoji-notice a';
+        return null;
+    }
+
+    function buildDrawerLink(item) {
+        const a = h('a', {
+            className: 'mfn-dd-link mfn-dr-link' + (item.className ? ' ' + item.className : ''),
+            href: item.href || '#',
+            'data-menu-label': item.label
+        });
+        if (item.onclick) a.setAttribute('onclick', item.onclick);
+        if (item.dataToggle) a.setAttribute('data-toggle', item.dataToggle);
+        const sel = legacySelectorFor(item);
+        if (sel) a.setAttribute('data-legacy-selector', sel);
+        a.innerHTML =
+            '<span class="mfn-dd-link-left">' + icon(item.icon) + ' ' + escapeHtml(item.label) + '</span>' +
+            (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '');
+        return a;
+    }
+
+    function buildDrawer(data) {
+        const user = data.user;
+        const groupClass = getGroupClass(data.apiUser);
+
+        scrimEl = h('div', { className: 'mfn-scrim' });
+        scrimEl.hidden = true;
+
+        drawerEl = h('aside', {
+            id: 'mfn-drawer', className: 'mfn-drawer', role: 'dialog',
+            'aria-modal': 'true', 'aria-label': 'Main menu'
+        });
+        drawerEl.hidden = true;
+
+        const head = h('div', { className: 'mfn-drawer-head' });
+        head.innerHTML =
+            '<span class="mfn-avatar mfn-avatar--lg mfn-drawer-avatar ' + groupClass + '">' +
+                generateAvatarHtml(data.apiUser, user.username, user.mid, 44) + '</span>' +
+            '<div class="mfn-drawer-meta">' +
+                '<a class="mfn-drawer-name" href="' + escapeHtml(user.profileUrl) + '">' + escapeHtml(user.username) + '</a>' +
+                '<span class="mfn-drawer-sub">Signed in</span>' +
+            '</div>' +
+            '<button type="button" class="mfn-drawer-close" aria-label="Close menu">' + icon('fa-xmark') + '</button>';
+        drawerEl.appendChild(head);
+
+        const form = h('form', {
+            className: 'mfn-drawer-search', action: window.location.origin + '/',
+            method: 'post', role: 'search'
+        });
+        form.innerHTML =
+            icon('fa-magnifying-glass') +
+            '<input type="search" name="keywords" placeholder="Search forum threads..." autocomplete="off" maxlength="150" required aria-label="Search forum threads">' +
+            '<input type="hidden" name="act" value="Search"><input type="hidden" name="CODE" value="01">' +
+            (data.sToken ? '<input type="hidden" name="s" value="' + escapeHtml(data.sToken) + '">' : '');
+        drawerEl.appendChild(form);
+
+        const body = h('div', { className: 'mfn-drawer-body' });
+        data.actions.forEach(item => {
+            if (item.type === 'submenu') body.appendChild(buildDropdownBody([item]));
+            else body.appendChild(buildDrawerLink(item));
+        });
+        if (data.userDropdown && data.userDropdown.length) {
+            body.appendChild(h('div', { className: 'mfn-drawer-section', textContent: 'Account' }));
+            body.appendChild(buildDropdownBody(data.userDropdown));
+        }
+        drawerEl.appendChild(body);
+
+        document.body.appendChild(scrimEl);
+        document.body.appendChild(drawerEl);
+    }
+
+    function attachDrawer() {
+        const toggle = navEl && navEl.querySelector('.mfn-menu-toggle');
+        if (!toggle || !drawerEl) return;
+        const mq = window.matchMedia ? window.matchMedia(MOBILE_MQ) : null;
+        let closeTimer = null;
+
+        function focusables() {
+            return Array.from(drawerEl.querySelectorAll('a[href], button, input, summary'))
+                .filter(el => !el.disabled && el.offsetParent !== null);
+        }
+
+        function openDrawer() {
+            closeAllDropdowns();
+            clearTimeout(closeTimer);
+            drawerEl.hidden = false;
+            scrimEl.hidden = false;
+            // next frame so the slide-in transition runs
+            requestAnimationFrame(() => {
+                drawerEl.classList.add('is-open');
+                scrimEl.classList.add('is-open');
+            });
+            document.documentElement.classList.add('mfn-drawer-open');
+            toggle.setAttribute('aria-expanded', 'true');
+            toggle.setAttribute('aria-label', 'Close menu');
+            const first = drawerEl.querySelector('.mfn-drawer-close');
+            if (first) first.focus({ preventScroll: true });
+        }
+
+        function closeDrawer(restoreFocus) {
+            if (!drawerEl.classList.contains('is-open')) return;
+            drawerEl.classList.remove('is-open');
+            scrimEl.classList.remove('is-open');
+            document.documentElement.classList.remove('mfn-drawer-open');
+            toggle.setAttribute('aria-expanded', 'false');
+            toggle.setAttribute('aria-label', 'Open menu');
+            closeTimer = setTimeout(() => { drawerEl.hidden = true; scrimEl.hidden = true; }, 260);
+            if (restoreFocus !== false) toggle.focus({ preventScroll: true });
+        }
+
+        toggle.addEventListener('click', () => {
+            if (drawerEl.classList.contains('is-open')) closeDrawer(); else openDrawer();
+        });
+        scrimEl.addEventListener('click', () => closeDrawer());
+
+        drawerEl.addEventListener('click', (e) => {
+            if (e.target.closest('.mfn-drawer-close')) { closeDrawer(); return; }
+
+            // Same legacy click bridge the desktop dropdowns use
+            const bridge = e.target.closest('[data-legacy-selector]');
+            if (bridge) {
+                e.preventDefault();
+                e.stopPropagation();
+                const legacyEl = document.querySelector(bridge.getAttribute('data-legacy-selector'));
+                if (legacyEl) legacyEl.click();
+                else console.warn('[TopMenu] Legacy target not found:', bridge.getAttribute('data-legacy-selector'));
+                closeDrawer(false);
+                return;
+            }
+
+            // Any real navigation / action link closes the drawer; <summary>
+            // accordions stay open-able.
+            const link = e.target.closest('a');
+            if (link && !link.closest('summary')) closeDrawer(false);
+        });
+
+        document.addEventListener('keydown', (e) => {
+            if (!drawerEl.classList.contains('is-open')) return;
+            if (e.key === 'Escape') { closeDrawer(); return; }
+            if (e.key !== 'Tab') return;
+            const items = focusables();
+            if (!items.length) return;
+            const firstEl = items[0], lastEl = items[items.length - 1];
+            if (e.shiftKey && document.activeElement === firstEl) { e.preventDefault(); lastEl.focus(); }
+            else if (!e.shiftKey && document.activeElement === lastEl) { e.preventDefault(); firstEl.focus(); }
+        });
+
+        // Rotating / resizing to desktop width: don't leave the page scroll-locked.
+        if (mq) {
+            const onChange = (ev) => { if (!ev.matches) closeDrawer(false); };
+            if (mq.addEventListener) mq.addEventListener('change', onChange);
+            else if (mq.addListener) mq.addListener(onChange);
+        }
     }
 
     function onScroll() {
@@ -1141,7 +1306,7 @@ function getGroupClass(user) {
             }
         }
 
-        const userLink = menuWrap.querySelector('.left .menu > a[href*="act=Profile"]');
+        const userLink = findUserAnchor(menuWrap);
         
         // ── EXTRACT THE SECURITY TOKEN ──
         // ForumFree puts this token in the legacy menu to prevent CSRF attacks.
@@ -1162,6 +1327,10 @@ function getGroupClass(user) {
         navEl = buildNav(data);
         menuWrap.parentNode.insertBefore(navEl, menuWrap);
         menuWrap.setAttribute('aria-hidden', 'true');
+        if (loggedIn && user) {
+            buildDrawer(data);
+            attachDrawer();
+        }
 
         if (apiUserPending) {
             apiUserPending.then(function (u) {
@@ -1182,6 +1351,15 @@ function getGroupClass(user) {
                 navEl.querySelectorAll('.mfn-user-name, .mfn-user-panel-name').forEach(function (el) {
                     el.textContent = user.username;
                 });
+                if (drawerEl) {
+                    const dAv = drawerEl.querySelector('.mfn-drawer-avatar');
+                    if (dAv) {
+                        dAv.className = 'mfn-avatar mfn-avatar--lg mfn-drawer-avatar ' + groupClass;
+                        dAv.innerHTML = generateAvatarHtml(u, user.username, user.mid, 44);
+                    }
+                    const dName = drawerEl.querySelector('.mfn-drawer-name');
+                    if (dName) dName.textContent = user.username;
+                }
             });
         }
 
@@ -1225,7 +1403,31 @@ function getGroupClass(user) {
                         badgeEl.remove(); 
                     }
                 }
+
+                // Same badge in the mobile drawer (top-level link or accordion summary)
+                const drawerEls = drawerEl ? drawerEl.querySelectorAll(
+                    `.mfn-dr-link[data-menu-label="${label}"], .mfn-submenu-summary[data-menu-label="${label}"]`) : [];
+                drawerEls.forEach(dEl => {
+                    let dBadge = dEl.querySelector('.mfn-badge');
+                    if (badge) {
+                        if (!dBadge) {
+                            dBadge = document.createElement('span');
+                            dBadge.className = 'mfn-badge';
+                            const chev = dEl.querySelector('.mfn-chev');
+                            if (chev) dEl.insertBefore(dBadge, chev); else dEl.appendChild(dBadge);
+                        }
+                        dBadge.textContent = badge;
+                    } else if (dBadge) {
+                        dBadge.remove();
+                    }
+                });
             });
+
+            // Dot on the hamburger when any top-level action has a badge
+            const dotHost = navEl.querySelector('.mfn-menu-toggle');
+            if (dotHost) {
+                dotHost.classList.toggle('has-badge', !!navEl.querySelector('.mfn-actions > .mfn-action .mfn-badge, .mfn-actions > .mfn-dropdown > .mfn-action .mfn-badge'));
+            }
 
             menuWrap.querySelectorAll('.submenu > a').forEach(a => {
                 let label = a.textContent.replace(/\s+/g, ' ').trim();
@@ -1235,8 +1437,9 @@ function getGroupClass(user) {
                     badge = em.textContent.trim();
                     label = label.replace(badge, '').trim();
                 }
-                const modernEl = navEl.querySelector(`.mfn-submenu-summary[data-menu-label="${label}"]`);
-                if (modernEl) {
+                [navEl, drawerEl].forEach(root => {
+                    const modernEl = root && root.querySelector(`.mfn-submenu-summary[data-menu-label="${label}"]`);
+                    if (!modernEl) return;
                     let badgeEl = modernEl.querySelector('.mfn-badge');
                     if (badge) {
                         if (!badgeEl) {
@@ -1246,7 +1449,7 @@ function getGroupClass(user) {
                         }
                         badgeEl.textContent = badge;
                     } else if (badgeEl) { badgeEl.remove(); }
-                }
+                });
             });
         }
 
@@ -1267,14 +1470,15 @@ function getGroupClass(user) {
                 const legacyUl = legacySub.querySelector(':scope > ul');
                 if (!legacyUl) return;
 
-                const modernSummary = navEl.querySelector(`.mfn-submenu-summary[data-menu-label="${label}"]`);
-                if (modernSummary) {
+                [navEl, drawerEl].forEach(root => {
+                    const modernSummary = root && root.querySelector(`.mfn-submenu-summary[data-menu-label="${label}"]`);
+                    if (!modernSummary) return;
                     const modernBody = modernSummary.nextElementSibling;
                     if (modernBody && modernBody.classList.contains('mfn-submenu-body')) {
                         modernBody.innerHTML = '';
                         modernBody.appendChild(buildDropdownBody(extractItems(legacyUl)));
                     }
-                }
+                });
             });
         }
 
