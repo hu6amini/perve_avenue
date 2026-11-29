@@ -3254,6 +3254,28 @@ body.modal-open {
   font-size: var(--text-xs);
   color: var(--text-secondary);
 }
+/* Hashtags shown under the topic title (breadcrumbs.js) */
+.topic-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-xs, .382rem);
+    margin: var(--space-xs, .382rem) 0 var(--space-sm, .618rem);
+    padding: 0;
+    list-style: none;
+}
+.topic-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 var(--space-sm, .618rem);
+    height: 1.618rem;
+    border-radius: var(--radius-full, 9999px);
+    background: color-mix(in srgb, var(--primary-color) 14%, transparent);
+    color: var(--primary-light, #10B981);
+    border: 1px solid color-mix(in srgb, var(--primary-color) 30%, transparent);
+    font-size: var(--text-sm, .875rem);
+    font-weight: 600;
+    line-height: 1;
+}
 /* ------------------------------------------------------------
    Topic starter chip — inside .topic-meta, alongside views/replies.
    Sits between the topic title and the stats. Compact, inline,
