@@ -201,7 +201,6 @@ var MessengerModule = (function(Utils, EventBus) {
     // Sender avatar cache for the messages list. Keyed by MID. Lives
     // at module scope so a page with many messages from the same
     // handful of senders only fetches each sender's data once.
-    var _senderAvatarCache = new Map();
 
     function addGlobalListener(el, type, handler, opts) {
         el.addEventListener(type, handler, opts);
@@ -1457,12 +1456,9 @@ var MessengerModule = (function(Utils, EventBus) {
         var mid = getCurrentUserId();
         if (!mid) return Promise.resolve(null);
 
-        return fetch('/api.php?mid=' + mid)
-            .then(function (r) {
-                if (!r.ok) throw new Error('HTTP ' + r.status);
-                return r.json();
-            })
+        return apiGetJson('/api.php?mid=' + encodeURIComponent(mid))
             .then(function (data) {
+                if (!data) throw new Error('no data');
                 var user = data['m' + mid] || data.info;
                 if (user) {
                     user.mid = mid;
@@ -1571,42 +1567,33 @@ var MessengerModule = (function(Utils, EventBus) {
     }
 
     // ------------------------------------------------------------------------
-    // SENDER AVATAR RESOLUTION (messages list)
-    // ------------------------------------------------------------------------
-    // Cached per-MID so a page with many messages from the same
-    // handful of senders fires one fetch each.
-    function fetchSenderAvatar(mid) {
-        if (!mid) return Promise.resolve(null);
-        if (_senderAvatarCache.has(mid)) return Promise.resolve(_senderAvatarCache.get(mid));
-        return fetch('/api.php?mid=' + encodeURIComponent(mid))
-            .then(function(r) { return r.ok ? r.json() : null; })
-            .then(function(data) {
-                if (!data) return null;
-                var user = data['m' + mid] || data.info;
-                var result = {
-                    avatar: (user && typeof user.avatar === 'string' && user.avatar) ? user.avatar : null,
-                    // Field name is unconfirmed — inspect the JSON shape of
-                    // /api.php?mid=X once to find out what the group is
-                    // called. Common candidates: user.group, user.role,
-                    // user.userGroup, user.user_group, user.position.
-                    group: (user && typeof user.group === 'string') ? user.group : null
-                };
-                _senderAvatarCache.set(mid, result);
-                return result;
-            })
-            .catch(function() {
-                _senderAvatarCache.set(mid, null);
-                return null;
-            });
-    }
-
-    // ------------------------------------------------------------------------
     // MENTION SEARCH
     // ------------------------------------------------------------------------
+    // /api.php?mid= goes through the shared ForumApiCache (same endpoint string
+    // as top-menu.js / boards.js, 3 min TTL, in-flight dedupe). Never rejects;
+    // resolves null on any failure (this page can also see 403s from api.php).
+    function apiGetJson(endpoint) {
+        if (globalThis.ForumApiCache) return globalThis.ForumApiCache.get(endpoint);
+        return fetch(endpoint, { credentials: 'same-origin' })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .catch(function () { return null; });
+    }
+
+    // Typeahead memo: backspacing or retyping a query shouldn't hit the API again.
+    var _mentionMemo = new Map();
+    var MENTION_MEMO_TTL_MS = 2 * 60 * 1000;
+    var MENTION_MEMO_MAX = 50;
+
     var _mentionSearchAbort = null;
 
     function searchMentions(query) {
         if (!query || query.length < 1) return Promise.resolve([]);
+
+        var memoKey = query.toLowerCase();
+        var memo = _mentionMemo.get(memoKey);
+        if (memo && Date.now() - memo.ts < MENTION_MEMO_TTL_MS) {
+            return Promise.resolve(memo.users);
+        }
 
         if (_mentionSearchAbort) {
             try { _mentionSearchAbort.abort(); } catch (e) {}
@@ -1625,12 +1612,17 @@ var MessengerModule = (function(Utils, EventBus) {
         })
         .then(function (data) {
             var users = (data && Array.isArray(data.users)) ? data.users : [];
-            return users.slice(0, 8).map(function (u) {
+            var result = users.slice(0, 8).map(function (u) {
                 if (u && typeof u.name === 'string') {
                     u = Object.assign({}, u, { name: decodeHtmlEntities(u.name) });
                 }
                 return u;
             });
+            if (_mentionMemo.size >= MENTION_MEMO_MAX) {
+                _mentionMemo.delete(_mentionMemo.keys().next().value);
+            }
+            _mentionMemo.set(memoKey, { ts: Date.now(), users: result });
+            return result;
         })
         .catch(function (err) {
             if (err && err.name === 'AbortError') return [];
@@ -3275,8 +3267,7 @@ var MessengerModule = (function(Utils, EventBus) {
             }
 
             function fetchById(mid) {
-                fetch('/api.php?mid=' + encodeURIComponent(mid))
-                    .then(function(r) { return r.ok ? r.json() : null; })
+                apiGetJson('/api.php?mid=' + encodeURIComponent(mid))
                     .then(function(data) {
                         if (!data) return;
                         var user = data['m' + mid] || data.info;
