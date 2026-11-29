@@ -4020,7 +4020,7 @@ section.modern-stats {
   color: var(--text-primary);
 }
 .category-toggle-btn i { transition: transform 0.3s ease; }
-.board-category.collapsed .category-toggle-btn i { transform: rotate(-90deg); }
+.board-category.collapsed .category-toggle-btn i { transform: rotate(-180deg); }
 
 .modern-cards-grid {
   display: grid;
