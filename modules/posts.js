@@ -4958,12 +4958,78 @@ function renderApiAttachment(att) {
     return buildModernFileAttachment(name, att.url, parseInt(att.hits, 10) || 0, ext ? ext.toUpperCase() : 'FILE');
 }
 
+// ─── Hashtag scan (keep in sync with the copy in breadcrumbs.js / posts.js) ───
+// Reads hashtags out of a post's HTML. If the markup already carries the
+// plugin's <mark class="ht-entity"> elements they are used as-is; otherwise
+// plain "#word" tokens in text are matched (not inside links, code or
+// quotes, not digits-only like "#12", not URL fragments like page#section).
+// With strip=true the tags are removed from the returned HTML.
+function hashtagScan(html, strip) {
+    const result = { tags: [], html: html };
+    if (!html || typeof html !== 'string' || html.indexOf('#') === -1 && html.indexOf('ht-entity') === -1) return result;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    const root = tpl.content;
+    const seen = new Set();
+    const push = function (t) {
+        const tag = t.charAt(0) === '#' ? t : '#' + t;
+        const key = tag.toLowerCase();
+        if (!seen.has(key)) { seen.add(key); result.tags.push(tag); }
+    };
+    const pruneEmptyParents = function (el) {
+        while (el && el !== root && el.parentNode) {
+            if (el.textContent.trim() || el.querySelector('img, iframe, video, audio, svg')) break;
+            const parent = el.parentNode;
+            parent.removeChild(el);
+            el = parent;
+        }
+    };
+
+    root.querySelectorAll('mark.ht-entity').forEach(function (el) {
+        const t = el.textContent.trim();
+        if (t) push(t);
+        if (strip) { const parent = el.parentNode; el.remove(); pruneEmptyParents(parent); }
+    });
+
+    const SKIP = 'a, code, pre, blockquote, kbd, script, style, mark, [class*="quote"], [class*="code"], [class*="spoiler"]';
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const re = /(^|[\s(\[{>,;:!?"'«])#([\p{L}\p{N}_]{2,64})(?![\p{L}\p{N}_])/gu;
+    nodes.forEach(function (node) {
+        const host = node.parentElement;
+        if (host && host.closest(SKIP)) return;
+        const text = node.nodeValue;
+        let changed = false;
+        const out = text.replace(re, function (m, lead, word) {
+            if (!/\p{L}/u.test(word)) return m;      // "#123" is a number, not a tag
+            push('#' + word);
+            changed = true;
+            return strip ? lead : m;
+        });
+        if (strip && changed) {
+            const cleaned = out.replace(/[ \t]{2,}/g, ' ');
+            if (cleaned.trim()) node.nodeValue = cleaned;
+            else { const parent = node.parentNode; node.remove(); pruneEmptyParents(parent); }
+        }
+    });
+
+    if (strip) result.html = tpl.innerHTML;
+    return result;
+}
+
 function buildPostDataFromApi({ message, topicData, apiUser, viewerContext, postNumber }) {
     const user = message.user || {};
     const info = message.info || {};
     const points = info.points || {};
 
-    let contentHtml = transformContentHtmlString(message.content || '');
+    // Topic pages show the first post's hashtags in the header (breadcrumbs.js),
+    // so they are removed from the first post's card here.
+    let rawContent = message.content || '';
+    if (postNumber === 1 && document.body.id === 'topic') {
+        try { rawContent = hashtagScan(rawContent, true).html; } catch (e) {}
+    }
+    let contentHtml = transformContentHtmlString(rawContent);
     contentHtml = contentHtml.replace(/<p>\s*<\/p>/g, '');
     // Attachments come as a separate field in the API, not inside content
     contentHtml += renderApiAttachment(message.attachment);
