@@ -740,7 +740,13 @@ const BreadcrumbsModule = (function () {
 
         if (data.tags && data.tags.length) {
             html += '<ul class="topic-tags" aria-label="Tags">' +
-                data.tags.map(function (t) { return '<li class="topic-tag">' + escapeHtml(t) + '</li>'; }).join('') +
+                data.tags.map(function (t) {
+                    // Authors write multi-word tags as #new_tag (the plugin and the
+                    // post cleanup both treat "_" as part of the word); show them
+                    // with spaces. The raw tag stays in data-tag.
+                    return '<li class="topic-tag" data-tag="' + escapeHtml(t) + '">' +
+                        escapeHtml(t.replace(/_+/g, ' ')) + '</li>';
+                }).join('') +
                 '</ul>';
         }
 
