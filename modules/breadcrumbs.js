@@ -738,6 +738,12 @@ const BreadcrumbsModule = (function () {
                  + eyebrowBlock
                  + '<h1 class="topic-title">' + titleHtml + '</h1>';
 
+        if (data.tags && data.tags.length) {
+            html += '<ul class="topic-tags" aria-label="Tags">' +
+                data.tags.map(function (t) { return '<li class="topic-tag">' + escapeHtml(t) + '</li>'; }).join('') +
+                '</ul>';
+        }
+
         if (data.starter || data.viewCount || data.replyCount) {
     html += '<div class="topic-meta">';
 
@@ -811,6 +817,139 @@ else groupClass = 'group-member';
         return html;
     }
 
+
+    // ─── Hashtag scan (keep in sync with the copy in breadcrumbs.js / posts.js) ───
+    // Reads hashtags out of a post's HTML. If the markup already carries the
+    // plugin's <mark class="ht-entity"> elements they are used as-is; otherwise
+    // plain "#word" tokens in text are matched (not inside links, code or
+    // quotes, not digits-only like "#12", not URL fragments like page#section).
+    // With strip=true the tags are removed from the returned HTML.
+    function hashtagScan(html, strip) {
+        const result = { tags: [], html: html };
+        if (!html || typeof html !== 'string' || html.indexOf('#') === -1 && html.indexOf('ht-entity') === -1) return result;
+        const tpl = document.createElement('template');
+        tpl.innerHTML = html;
+        const root = tpl.content;
+        const seen = new Set();
+        const push = function (t) {
+            const tag = t.charAt(0) === '#' ? t : '#' + t;
+            const key = tag.toLowerCase();
+            if (!seen.has(key)) { seen.add(key); result.tags.push(tag); }
+        };
+        const pruneEmptyParents = function (el) {
+            while (el && el !== root && el.parentNode) {
+                if (el.textContent.trim() || el.querySelector('img, iframe, video, audio, svg')) break;
+                const parent = el.parentNode;
+                parent.removeChild(el);
+                el = parent;
+            }
+        };
+
+        root.querySelectorAll('mark.ht-entity').forEach(function (el) {
+            const t = el.textContent.trim();
+            if (t) push(t);
+            if (strip) { const parent = el.parentNode; el.remove(); pruneEmptyParents(parent); }
+        });
+
+        const SKIP = 'a, code, pre, blockquote, kbd, script, style, mark, [class*="quote"], [class*="code"], [class*="spoiler"]';
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        const nodes = [];
+        while (walker.nextNode()) nodes.push(walker.currentNode);
+        const re = /(^|[\s(\[{>,;:!?"'«])#([\p{L}\p{N}_]{2,64})(?![\p{L}\p{N}_])/gu;
+        nodes.forEach(function (node) {
+            const host = node.parentElement;
+            if (host && host.closest(SKIP)) return;
+            const text = node.nodeValue;
+            let changed = false;
+            const out = text.replace(re, function (m, lead, word) {
+                if (!/\p{L}/u.test(word)) return m;      // "#123" is a number, not a tag
+                push('#' + word);
+                changed = true;
+                return strip ? lead : m;
+            });
+            if (strip && changed) {
+                const cleaned = out.replace(/[ \t]{2,}/g, ' ');
+                if (cleaned.trim()) node.nodeValue = cleaned;
+                else { const parent = node.parentNode; node.remove(); pruneEmptyParents(parent); }
+            }
+        });
+
+        if (strip) result.html = tpl.innerHTML;
+        return result;
+    }
+
+    // ─── Topic intro: first post of the topic, whatever page we are on ───
+    // ?t= returns only the current page's messages, so on page 2+ messages[0]
+    // is NOT the opening post. The header's starter chip and hashtags need the
+    // opening post, so on later pages it comes from page 1 (one extra request,
+    // remembered per topic for 10 minutes; skipped while the session is "dirty"
+    // after a post/edit, see media-optimizer.js).
+    const INTRO_KEY = 'ff_topic_intro:';
+    const INTRO_TTL_MS = 10 * 60 * 1000;
+
+    function slimFirstMessage(msg) {
+        if (!msg) return null;
+        const u = msg.user || {};
+        return {
+            user: {
+                id: u.id, nickname: u.nickname, avatar: u.avatar, status: u.status,
+                group: u.group && u.group.class ? { class: u.group.class } : null
+            },
+            info: { date: msg.info && msg.info.date }
+        };
+    }
+
+    function isApiDirty() {
+        return !!(globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.isDirty &&
+                  globalThis.ForumApiPrefetch.isDirty());
+    }
+
+    async function getTopicIntro(ctx) {
+        const empty = { firstMessage: null, tags: [] };
+        const topicData = ctx && ctx.topicData;
+        if (!topicData) return empty;
+        const topicId = ctx.topicId;
+        const msgs = topicData.messages || [];
+        const currentPage = topicData.info ? Number(topicData.info.currentPage) : NaN;
+        const onFirstPage = ctx.st === '0' || currentPage === 1;
+
+        function fromMessage(msg) {
+            let tags = [];
+            try { tags = hashtagScan(msg && msg.content || '', false).tags; } catch (e) {}
+            return { firstMessage: msg || null, tags: tags };
+        }
+
+        if (onFirstPage) {
+            const intro = fromMessage(msgs[0]);
+            try {
+                sessionStorage.setItem(INTRO_KEY + topicId, JSON.stringify({
+                    ts: Date.now(), firstMessage: slimFirstMessage(intro.firstMessage), tags: intro.tags
+                }));
+            } catch (e) {}
+            return intro;
+        }
+
+        if (!isApiDirty()) {
+            try {
+                const cached = JSON.parse(sessionStorage.getItem(INTRO_KEY + topicId) || 'null');
+                if (cached && Date.now() - cached.ts < INTRO_TTL_MS) {
+                    return { firstMessage: cached.firstMessage, tags: cached.tags || [] };
+                }
+            } catch (e) {}
+        }
+
+        const page1 = await apiFetch('t=' + encodeURIComponent(topicId));
+        const first = page1 && page1.messages && page1.messages[0];
+        if (!first) return empty;
+        const intro = fromMessage(first);
+        try {
+            sessionStorage.setItem(INTRO_KEY + topicId, JSON.stringify({
+                ts: Date.now(), firstMessage: slimFirstMessage(first), tags: intro.tags
+            }));
+        } catch (e) {}
+        return intro;
+    }
+
     async function tryBuildTopicHeaderFromApi() {
     const bodyId = document.body.id;
     if (CONFIG.SKIP_TOPIC_HEADER_BODY_IDS.indexOf(bodyId) !== -1) return null;
@@ -851,7 +990,8 @@ else groupClass = 'group-member';
         // top-level `starter` field (has id + nickname). Prefer messages[0].user
         // because it carries the avatar and group class without an extra fetch.
                 let starter = null;
-        const firstMessage = ctx.topicData.messages && ctx.topicData.messages[0];
+        const intro = await getTopicIntro(ctx);
+        const firstMessage = intro.firstMessage;
         if (firstMessage && firstMessage.user && firstMessage.user.id) {
             starter = {
                 mid: String(firstMessage.user.id),
@@ -887,6 +1027,7 @@ else groupClass = 'group-member';
             eyebrow:        eyebrow,
             eyebrowHtml:    eyebrowHtml,
             topicTitle:     titleText,
+            tags:           bodyId === 'topic' ? intro.tags : [],
             topicTitleHtml: escapeHtml(titleText),
             replyCount:     info.replies != null ? Number(info.replies).toLocaleString('en-US') : '',
             viewCount:      info.views   != null ? Number(info.views).toLocaleString('en-US')   : '',
