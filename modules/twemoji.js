@@ -293,6 +293,9 @@ if (typeof window !== 'undefined') {
             },
             shouldSkip: shouldSkipContainer
         };
+        // Let modules that render after startup (boards.js etc.) know they can
+        // call emojiReplacer.replaceSync() directly.
+        window.dispatchEvent(new CustomEvent('emoji-replacer-ready'));
     }
 
     return {
