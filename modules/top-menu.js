@@ -292,6 +292,20 @@ function getGroupClass(user) {
     }
 
     // ─── Recursive menu-item extractor ────────────────────────
+    const SKIPPED_MENU_HREFS = [
+        'act=Msg&CODE=07',
+        'act=Msg&CODE=14',
+        'act=UserCP&CODE=00',
+        'act=image'
+    ];
+
+    function shouldSkipMenuHref(href) {
+        if (!href) return false;
+        return SKIPPED_MENU_HREFS.some(function (pattern) {
+            return href.indexOf(pattern) !== -1;
+        });
+    }
+
     function extractItems(ul) {
         const out = [];
         for (const li of ul.children) {
@@ -300,13 +314,16 @@ function getGroupClass(user) {
             const a = li.querySelector(':scope > a');
             if (!a) continue;
 
+            const href = a.getAttribute('href') || '';
+            if (shouldSkipMenuHref(href)) continue;
+
             const submenu = li.querySelector(':scope > ul');
-            
+
             // ── FIX: ONLY DECLARE em ONCE ──
-            const em = a.querySelector('em'); 
+            const em = a.querySelector('em');
             let badge = null;
             let rawLabel = a.textContent.replace(/\s+/g, ' ').trim();
-            
+
             if (em && /^\d+$/.test(em.textContent.trim())) {
                 badge = em.textContent.trim();
                 rawLabel = rawLabel.replace(badge, '').trim();
@@ -318,7 +335,6 @@ function getGroupClass(user) {
                 }
             }
 
-            const href = a.getAttribute('href') || '';
             const label = getEnglishLabel(rawLabel, href);
 
             if (submenu) {
@@ -333,7 +349,7 @@ function getGroupClass(user) {
                 out.push({
                     type: 'link',
                     label,
-                    href: href,
+                    href,
                     id: a.getAttribute('id') || '',
                     liClass: li.className || '',
                     onclick: a.getAttribute('onclick') || '',
@@ -349,7 +365,7 @@ function getGroupClass(user) {
         }
         return out;
     }
-
+   
     function getEnglishLabel(originalLabel, href, isTopLevel = false) {
         if (!href) href = '';
         const lower = originalLabel.toLowerCase();
