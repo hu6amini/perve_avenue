@@ -95,52 +95,52 @@ if (typeof window !== 'undefined') {
         return false;
     }
 
-    function getEmojiSelectors(src) {
-        return [
-            'img[src="' + src + '"]:not(.' + PROCESSED_CLASS + ')',
-            'img[data-emoticon-url="' + src + '"]:not(.' + PROCESSED_CLASS + ')',
-            'img[data-emoticon-preview="' + src + '"]:not(.' + PROCESSED_CLASS + ')'
-        ];
-    }
+    const EMOTICON_PATH = '/emoticons/new/';
+    const EMOTICON_SELECTOR =
+        'img[src*="' + EMOTICON_PATH + '"]:not(.' + PROCESSED_CLASS + '), ' +
+        'img[data-emoticon-url*="' + EMOTICON_PATH + '"]:not(.' + PROCESSED_CLASS + '), ' +
+        'img[data-emoticon-preview*="' + EMOTICON_PATH + '"]:not(.' + PROCESSED_CLASS + ')';
 
     function replaceCustomEmojis(container, sync) {
         if (shouldSkipContainer(container)) return;
         if (!container || !container.querySelectorAll) return;
 
-        // Replace custom SVG emojis (always synchronous)
-        for (const [oldSrc, newFile] of EMOJI_MAP) {
-            const selectors = getEmojiSelectors(oldSrc);
-            for (const selector of selectors) {
-                const imgs = container.querySelectorAll(selector);
-                for (let i = 0; i < imgs.length; i++) {
-                    const img = imgs[i];
-                    if (shouldSkipContainer(img)) continue;
-                    const originalAttrs = {
-                        src: img.src,
-                        alt: img.alt,
-                        dataEmoticonUrl: img.getAttribute('data-emoticon-url'),
-                        dataEmoticonPreview: img.getAttribute('data-emoticon-preview'),
-                        dataText: img.getAttribute('data-text')
-                    };
-                    img.src = TWEMOJI_BASE_URL + newFile;
-                    img.classList.add('twemoji', PROCESSED_CLASS);
-                    img.loading = 'lazy';
-                    img.decoding = 'async';
-                    if (originalAttrs.dataEmoticonUrl) img.setAttribute('data-emoticon-url', originalAttrs.dataEmoticonUrl);
-                    if (originalAttrs.dataEmoticonPreview) img.setAttribute('data-emoticon-preview', originalAttrs.dataEmoticonPreview);
-                    if (originalAttrs.dataText) img.setAttribute('data-text', originalAttrs.dataText);
-                    if (originalAttrs.alt) img.alt = originalAttrs.alt;
-                    img.onerror = function() {
-                        console.warn('Failed to load emoji: ' + newFile);
-                        this.src = originalAttrs.src;
-                        this.classList.remove(PROCESSED_CLASS);
-                        if (originalAttrs.dataEmoticonUrl) this.setAttribute('data-emoticon-url', originalAttrs.dataEmoticonUrl);
-                        if (originalAttrs.dataEmoticonPreview) this.setAttribute('data-emoticon-preview', originalAttrs.dataEmoticonPreview);
-                        if (originalAttrs.dataText) this.setAttribute('data-text', originalAttrs.dataText);
-                        if (originalAttrs.alt) this.alt = originalAttrs.alt;
-                    };
-                }
-            }
+        // Replace custom SVG emojis (always synchronous).
+        // One query for every ForumFree emoticon <img>, then a Map lookup —
+        // instead of 47 URLs x 3 selectors = 141 querySelectorAll calls per
+        // container (this runs for every observer callback).
+        const imgs = container.querySelectorAll(EMOTICON_SELECTOR);
+        for (let i = 0; i < imgs.length; i++) {
+            const img = imgs[i];
+            const newFile = EMOJI_MAP.get(img.getAttribute('src')) ||
+                            EMOJI_MAP.get(img.getAttribute('data-emoticon-url')) ||
+                            EMOJI_MAP.get(img.getAttribute('data-emoticon-preview'));
+            if (!newFile) continue;
+            if (shouldSkipContainer(img)) continue;
+            const originalAttrs = {
+                src: img.src,
+                alt: img.alt,
+                dataEmoticonUrl: img.getAttribute('data-emoticon-url'),
+                dataEmoticonPreview: img.getAttribute('data-emoticon-preview'),
+                dataText: img.getAttribute('data-text')
+            };
+            img.src = TWEMOJI_BASE_URL + newFile;
+            img.classList.add('twemoji', PROCESSED_CLASS);
+            img.loading = 'lazy';
+            img.decoding = 'async';
+            if (originalAttrs.dataEmoticonUrl) img.setAttribute('data-emoticon-url', originalAttrs.dataEmoticonUrl);
+            if (originalAttrs.dataEmoticonPreview) img.setAttribute('data-emoticon-preview', originalAttrs.dataEmoticonPreview);
+            if (originalAttrs.dataText) img.setAttribute('data-text', originalAttrs.dataText);
+            if (originalAttrs.alt) img.alt = originalAttrs.alt;
+            img.onerror = function() {
+                console.warn('Failed to load emoji: ' + newFile);
+                this.src = originalAttrs.src;
+                this.classList.remove(PROCESSED_CLASS);
+                if (originalAttrs.dataEmoticonUrl) this.setAttribute('data-emoticon-url', originalAttrs.dataEmoticonUrl);
+                if (originalAttrs.dataEmoticonPreview) this.setAttribute('data-emoticon-preview', originalAttrs.dataEmoticonPreview);
+                if (originalAttrs.dataText) this.setAttribute('data-text', originalAttrs.dataText);
+                if (originalAttrs.alt) this.alt = originalAttrs.alt;
+            };
         }
 
         // Replace Unicode emojis using Twemoji
