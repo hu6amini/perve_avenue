@@ -546,6 +546,10 @@
                     }
                 })
                 .catch(function () {});
+        } else if (search.length <= 1) {
+            // Home page: boards.js (board list + stats) and media-dimensions.js
+            // (section badges) both need the bare index. Start it once here.
+            startApiPrefetch('/api.php');
         } else if (sectionMatch && sectionMatch[1]) {
             // Section pages: thumbnails have no width/height in desc, so
             // per-thumbnail preloading would only race the browser. Warm the
