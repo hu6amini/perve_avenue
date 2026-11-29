@@ -299,7 +299,22 @@ function getGroupClass(user) {
         'act=image'
     ];
 
-    function shouldSkipMenuHref(href) {
+    function shouldSkipMenuItem(itemOrHref, className) {
+        var href = '';
+        var cls = '';
+
+        if (typeof itemOrHref === 'string') {
+            href = itemOrHref;
+            cls = className || '';
+        } else if (itemOrHref && typeof itemOrHref === 'object') {
+            href = itemOrHref.href || '';
+            cls = (itemOrHref.className || '') + ' ' + (itemOrHref.liClass || '');
+        }
+
+        if (/(?:^|\s)sn-open-modal(?:\s|$)/.test(cls)) {
+            return true;
+        }
+
         if (!href) return false;
         return SKIPPED_MENU_HREFS.some(function (pattern) {
             return href.indexOf(pattern) !== -1;
@@ -313,6 +328,10 @@ function getGroupClass(user) {
             if (li.querySelector(':scope > hr')) { out.push({ type: 'separator' }); continue; }
             const a = li.querySelector(':scope > a');
             if (!a) continue;
+            const href = a.getAttribute('href') || '';
+            const className = a.className || '';
+            const liClass = li.className || '';
+            if (shouldSkipMenuItem({ href: href, className: className, liClass: liClass })) continue;
 
             const href = a.getAttribute('href') || '';
             if (shouldSkipMenuHref(href)) continue;
