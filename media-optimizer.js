@@ -501,8 +501,48 @@
     // parked in memory and shared (<10 s) with posts.js / boards.js /
     // breadcrumbs.js via ForumApiPrefetch.start(). Endpoint strings must match.
     var prefetchStore = {};
+
+    // "Dirty" = this session just posted or edited something (submitted a
+    // act=Post form, or arrived from one). api.php responses can be served
+    // stale for a while by the server / edge cache, and `cache: 'no-store'`
+    // only bypasses the *browser* cache — so right after a post or an edit
+    // (e.g. the full-page edit of a topic's first post) the redirect back to
+    // the topic showed the old text even after a refresh. While dirty, every
+    // shared API request gets a throw-away `_t` param, which forces a fresh
+    // copy. The registry is still keyed by the plain endpoint, so
+    // posts.js / breadcrumbs.js / boards.js keep joining the same request.
+    var DIRTY_KEY = 'ff_api_dirty';
+    var DIRTY_TTL_MS = 10 * 60 * 1000;
+    function markApiDirty() {
+        try { sessionStorage.setItem(DIRTY_KEY, String(Date.now())); } catch (e) {}
+    }
+    function isApiDirty() {
+        try {
+            var t = parseInt(sessionStorage.getItem(DIRTY_KEY) || '0', 10);
+            return !!t && (Date.now() - t) < DIRTY_TTL_MS;
+        } catch (e) { return false; }
+    }
+    try {
+        if (/[?&]act=Post(&|$)/.test(document.referrer || '')) markApiDirty();
+        document.addEventListener('submit', function (e) {
+            try {
+                var form = e.target;
+                if (!form || !form.querySelector) return;
+                var actInput = form.querySelector('input[name="act"]');
+                var action = form.getAttribute('action') || '';
+                if ((actInput && actInput.value === 'Post') || /[?&]act=Post(&|$)/.test(action)) {
+                    markApiDirty();
+                }
+            } catch (err) {}
+        }, true);
+    } catch (e) {}
+
     function startApiPrefetch(endpoint) {
-        var p = fetch(endpoint, { credentials: 'same-origin', cache: 'no-store' })
+        var url = endpoint;
+        if (isApiDirty()) {
+            url += (endpoint.indexOf('?') === -1 ? '?' : '&') + '_t=' + Date.now();
+        }
+        var p = fetch(url, { credentials: 'same-origin', cache: 'no-store' })
             .then(function (res) { return res.ok ? res.json() : null; })
             .catch(function () { return null; });
         prefetchStore[endpoint] = { ts: Date.now(), promise: p };
@@ -512,6 +552,8 @@
     // exact endpoint, or begin one. Every consumer (posts.js, boards.js,
     // breadcrumbs.js) calls this, so the page issues the request once.
     globalThis.ForumApiPrefetch = {
+        isDirty: isApiDirty,
+        markDirty: markApiDirty,
         start: function (endpoint) {
             var entry = prefetchStore[endpoint];
             if (entry && Date.now() - entry.ts <= 10000) return entry.promise;
