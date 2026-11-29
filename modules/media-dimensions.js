@@ -125,11 +125,20 @@ class MediaDimensionExtractor {
         } catch (e) {}
     }
 
-    // Shared cache contract with media-optimizer: key = 'mfs_api:<endpoint>',
-    // value = JSON { ts, data }. Whoever fetches first populates; everyone else hits cache.
+    // Shared API access. The bare index goes through ForumApiPrefetch (joins the
+    // request media-optimizer / boards.js already started — one request per
+    // page); everything else goes through the shared ForumApiCache. The private
+    // sessionStorage copy below only runs if neither module is present.
     async #fetchCachedApiPayload(endpoint) {
-        var now = Date.now();
+        if (endpoint === '/api.php' && globalThis.ForumApiPrefetch) {
+            var shared = await globalThis.ForumApiPrefetch.start(endpoint);
+            if (shared) return shared;
+        }
+        if (globalThis.ForumApiCache) {
+            return globalThis.ForumApiCache.get(endpoint);
+        }
 
+        var now = Date.now();
         var mem = this.#apiMemoryCache.get(endpoint);
         if (mem && now - mem.ts < this.#API_CACHE_TTL_MS) {
             return mem.data;
@@ -191,6 +200,9 @@ class MediaDimensionExtractor {
     //       }).catch(function () {});
     //   }
     async #seedFromApiPayloads() {
+        // Section badges only exist on the home page. Don't download the whole
+        // forum index on topic / section / profile pages just to seed them.
+        if (/[?&](t|f|p|act|MID|blog|st)=/.test(window.location.search)) return;
         var homeData = await this.#fetchCachedApiPayload('/api.php');
         if (!homeData || !Array.isArray(homeData.sections)) return;
 
