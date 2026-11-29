@@ -1831,74 +1831,31 @@ const ForumBoardsModule = (function () {
     // =========================================================================
     // COLLAPSIBLE CATEGORY TOGGLE
     // =========================================================================
-function setCategoryCollapsed(section, collapsed, instant) {
-    const grid = section.querySelector('.modern-cards-grid');
-    if (!grid) return;
-
-    const prevTransition = instant ? grid.style.transition : '';
-    if (instant) {
-        grid.style.transition = 'none';
+    function attachCategoryToggleEvents() {
+        document.addEventListener('click', function (e) {
+            const btn = e.target.closest('.category-toggle-btn');
+            if (!btn) return;
+            const categoryId = btn.getAttribute('data-category-id');
+            const section = document.querySelector('.board-category[data-category-id="' + categoryId + '"]');
+            if (!section) return;
+            section.classList.toggle('collapsed');
+            const collapsed = section.classList.contains('collapsed');
+            try {
+                localStorage.setItem(CONFIG.COLLAPSE_STORAGE_PREFIX + categoryId, collapsed ? '1' : '0');
+            } catch (ignore) {}
+        });
     }
 
-    if (collapsed) {
-        // Measure current height first so collapsing from "unbounded" animates smoothly
-        const currentHeight = grid.scrollHeight;
-        grid.style.maxHeight = currentHeight + 'px';
-        void grid.offsetHeight; // force reflow
-        section.classList.add('collapsed');
-        grid.style.maxHeight = '0px';
-    } else {
-        section.classList.remove('collapsed');
-        const targetHeight = grid.scrollHeight;
-        grid.style.maxHeight = targetHeight + 'px';
-
-        const onEnd = function (ev) {
-            if (ev.propertyName !== 'max-height') return;
-            grid.removeEventListener('transitionend', onEnd);
-            if (!section.classList.contains('collapsed')) {
-                grid.style.maxHeight = '';
-            }
-        };
-        grid.addEventListener('transitionend', onEnd);
+    function restoreCategoryStates() {
+        document.querySelectorAll('.board-category').forEach(function (section) {
+            const id = section.getAttribute('data-category-id');
+            if (!id) return;
+            try {
+                if (localStorage.getItem(CONFIG.COLLAPSE_STORAGE_PREFIX + id) === '1') section.classList.add('collapsed');
+            } catch (ignore) {}
+        });
     }
 
-    if (instant) {
-        void grid.offsetHeight;
-        grid.style.transition = prevTransition;
-    }
-}
-
-function attachCategoryToggleEvents() {
-    if (attachCategoryToggleEvents._bound) return;
-    attachCategoryToggleEvents._bound = true;
-
-    document.addEventListener('click', function (e) {
-        const btn = e.target.closest('.category-toggle-btn');
-        if (!btn) return;
-        const categoryId = btn.getAttribute('data-category-id');
-        const section = document.querySelector('.board-category[data-category-id="' + categoryId + '"]');
-        if (!section) return;
-
-        const nextCollapsed = !section.classList.contains('collapsed');
-        setCategoryCollapsed(section, nextCollapsed, false);
-
-        try {
-            localStorage.setItem(CONFIG.COLLAPSE_STORAGE_PREFIX + categoryId, nextCollapsed ? '1' : '0');
-        } catch (ignore) {}
-    });
-}
-
-function restoreCategoryStates() {
-    document.querySelectorAll('.board-category').forEach(function (section) {
-        const id = section.getAttribute('data-category-id');
-        if (!id) return;
-        let shouldCollapse = false;
-        try {
-            shouldCollapse = localStorage.getItem(CONFIG.COLLAPSE_STORAGE_PREFIX + id) === '1';
-        } catch (ignore) {}
-        setCategoryCollapsed(section, shouldCollapse, true);
-    });
-}
     // =========================================================================
     // CONVERSION FUNCTIONS
     // =========================================================================
@@ -2256,6 +2213,12 @@ function restoreCategoryStates() {
         html += '</div></section>';
 
         container.innerHTML = html;
+        // Titles from the API may contain Unicode emoji — swap them now.
+        try {
+            if (window.emojiReplacer && typeof window.emojiReplacer.replaceSync === 'function') {
+                window.emojiReplacer.replaceSync(container);
+            }
+        } catch (e) {}
         attachProfileTipsToCards(container);
         return { count: topics.length };
     }
