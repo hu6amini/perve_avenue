@@ -29,7 +29,12 @@ var ForumEventBus = (function() {
             return;
         }
        
-        var index = events[eventName].indexOf(callback);
+        var index = -1;
+        for (var k = 0; k < events[eventName].length; k++) {
+            var h = events[eventName][k];
+            // also match handlers registered through once(callback)
+            if (h === callback || h._original === callback) { index = k; break; }
+        }
         if (index !== -1) {
             events[eventName].splice(index, 1);
             if (debug) console.log('[EventBus] Removed one from:', eventName);
@@ -40,9 +45,12 @@ var ForumEventBus = (function() {
         if (!events[eventName]) return [];
        
         var results = [];
-        for (var i = 0; i < events[eventName].length; i++) {
+        // Iterate a copy: a once() handler removes itself while the loop is
+        // running, and splicing the live array made the NEXT handler get skipped.
+        var handlers = events[eventName].slice();
+        for (var i = 0; i < handlers.length; i++) {
             try {
-                var result = events[eventName][i](data);
+                var result = handlers[i](data);
                 results.push(result);
             } catch(e) {
                 console.error('[EventBus] Error in ' + eventName + ' handler:', e);
@@ -55,9 +63,10 @@ var ForumEventBus = (function() {
    
     function once(eventName, callback) {
         var wrapper = function(data) {
-            callback(data);
             off(eventName, wrapper);
+            return callback(data);
         };
+        wrapper._original = callback;
         on(eventName, wrapper);
     }
    
