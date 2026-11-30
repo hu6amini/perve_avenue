@@ -60,11 +60,9 @@ const BreadcrumbsModule = (function () {
     // UTILITIES
     // =========================================================================
     const escapeHtml = (str) => {
-    if (str == null) return '';
-    const div = document.createElement('div');
-    div.textContent = String(str);
-    return div.innerHTML;
-};
+        if (str == null) return '';
+        return String(str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+    };
 
     // Avatar background colours for first-letter avatars. Keep in sync with
     // AVATAR_COLORS / getColorFromNickname in top-menu.js and boards.js so
