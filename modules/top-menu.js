@@ -601,16 +601,19 @@ function getGroupClass(user) {
         return frag;
     }
 
-    function buildTopAction(item) {
+function buildTopAction(item) {
+        const accessibleName = item.badge ? `${item.label} (${item.badge})` : item.label;
+
         if (item.type === 'submenu') {
             const wrap = h('div', { className: 'mfn-dropdown' });
             const trigger = h('button', {
-                type: 'button', 
+                type: 'button',
                 className: 'mfn-action mfn-action--has-menu',
-                'aria-haspopup': 'true', 
+                'aria-haspopup': 'true',
                 'aria-expanded': 'false',
-                'data-menu-label': item.label, 
-                'data-tippy-content': item.label, // <── CHANGED
+                'aria-label': accessibleName,
+                'data-menu-label': item.label,
+                'data-tippy-content': item.label,
                 innerHTML: icon(item.icon) + '<span class="mfn-action-label">' + escapeHtml(item.label) + '</span>' +
                     (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '') +
                     '<i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>'
@@ -626,10 +629,13 @@ function getGroupClass(user) {
         const attrs = {
             type: tag === 'button' ? 'button' : undefined,
             className: 'mfn-action' + (item.className ? ' ' + item.className : ''),
-            role: item.role || undefined, tabindex: item.tabindex || undefined,
+            'aria-label': accessibleName,
+            role: item.role || undefined,
+            tabindex: item.tabindex || undefined,
             href: tag === 'a' ? (item.href || '#') : undefined,
-            onclick: item.onclick || undefined, 'data-toggle': item.dataToggle || undefined,
-            'data-menu-label': item.label, // <── ADD THIS LINE
+            onclick: item.onclick || undefined,
+            'data-toggle': item.dataToggle || undefined,
+            'data-menu-label': item.label,
             'data-tippy-content': item.label,
             innerHTML: icon(item.icon) + '<span class="mfn-action-label">' + escapeHtml(item.label) + '</span>' +
                 (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '')
@@ -1038,10 +1044,12 @@ function getGroupClass(user) {
         return null;
     }
 
-    function buildDrawerLink(item) {
+function buildDrawerLink(item) {
+        const accessibleName = item.badge ? `${item.label} (${item.badge})` : item.label;
         const a = h('a', {
             className: 'mfn-dd-link mfn-dr-link' + (item.className ? ' ' + item.className : ''),
             href: item.href || '#',
+            'aria-label': accessibleName,
             'data-menu-label': item.label
         });
         if (item.onclick) a.setAttribute('onclick', item.onclick);
