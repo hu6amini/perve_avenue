@@ -123,43 +123,59 @@
             }
         } catch (error) {
             log('Failed to initialize ' + module.name + ': ' + error.message, 'error');
+            module.failed = true;   // threw: don't keep retrying it
             moduleStatus.set(module.name, { status: 'failed', error: error.message });
         }
         return false;
     }
     
-    async function initializeAllModules() {
-        log('Initializing all modules...');
-       
+    async function runInitPasses() {
         var maxAttempts = 10;
         var attempt = 0;
-        var remainingModules = modules.filter(function(m) { return m.enabled && !m.initialized; });
-       
+        var remainingModules = modules.filter(function(m) { return m.enabled && !m.initialized && !m.failed; });
+
         while (remainingModules.length > 0 && attempt < maxAttempts) {
             var initializedAny = false;
-           
+
             for (var i = 0; i < modules.length; i++) {
                 var module = modules[i];
-                if (module.enabled && !module.initialized) {
+                if (module.enabled && !module.initialized && !module.failed) {
                     if (await initializeModule(module)) {
                         initializedAny = true;
                     }
                 }
             }
-           
+
             if (!initializedAny) break;
-            remainingModules = modules.filter(function(m) { return m.enabled && !m.initialized; });
+            remainingModules = modules.filter(function(m) { return m.enabled && !m.initialized && !m.failed; });
             attempt++;
         }
-       
+    }
+
+    async function initializeAllModules() {
+        log('Initializing all modules...');
+
+        await runInitPasses();
+
+        // A module can be waiting on something that loads after the first pass
+        // (the Twemoji library, the core observer). Previously it was abandoned
+        // for good; now unmet dependencies are retried for up to ~5 s.
+        for (var retry = 0; retry < 20; retry++) {
+            var waiting = modules.filter(function(m) { return m.enabled && !m.initialized && !m.failed; });
+            if (waiting.length === 0) break;
+            await new Promise(function(resolve) { setTimeout(resolve, 250); });
+            await runInitPasses();
+        }
+
         var failedModules = modules.filter(function(m) { return m.enabled && !m.initialized; });
         if (failedModules.length > 0) {
-            log('Warning: ' + failedModules.length + ' modules failed to initialize', 'warn');
+            log('Warning: ' + failedModules.length + ' modules failed to initialize: ' +
+                failedModules.map(function(m) { return m.name; }).join(', '), 'warn');
         }
-       
+
         return modules.filter(function(m) { return m.initialized; }).length;
     }
-    
+
     // ============================================================================
     // DEPENDENCY CHECKING (Core)
     // ============================================================================
