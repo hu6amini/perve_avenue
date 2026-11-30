@@ -824,7 +824,7 @@ async function openLikesModal(pid, triggerEl) {
                         '<div class="modern-like-item ' + groupClass + '" data-user-id="' + user.id + '" tabindex="0" role="button" aria-label="View profile of ' + escapedNickname + '">' +
                             '<div class="modern-like-avatar-wrapper">' +
                                 '<img class="modern-like-avatar" src="' + avatarData.url + '" alt="Avatar of ' + escapedNickname + '" loading="lazy" decoding="async" width="48" height="48">' +
-                                '<span class="modern-status-dot ' + statusClass + '" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span>' +
+                                '<span class="modern-status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span>' +
                             '</div>' +
                             '<div class="modern-like-info" data-user-id="' + user.id + '">' +
                                 '<div class="modern-like-name-row">' +
@@ -842,7 +842,7 @@ async function openLikesModal(pid, triggerEl) {
                         '<div class="modern-like-item ' + groupClass + '" data-user-id="' + user.id + '" tabindex="0" role="button" aria-label="View profile of ' + escapedNickname + '">' +
                             '<div class="modern-like-avatar-wrapper">' +
                                 '<div class="modal-initial-avatar" style="background-color: #' + avatarData.bgColor + ';">' + escapeHtml(avatarData.initial) + '</div>' +
-                                '<span class="modern-status-dot ' + statusClass + '" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span>' +
+                                '<span class="modern-status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span>' +
                             '</div>' +
                             '<div class="modern-like-info" data-user-id="' + user.id + '">' +
                                 '<div class="modern-like-name-row">' +
