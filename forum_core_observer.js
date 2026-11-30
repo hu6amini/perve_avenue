@@ -48,7 +48,7 @@ class ForumCoreObserver {
             subtree: true,
             characterData: true,
             attributes: true,
-            attributeFilter: ['class', 'id', 'style', 'data-*', 'src', 'href']
+            attributeFilter: ['class', 'id', 'style', 'src', 'href']   // exact names only; the old 'data-*' entry never matched anything
         },
         performance: {
             maxProcessingTime: 16,
