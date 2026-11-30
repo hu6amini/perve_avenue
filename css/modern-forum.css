@@ -2,31 +2,51 @@
    MIDNIGHT EMERALD — NON-CRITICAL CSS
    Loaded deferred (<link rel="preload" as="style" onload=...>).
    ------------------------------------------------------------
-   1.  Modern Post Card
-   2.  Group-specific avatar borders (posts)
-   3.  Modern Blog Card
-   4.  Embedded links & Rich link previews
-   5.  Modern Quote
-   6.  Modern Spoiler
-   7.  Modern Code
-   8.  Modern Poll
-   9.  Modern Attachment
-   10. User tags (@-mentions)
-   11. Tooltips (Tippy.js)
-   12. Likes / Report / Notify Modals (+ group borders)
-   13. Loading shimmer & utilities
-   14. Navigation — Breadcrumbs, Pagination, Topic header
-   15. Members & Group cards
-   16. Summary header
-   17. Modern Stats, Online page, Groups legend
-   18. Unified modern cards (boards / topics / latest posts)
-   19. Modern Messenger (TipTap editor, messages, contacts)
-   20. Modern Emoji Picker
-   21. Form controls — checkbox / radio
-   22. Modal animations
-   23. Consolidated responsive (≤680px)
-   24. Reduced motion
+   2. GROUP-SPECIFIC AVATAR BORDERS (POSTS)
+   3. MODERN BLOG CARD
+   4. EMBEDDED LINKS & RICH LINK PREVIEWS
+   5. MODERN QUOTE
+   6. MODERN SPOILER
+   7. MODERN CODE
+   8. MODERN POLL
+   9. MODERN ATTACHMENT
+   10. USER TAGS (@-mentions)
+   10a. NSFW (click to reveal)
+   10b. SEMANTIC TEXT COLORS
+   11. TOOLTIPS (Tippy.js)
+   12. LIKES / REPORT / NOTIFY MODALS
+   12b. REPORT MODAL — content, fields, actions
+   12c. REPORT-NOTIFY MODAL — tabs, report list, group management
+   13. LOADING SHIMMER & UTILITIES
+   14. NAVIGATION — BREADCRUMBS, PAGINATION, TOPIC HEADER
+   15. MEMBERS & GROUP CARDS
+   16. SUMMARY HEADER (body#send)
+   17. MODERN STATS, ONLINE PAGE, GROUPS LEGEND
+   18. UNIFIED MODERN CARDS (boards / topics / latest posts)
+   19. MODERN MESSENGER — TipTap editor, messages, contacts
+   20. MODERN EMOJI PICKER
+   21. FORM CONTROLS — CHECKBOX / RADIO
+   22. MODAL ANIMATIONS
+   23. CONSOLIDATED RESPONSIVE  (≤680px)
+   24. REDUCED MOTION
+   25. MOBILE MENU SHEETS + TOOLBAR REFINEMENTS
+   26. READ RECEIPT POST
+   28. SIMILAR TOPICS
+   29. CUSTOM REACTION POPUP
+   30. Modern Chat — ModernChat module (FAB + slide-over panel)
    ============================================================ */
+
+/* ------------------------------------------------------------
+   0. ON-PRIMARY SURFACES
+   White text needs 4.5:1. The brand emerald (#059669) gives 3.77:1 in the
+   dark theme, so filled buttons / badges use emerald-700 (5.48:1) and
+   emerald-800 on hover (7.68:1). In the light theme these equal the existing
+   --primary-color / --primary-dark, so nothing changes there.
+   ------------------------------------------------------------ */
+:root {
+  --btn-primary-bg: #047857;
+  --btn-primary-bg-hover: #065F46;
+}
 
 /* ------------------------------------------------------------
    1. MODERN POST CARD
@@ -39,12 +59,11 @@
   margin-bottom: var(--space-lg);
   transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.2s ease;
   overflow: hidden;
-  will-change: transform;
-  scroll-margin-top: 64px;
+  scroll-margin-top: calc(var(--mfn-h, 64px) + var(--space-sm));
 }
 .post-card:hover {
   box-shadow: var(--shadow-md);
-  transform: translateY(calc(var(--phi-inverse) * -2px));
+  transform: translateY(-2px);
   border-color: rgba(5, 150, 105, 0.4);
 }
 
@@ -160,7 +179,7 @@
   font-family: 'Quicksand', 'Bree Serif', system-ui, sans-serif;
   font-weight: 600;
   color: white;
-  background-color: var(--primary-color);
+  background-color: var(--btn-primary-bg);
   border: 2px solid var(--primary-color);
   cursor: pointer;
   transition: transform 0.2s cubic-bezier(0.2, 0.9, 0.4, 1.1), box-shadow 0.2s ease, border-color 0.2s ease;
@@ -228,7 +247,7 @@
 .user-group { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 
 .role-badge {
-  background: var(--primary-color);
+  background: var(--btn-primary-bg);
   border-radius: 40px;
   padding: 0.2rem 0.8rem;
   font-size: 0.7rem;
@@ -1572,8 +1591,8 @@
 .poll-actions { align-items: center; display: flex; gap: 8px; }
 .poll-btn {
   align-items: center;
-  background: var(--primary-color);
-  border: 1px solid var(--primary-color);
+  background: var(--btn-primary-bg);
+  border: 1px solid var(--btn-primary-bg);
   border-radius: var(--radius);
   color: #FFF;
   cursor: pointer;
@@ -1589,8 +1608,8 @@
   line-height: 1;
 }
 .poll-btn:hover {
-  background: var(--primary-dark);
-  border-color: var(--primary-dark);
+  background: var(--btn-primary-bg-hover);
+  border-color: var(--btn-primary-bg-hover);
   color: #FFF;
   transform: translateY(calc(var(--phi-inverse) * -1px));
 }
@@ -1625,7 +1644,7 @@
   bottom: var(--space-lg);
   right: var(--space-lg);
   padding: var(--pad-3) var(--pad-5);
-  background: var(--primary-color);
+  background: var(--btn-primary-bg);
   color: white;
   border-radius: var(--radius);
   box-shadow: var(--shadow-lg);
@@ -2235,7 +2254,7 @@
   display: inline-block;
   padding: 2px 8px;
   border-radius: var(--radius-full);
-  background: var(--primary-color);
+  background: var(--btn-primary-bg);
   color: white;
   font-size: 0.65rem;
   font-weight: 600;
@@ -2459,7 +2478,7 @@ body.modal-open {
   font-family: 'Quicksand', 'Bree Serif', system-ui, sans-serif;
   font-weight: 600;
   color: white;
-  background-color: var(--primary-color);
+  background-color: var(--btn-primary-bg);
   border: 2px solid var(--primary-color);
   cursor: pointer;
   transition: transform 0.2s cubic-bezier(0.2, 0.9, 0.4, 1.1), box-shadow 0.2s ease, border-color 0.2s ease;
@@ -3794,7 +3813,7 @@ body.modal-open {
   padding: 0.2rem 0.8rem;
   border-radius: 40px;
   font-weight: 600;
-  background: var(--primary-color);
+  background: var(--btn-primary-bg);
   color: white;
 }
 .group-membership-form { display: inline-block; }
@@ -3909,7 +3928,7 @@ section.modern-stats {
   font-weight: 500;
   text-decoration: none;
   color: white;
-  background: var(--primary-color);
+  background: var(--btn-primary-bg);
   transition: opacity 0.2s;
 }
 .group-badge:hover { opacity: 0.85; }
@@ -4293,7 +4312,7 @@ section.modern-stats {
   justify-content: center;
   font-weight: 600;
   color: white;
-  background-color: var(--primary-color);
+  background-color: var(--btn-primary-bg);
   line-height: 1;
 }
 .mini-avatar.group-founder          { border-color: var(--group-founder) !important; }
@@ -4391,7 +4410,7 @@ section.modern-stats {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--primary-color);
+  background: var(--btn-primary-bg);
   color: #fff;
   font-size: calc(36px * 0.618);
   font-weight: 600;
@@ -4961,7 +4980,7 @@ section.modern-stats {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--primary-color);
+  background: var(--btn-primary-bg);
   color: #fff;
   border-radius: var(--radius-sm);
   font-family: "Font Awesome 6 Pro";
@@ -5196,11 +5215,11 @@ lite-vimeo.lite-activated > .lite-embed-playbtn { display: none; }
 .modern-btn i { margin-right: var(--space-xs); 
 }
 .modern-btn-primary { 
-  background: var(--primary-color); 
+  background: var(--btn-primary-bg); 
   color: white; 
 }
 .modern-btn-primary:hover { 
-  background: var(--primary-dark); 
+  background: var(--btn-primary-bg-hover); 
   text-decoration: none;
   transform: translateY(-1px); 
 }
@@ -5226,7 +5245,7 @@ lite-vimeo.lite-activated > .lite-embed-playbtn { display: none; }
 }
 .modern-btn-primary:disabled:hover,
 .modern-btn-primary[aria-disabled="true"]:hover {
-  background: var(--primary-color);
+  background: var(--btn-primary-bg);
   transform: none !important;
 }
 .modern-btn-secondary:disabled:hover,
@@ -5944,7 +5963,7 @@ input[type="radio"]:checked::before {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--primary-color);
+  background: var(--btn-primary-bg);
   color: #fff;
   font-weight: 600;
   font-size: calc(28px * 0.5);
@@ -6770,7 +6789,7 @@ body.has-docked-editor {
 .mc-header-btn {
     width: 32px;
     height: 32px;
-    border-radius: var(--radius-sm, 8px);
+    border-radius: var(--radius-sm);
     border: none;
     background: transparent;
     color: var(--text-secondary, #6B7280);
@@ -6830,7 +6849,7 @@ body.has-docked-editor {
     align-items: center;
     gap: 8px;
     padding: 4px 6px;
-    border-radius: var(--radius-sm, 8px);
+    border-radius: var(--radius-sm);
     color: var(--text-primary, #111827);
     text-decoration: none;
     font-size: 13px;
@@ -7009,7 +7028,7 @@ body.has-docked-editor {
 .mc-message .hb-text-content img {
     max-width: 100%;
     height: auto;
-    border-radius: var(--radius-sm, 8px);
+    border-radius: var(--radius-sm);
 }
 .mc-message .hb-text-content img.twemoji {
     display: inline-block;
@@ -7106,7 +7125,7 @@ body.has-docked-editor {
     transition: opacity 0.12s ease, transform 0.12s ease;
     pointer-events: none;
     background: var(--surface-color, #FFFFFF);
-    border-radius: var(--radius-sm, 8px);
+    border-radius: var(--radius-sm);
     padding: 2px;
     box-shadow: var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.05));
 }
@@ -7118,7 +7137,7 @@ body.has-docked-editor {
 .mc-message-action {
     width: 26px;
     height: 26px;
-    border-radius: var(--radius-sm, 8px);
+    border-radius: var(--radius-sm);
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-secondary, #6B7280);
@@ -7163,7 +7182,7 @@ body.has-docked-editor {
 .mc-toolbar button {
     width: 28px;
     height: 28px;
-    border-radius: var(--radius-sm, 8px);
+    border-radius: var(--radius-sm);
     border: none;
     background: transparent;
     color: var(--text-secondary, #6B7280);
@@ -7185,7 +7204,7 @@ body.has-docked-editor {
 .mc-toolbar .mc-btn-emoji {
     width: 28px;
     height: 28px;
-    border-radius: var(--radius-sm, 8px);
+    border-radius: var(--radius-sm);
     border: none;
     background: transparent;
     color: var(--text-secondary, #6B7280);
@@ -7225,7 +7244,7 @@ body.has-docked-editor {
 .mc-composer-btn {
     width: 32px;
     height: 32px;
-    border-radius: var(--radius-sm, 8px);
+    border-radius: var(--radius-sm);
     border: none;
     background: transparent;
     color: var(--text-secondary, #6B7280);
@@ -7374,7 +7393,7 @@ body.has-docked-editor {
     height: 32px;
     border: none;
     background: transparent;
-    border-radius: var(--radius-sm, 8px);
+    border-radius: var(--radius-sm);
     cursor: pointer;
     font-size: 18px;
     padding: 0;
@@ -7438,7 +7457,7 @@ body.has-docked-editor {
 }
 .mc-btn-secondary {
     padding: 8px 14px;
-    border-radius: var(--radius-sm, 8px);
+    border-radius: var(--radius-sm);
     border: 1px solid var(--border-color-strong, #D1D5DB);
     background: var(--surface-color, #FFFFFF);
     color: var(--text-primary, #111827);
@@ -8824,3 +8843,40 @@ html.mfn-drawer-open { overflow: hidden; }
     line-height: 1;
 }
 .mfn-drawer .mfn-chev + .mfn-badge { margin-left: 0; }
+
+
+/* ------------------------------------------------------------
+   31. INPUT MODALITY, FORCED COLOURS, PRINT
+   ------------------------------------------------------------ */
+
+/* Touch: hover lifts stick after a tap, and 32px icon buttons are too small. */
+@media (hover: none) {
+  .post-card:hover {
+    transform: none;
+    box-shadow: var(--shadow);
+    border-color: var(--border-color);
+  }
+}
+@media (pointer: coarse) {
+  :root { --btn-height: 2.75rem; }      /* 44px */
+}
+
+/* Windows high-contrast / forced-colors: keep boundaries visible. */
+@media (forced-colors: active) {
+  .post-card,
+  .action-icon,
+  .modern-btn,
+  .mfn-drawer,
+  .modern-report-container { border: 1px solid CanvasText; }
+  .mfn-badge { forced-color-adjust: none; }
+}
+
+/* Print: posts only. */
+@media print {
+  .mfn, .mfn-drawer, .mfn-scrim, .mc-fab, .quote-queue-bar,
+  .slick_carousel, .carousel-wrapper, .post-actions, #modern-editor-fastreply,
+  .modern-report-overlay { display: none !important; }
+  body { padding-top: 0; background: #fff; color: #000; }
+  .post-card { box-shadow: none; border-color: #999; break-inside: avoid; transform: none; }
+  a { color: inherit; text-decoration: underline; }
+}
