@@ -384,6 +384,10 @@
 
         applyLazyAttributes(img);
 
+        // Every <img> needs an alt attribute. Where the source markup has none
+        // (signatures, platform ads), mark it decorative rather than leave it off.
+        if (!img.hasAttribute('alt')) img.setAttribute('alt', '');
+
         if (state.processed.has(img)) return;
 
         if (shouldSkip(img.src, img)) {
