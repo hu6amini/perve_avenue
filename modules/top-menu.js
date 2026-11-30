@@ -578,9 +578,13 @@ function getGroupClass(user) {
                 frag.appendChild(det);
                 return;
             }
-            const a = h('a', {
+            // Actions with no real destination (javascript: / empty / "#") are buttons:
+            // an <a> without a crawlable href is flagged and is the wrong semantics.
+            const isAction = !item.href || item.href === '#' || /^javascript:/i.test(item.href);
+            const a = h(isAction ? 'button' : 'a', {
+                type: isAction ? 'button' : undefined,
                 className: 'mfn-dd-link' + (item.bold ? ' mfn-dd-link--bold' : '') + (item.className ? ' ' + item.className : ''),
-                href: item.href || undefined, onclick: item.onclick || undefined,
+                href: isAction ? undefined : item.href, onclick: item.onclick || undefined,
                 role: item.role || undefined, tabindex: item.tabindex || undefined
             });
             if (item.dataToggle) a.setAttribute('data-toggle', item.dataToggle);
@@ -609,6 +613,7 @@ function getGroupClass(user) {
                 className: 'mfn-action mfn-action--has-menu',
                 'aria-haspopup': 'true', 
                 'aria-expanded': 'false',
+                'aria-label': item.label,
                 'data-menu-label': item.label, 
                 'data-tippy-content': item.label, // <── CHANGED
                 innerHTML: icon(item.icon) + '<span class="mfn-action-label">' + escapeHtml(item.label) + '</span>' +
@@ -630,6 +635,7 @@ function getGroupClass(user) {
             href: tag === 'a' ? (item.href || '#') : undefined,
             onclick: item.onclick || undefined, 'data-toggle': item.dataToggle || undefined,
             'data-menu-label': item.label, // <── ADD THIS LINE
+            'aria-label': item.label,
             'data-tippy-content': item.label,
             innerHTML: icon(item.icon) + '<span class="mfn-action-label">' + escapeHtml(item.label) + '</span>' +
                 (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '')
@@ -1039,9 +1045,11 @@ function getGroupClass(user) {
     }
 
     function buildDrawerLink(item) {
-        const a = h('a', {
+        const isAction = !item.href || item.href === '#' || /^javascript:/i.test(item.href);
+        const a = h(isAction ? 'button' : 'a', {
+            type: isAction ? 'button' : undefined,
             className: 'mfn-dd-link mfn-dr-link' + (item.className ? ' ' + item.className : ''),
-            href: item.href || '#',
+            href: isAction ? undefined : item.href,
             'data-menu-label': item.label
         });
         if (item.onclick) a.setAttribute('onclick', item.onclick);
@@ -1188,6 +1196,40 @@ function getGroupClass(user) {
         }
     }
 
+    // ─── Legacy links that Lighthouse reports as "not crawlable" ───────────
+    // The legacy menu, the hidden legacy posts and the moderation list are full of
+    // <a href="javascript:void(0)" onclick="…"> and <a onclick="…"> with no href.
+    // They only exist so our modern UI can click them, so give them a harmless
+    // "#" href and cancel the navigation in the capture phase (inline onclick /
+    // jQuery handlers still run). Only anchors touched here are cancelled.
+    function sanitizeLegacyAnchors(root) {
+        (root || document).querySelectorAll('a').forEach(function (a) {
+            if (a.hasAttribute('data-ff-neutral')) return;
+            if (a.closest('.lg-outer, .lg-container, #modern-forum-nav, .mfn-drawer')) return;
+            const href = a.getAttribute('href');
+            const noHref = href === null;
+            if (!noHref && !/^javascript:/i.test(href)) return;
+            // plain named anchors (id / name only) are not links
+            if (noHref && !a.hasAttribute('onclick') && !a.hasAttribute('target') &&
+                !a.textContent.trim() && !a.querySelector('img, i, span')) return;
+            a.setAttribute('href', '#');
+            a.setAttribute('data-ff-neutral', '');
+        });
+    }
+
+    function initLegacyAnchorCleanup() {
+        document.addEventListener('click', function (e) {
+            const a = e.target.closest && e.target.closest('a[data-ff-neutral]');
+            if (a) e.preventDefault();
+        }, true);
+        const run = function () { sanitizeLegacyAnchors(document); };
+        if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 2500 });
+        else setTimeout(run, 1500);
+        // the legacy scroll-to-top arrow has no text at all
+        const up = document.getElementById('f_up');
+        if (up && !up.getAttribute('aria-label')) up.setAttribute('aria-label', 'Back to top');
+    }
+
     function onScroll() {
         const y = window.scrollY;
         if (!navEl) return;
@@ -1331,6 +1373,7 @@ function getGroupClass(user) {
             buildDrawer(data);
             attachDrawer();
         }
+        initLegacyAnchorCleanup();
 
         if (apiUserPending) {
             apiUserPending.then(function (u) {
