@@ -46,6 +46,14 @@
 :root {
   --btn-primary-bg: #047857;
   --btn-primary-bg-hover: #065F46;
+  /* Coloured TEXT (not fills/borders): the brand violet/emerald are too dark
+     on dark surfaces (violet #7C3AED = 2.9:1 on a tinted poll row). */
+  --secondary-text: #A78BFA;   /* 6.1:1 on the tinted poll row */
+  --accent-text: #10B981;      /* 6.2:1 on the tinted poll row / 5.8:1 on cards */
+}
+[data-theme="emerald-light"] {
+  --secondary-text: #6D28D9;   /* 5.7:1 */
+  --accent-text: #047857;      /* 5.5:1 */
 }
 
 /* ------------------------------------------------------------
@@ -1526,7 +1534,7 @@
   font-weight: 500;
   margin: 0;
 }
-.poll-choice.max .choice-label { color: var(--secondary-color); font-weight: 600; }
+.poll-choice.max .choice-label { color: var(--secondary-text); font-weight: 600; }
 .choice-label strong { font-weight: 700; }
 
 .choice-stats { align-items: center; display: flex; gap: var(--space-md); margin-left: auto; }
@@ -1537,7 +1545,7 @@
   min-width: 50px;
   text-align: right;
 }
-.poll-choice.max .choice-percentage { color: var(--secondary-color); font-weight: 700; }
+.poll-choice.max .choice-percentage { color: var(--secondary-text); font-weight: 700; }
 .choice-bar {
   background: var(--bg-color);
   border-radius: var(--radius-sm);
@@ -1560,7 +1568,7 @@
   min-width: 40px;
   text-align: right;
 }
-.poll-choice.max .choice-votes { color: var(--secondary-color); font-weight: 600; }
+.poll-choice.max .choice-votes { color: var(--secondary-text); font-weight: 600; }
 
 .poll-footer {
   align-items: center;
@@ -1578,11 +1586,11 @@
   flex: 1;
   margin: 0;
 }
-.poll-message strong { color: var(--primary-color); font-weight: 600; }
+.poll-message strong { color: var(--accent-text); font-weight: 600; }
 .poll-message .poll-choice-name {
   background: rgba(5, 150, 105, 0.15);
   border-radius: var(--radius-sm);
-  color: var(--primary-color);
+  color: var(--accent-text);
   display: inline-block;
   font-weight: 600;
   margin: 0 4px;
@@ -8879,4 +8887,34 @@ html.mfn-drawer-open { overflow: hidden; }
   body { padding-top: 0; background: #fff; color: #000; }
   .post-card { box-shadow: none; border-color: #999; break-inside: avoid; transform: none; }
   a { color: inherit; text-decoration: underline; }
+}
+
+
+/* ------------------------------------------------------------
+   32. ACCESSIBILITY FIXES FROM PAGESPEED / LIGHTHOUSE
+   ------------------------------------------------------------ */
+
+/* Menu actions with no destination are <button>s now (they were
+   <a href="javascript:void(0)">, which Lighthouse reports as uncrawlable). */
+button.mfn-dd-link {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  width: 100%;
+  cursor: pointer;
+}
+
+/* Legacy scroll-to-top arrow: 44px target, parked above the chat button so
+   the two never overlap (overlap/spacing is what the touch-target audit flags). */
+#f_up.UP {
+  position: fixed;
+  right: var(--space-lg);
+  bottom: calc(var(--space-lg) + 56px + var(--space-sm));
+  width: 44px;
+  height: 44px;
+  z-index: 9990;
 }
