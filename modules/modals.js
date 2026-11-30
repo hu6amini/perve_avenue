@@ -274,6 +274,16 @@ var ModalsModule = (function() {
 
     async function fetchUsersFromApi(userIds) {
         if (!userIds || userIds.length === 0) return [];
+        // Shared cache + batching: ids asked for together become one
+        // /api.php?mid=a,b,c request, and anything already known is reused.
+        if (globalThis.ForumApiCache && typeof globalThis.ForumApiCache.getUser === 'function') {
+            try {
+                var found = await Promise.all(userIds.map(function (id) {
+                    return globalThis.ForumApiCache.getUser(id);
+                }));
+                return found.filter(Boolean);
+            } catch (error) { /* fall through to the direct request */ }
+        }
         try {
             var response = await fetch('/api.php?mid=' + userIds.join(','));
             var data = await response.json();
