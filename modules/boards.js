@@ -157,11 +157,9 @@ const ForumBoardsModule = (function () {
     // UTILITIES
     // =========================================================================
         const escapeHtml = (str) => {
-        if (typeof str !== 'string') return '';
-        const div = document.createElement('div');
-        div.textContent = str;
-        return div.innerHTML;
-    };
+            if (str == null) return '';
+            return String(str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+        };
 
     const decodeHtmlEntities = (str) => {
         if (!str || typeof str !== 'string') return str || '';
