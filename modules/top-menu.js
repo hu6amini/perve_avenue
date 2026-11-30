@@ -221,7 +221,9 @@ function getGroupClass(user) {
         let timer;
         try {
             const request = cache
-                ? cache.get(ep)
+                ? (cache.getUser
+                    ? cache.getUser(mid).then(u => { if (!u) return null; const o = {}; o['m' + mid] = u; return o; })
+                    : cache.get(ep))
                 : fetch(ep, { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null);
             const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), API_TIMEOUT_MS); });
             return pickUser(await Promise.race([request, timeout]), mid);
