@@ -5265,6 +5265,31 @@ function hydrateIpFromLegacy(postsData, container) {
     } catch (e) { /* observer path will still handle it */ }
 }
 
+function isTopicDataStale(topicData) {
+    const legacy = document.querySelectorAll('.post[id^="ee"]');
+    if (legacy.length === 0 || !topicData || !Array.isArray(topicData.messages)) return false;
+
+    const norm = function (t) { return String(t || '').replace(/\s+/g, ' ').trim(); };
+    const apiIds = new Set(topicData.messages.map(function (m) { return String(m.id); }));
+    const legacyIds = new Set();
+    legacy.forEach(function (el) { legacyIds.add(el.id.slice(2)); });
+
+    // A post the page has but the API doesn't (new), or the reverse (deleted).
+    for (const id of legacyIds) if (!apiIds.has(id)) return true;
+    for (const id of apiIds) if (!legacyIds.has(id)) return true;
+
+    // Same posts, but edited since the API copy was made.
+    for (const msg of topicData.messages) {
+        const el = document.getElementById('ee' + msg.id);
+        const legacyEdit = el && el.querySelector('.edit');
+        if (!legacyEdit) continue;
+        const m = String(msg.content || '').match(/<span class="edit">([\s\S]*?)<\/span>/);
+        const apiEdit = m ? norm(m[1].replace(/<[^>]*>/g, '')) : '';
+        if (norm(legacyEdit.textContent) !== apiEdit) return true;
+    }
+    return false;
+}
+
 async function convertAllPostsViaApi() {
     if (document.body.id !== 'topic' && document.body.id !== 'blog') return null;
     const urlParams = new URLSearchParams(window.location.search);
@@ -5274,8 +5299,21 @@ async function convertAllPostsViaApi() {
 const rawSt = urlParams.get('st') || '0';
 const postStartOffset = await resolveStOffset(topicId, rawSt);
 
-const topicData = await fetchTopicPage(topicId, postStartOffset);
+let topicData = await fetchTopicPage(topicId, postStartOffset);
     if (!topicData) return null;
+
+    // The legacy .post nodes are rendered by the server for this very request,
+    // so they are always current, while api.php can be served stale for minutes.
+    // If the two disagree (a new or deleted post, a newer edit marker), refetch
+    // once with a cache-buster instead of rendering outdated cards. Covers posts
+    // made from another device/tab and anything the session flag can't know about.
+    if (isTopicDataStale(topicData)) {
+        console.warn('[PostsModule] API data is behind the page — refetching fresh');
+        try { if (globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.markDirty) globalThis.ForumApiPrefetch.markDirty(); } catch (e) {}
+        _forceBustOnNextFetch = true;
+        const fresh = await fetchTopicPage(topicId, postStartOffset);
+        if (fresh) topicData = fresh;
+    }
 
     const viewerContext = await resolveViewerContext();
 
