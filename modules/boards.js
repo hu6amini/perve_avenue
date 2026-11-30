@@ -323,7 +323,9 @@ const ForumBoardsModule = (function () {
         let timer;
         try {
             const request = cache
-                ? cache.get(ep)
+                ? (cache.getUser
+                    ? cache.getUser(key).then(function (u) { if (!u) return null; const o = {}; o['m' + key] = u; return o; })
+                    : cache.get(ep))
                 : fetch(ep, { credentials: 'same-origin' }).then(function (r) { return r.ok ? r.json() : null; });
             const timeout = new Promise(function (resolve) {
                 timer = setTimeout(function () { resolve(null); }, timeoutMs || CONFIG.API_TIMEOUT);
