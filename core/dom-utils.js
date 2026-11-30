@@ -223,17 +223,23 @@ var ForumDOMUtils = (function() {
     // ============================================================================
     // HTML ESCAPING
     // ============================================================================
+    // Escapes &, <, >, " and ' so the result is safe in text AND in quoted
+    // attribute values. (The old textContent->innerHTML version left quotes alone,
+    // so a value containing " could break out of an attribute, and 0 became ''.)
     function escapeHtml(text) {
-        if (!text) return '';
-        var div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        if (text == null) return '';
+        return String(text).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
     }
+    // <textarea> holds its content as plain text, so decoding entities this way
+    // never creates elements. (A detached <div>.innerHTML would still start
+    // loading <img> and fire onerror.)
     function unescapeHtml(html) {
         if (!html) return '';
-        var div = document.createElement('div');
-        div.innerHTML = html;
-        return div.textContent;
+        var ta = document.createElement('textarea');
+        ta.innerHTML = html;
+        return ta.value;
     }
     // ============================================================================
     // SCROLL & POSITION
@@ -332,8 +338,9 @@ var ForumDOMUtils = (function() {
     }
     function once(element, event, callback, useCapture) {
         var wrapper = function(e) {
+            // removeEventListener only matches when the capture flag matches too
+            if (element) element.removeEventListener(event, wrapper, useCapture || false);
             callback(e);
-            off(element, event, wrapper);
         };
         on(element, event, wrapper, useCapture);
     }
