@@ -243,7 +243,7 @@ whenBodyReady(() => {
 
             const resultsA = await Promise.allSettled([
                 loadScript("https://cdn.jsdelivr.net/npm/tippy.js@6.3.7/dist/tippy-bundle.umd.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@dc0c6a8fc430fb51506c7dd60ecc98fd0a590e30/media-optimizer.min.js"),
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@ec8086a69cc8f884b390cbc59caffc9b8a81ca04/media-optimizer.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@1977fabb5553b0f825fa92671a03b2ae26c67702/core/event-bus.min.js")
             ]);
             const failedA = resultsA.filter(r => r.status === 'rejected');
@@ -328,7 +328,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.mediaContent)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@9319f66729175b5310e8d06e160b27fa06752f20/modules/posts.min.js")
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@17edb043681878e829a319d3ba2f5927857c60e1/modules/posts.min.js")
                     );
                 }
 
