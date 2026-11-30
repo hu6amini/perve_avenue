@@ -366,12 +366,11 @@ var ModernChat = (function () {
                url.indexOf('default_avatar') !== -1;
     }
 
-    function fetchUserData(mid) {
-        if (mid == null) return Promise.resolve(null);
-        var numericId = String(mid).replace(/\D/g, '');
-        if (!numericId) return Promise.resolve(null);
-        if (userDataCache.has(numericId)) return Promise.resolve(userDataCache.get(numericId));
-
+    // Chat renders every message at once, so the same author used to be fetched
+    // once per message (13 identical requests in one burst). Lookups now go
+    // through the shared ForumApiCache.getUser(): deduped, cached for 3 minutes
+    // and batched into one /api.php?mid=a,b,c request.
+    function fetchUserDataLegacy(numericId) {
         return new Promise(function (resolve) {
             var controller = new AbortController();
             var timer = setTimeout(function () { controller.abort(); }, USER_FETCH_TIMEOUT);
@@ -388,18 +387,38 @@ var ModernChat = (function () {
                 if (!text) return null;
                 try {
                     var data = JSON.parse(text);
-                    var user = data['m' + numericId] || data.info || null;
-                    userDataCache.set(numericId, user);
-                    resolve(user);
+                    resolve(data['m' + numericId] || data.info || null);
                 } catch (e) {
                     resolve(null);
                 }
             })
             .catch(function () {
                 clearTimeout(timer);
-                userDataCache.set(numericId, null);
                 resolve(null);
             });
+        });
+    }
+
+    function fetchUserData(mid) {
+        if (mid == null) return Promise.resolve(null);
+        var numericId = String(mid).replace(/\D/g, '');
+        if (!numericId) return Promise.resolve(null);
+        if (userDataCache.has(numericId)) return Promise.resolve(userDataCache.get(numericId));
+
+        var cache = globalThis.ForumApiCache;
+        var request = (cache && typeof cache.getUser === 'function')
+            ? cache.getUser(numericId)
+            : fetchUserDataLegacy(numericId);
+
+        var timer;
+        var timeout = new Promise(function (resolve) {
+            timer = setTimeout(function () { resolve(null); }, USER_FETCH_TIMEOUT);
+        });
+        return Promise.race([request, timeout]).then(function (user) {
+            clearTimeout(timer);
+            user = user || null;
+            userDataCache.set(numericId, user);
+            return user;
         });
     }
 
