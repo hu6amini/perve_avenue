@@ -35,11 +35,9 @@ const ForumTopMenuModule = (function () {
     const MOBILE_MQ = '(max-width: 900px)'; // keep in sync with top-menu-mobile.css
 
     // ─── Helpers ──────────────────────────────────────────────
-    const escapeHtml = (s) => {
-        if (typeof s !== 'string') return '';
-        const d = document.createElement('div');
-        d.textContent = s;
-        return d.innerHTML;
+    const escapeHtml = (str) => {
+        if (str == null) return '';
+        return String(str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
     };
 
     function h(tag, attrs, children) {
