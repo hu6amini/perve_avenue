@@ -2459,6 +2459,29 @@ const ForumBoardsModule = (function () {
         //   - otherwise ?t=<tid> link   → ?t=<tid>&st=lastpost, reads
         //                                 messages[0].info.date
         // Both return ISO 8601 UTC, confirmed correct against ?t=.
+        // The index we already hold has each section's latest topic with the
+        // exact ISO date of that topic's last post. A topic-only link (no
+        // #entry) is resolved by reading exactly that value (?t=…&st=lastpost →
+        // last post's date), so reuse it and skip the request.
+        const lastTopicDates = new Map();
+        ((idx && idx.sections) || []).forEach(function (sec) {
+            const lt = sec && sec.lastTopic;
+            if (lt && lt.topic && lt.topic.id && lt.date) {
+                const dt = new Date(lt.date);
+                if (!isNaN(dt.getTime())) lastTopicDates.set(String(lt.topic.id), dt);
+            }
+        });
+
+        // A post's date never changes, so ?p= responses go through the shared
+        // cache. ?t=…&st=lastpost must NOT be cached — a new reply changes it.
+        async function fetchJson(endpoint, useCache) {
+            if (useCache && globalThis.ForumApiCache) {
+                return globalThis.ForumApiCache.get(endpoint);
+            }
+            const r = await fetch(endpoint, { credentials: 'same-origin', cache: 'no-store' });
+            return r.ok ? r.json() : null;
+        }
+
         await mapWithConcurrencyLimit(postsData, async function (d) {
             const link = d.topicUrl || '';
             const entryMatch = link.match(/#entry(\d+)/);
@@ -2466,25 +2489,17 @@ const ForumBoardsModule = (function () {
             let exact = null;
             try {
                 if (entryMatch) {
-                    const r = await fetch('/api.php?p=' + entryMatch[1], {
-                        credentials: 'same-origin',
-                        cache: 'no-store'
-                    });
-                    if (r.ok) {
-                        const j = await r.json();
-                        const iso = j['p' + entryMatch[1]] && j['p' + entryMatch[1]].info
-                            ? j['p' + entryMatch[1]].info.date : null;
-                        if (iso) exact = new Date(iso);
-                    }
+                    const j = await fetchJson('/api.php?p=' + entryMatch[1], true);
+                    const entry = j && j['p' + entryMatch[1]];
+                    const iso = entry && entry.info ? entry.info.date : null;
+                    if (iso) exact = new Date(iso);
                 } else if (topicMatch) {
-                    const r = await fetch('/api.php?t=' + topicMatch[1] +
-                        '&st=lastpost&cookie=1', {
-                        credentials: 'same-origin',
-                        cache: 'no-store'
-                    });
-                    if (r.ok) {
-                        const j = await r.json();
-                        const iso = j.messages && j.messages[0] && j.messages[0].info
+                    const known = lastTopicDates.get(topicMatch[1]);
+                    if (known) {
+                        exact = known;
+                    } else {
+                        const j = await fetchJson('/api.php?t=' + topicMatch[1] + '&st=lastpost&cookie=1', false);
+                        const iso = j && j.messages && j.messages[0] && j.messages[0].info
                             ? j.messages[0].info.date : null;
                         if (iso) exact = new Date(iso);
                     }
