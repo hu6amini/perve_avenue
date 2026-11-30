@@ -232,7 +232,7 @@ whenBodyReady(() => {
             const phaseAStart = performance.now();
             const prereqs = await Promise.allSettled([
                 loadScript("https://cdn.jsdelivr.net/npm/@popperjs/core@2.11.8/dist/umd/popper.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3be65c0183dcaa87a666bb3ef93bd78a1cd9c11e/modules/api-cache.js")
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@5b946c6a86148ff47588e7254a6059a0a386a837/modules/api-cache.js")
             ]);
             if (prereqs[0].status === 'rejected') {
                 throw new Error('[Boot] Popper failed to load — critical');
@@ -253,7 +253,7 @@ whenBodyReady(() => {
             console.debug(`[Boot] Phase A completed in ${(performance.now() - phaseAStart).toFixed(2)}ms`);
 
             // Fire-and-forget nav once Popper & Tippy are available
-            loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@b09dafc6b6854d493a4ca3e5add4938f858364ce/modules/top-menu.js")
+            loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@0f6d051ca338e0f6fbe4f2abf99af95fbc447631/modules/top-menu.js")
                 .catch(err => console.warn('[Boot] Top menu failed:', err));
 
             injectCriticalCSS();
@@ -321,14 +321,14 @@ whenBodyReady(() => {
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@2b0abc75ba05e721a2e1eb1760978b40d5260842/modules/media-dimensions.min.js"),
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@d2b083d36dd7b4d3b3ae87e312979c86f1fdb115/modules/twemoji.min.js"),
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@874c6222f25baa8f23b9c335e213e1ded102562a/modules/breadcrumbs.min.js"),
-                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@11fd0d9108c405111f5dc819ac00d6cf57d56fac/modules/boards.min.js"),
-                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6a84d4d102192c98c13f4d6b2f1df381396de33e/modules/modals.min.js"),
-                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@02eeb0013286d890512c1f5feb957eed9219ed0d/modules/modern-chat.min.js")
+                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@9fc4c1488044f5ec17274eab96d0d18b17f0475a/modules/boards.min.js"),
+                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@42d0e64a6c4261ae69c1b985ee9fdc95cb80f1c1/modules/modals.min.js"),
+                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@06e9937218c00ef1900b7f1d63d04901bd1aad83/modules/modern-chat.min.js")
                 ];
 
                 if (onPage(PAGE_GATES.mediaContent)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@34326336b2d324f140eb882dda839ed3c781926b/modules/posts.min.js")
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@9319f66729175b5310e8d06e160b27fa06752f20/modules/posts.min.js")
                     );
                 }
 
