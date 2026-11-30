@@ -223,7 +223,7 @@ whenBodyReady(() => {
 
             const resultsA = await Promise.allSettled([
                 loadScript("https://cdn.jsdelivr.net/npm/tippy.js@6.3.7/dist/tippy-bundle.umd.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@ec8086a69cc8f884b390cbc59caffc9b8a81ca04/media-optimizer.min.js"),
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@dae54c55f1687137b36aee7f1aefdd25cc28dbe3/media-optimizer.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@7ea426bc5bb6e9522458b0825d23ae9f5138b77a/core/event-bus.min.js")
             ]);
             const failedA = resultsA.filter(r => r.status === 'rejected');
@@ -233,7 +233,7 @@ whenBodyReady(() => {
             console.debug(`[Boot] Phase A completed in ${(performance.now() - phaseAStart).toFixed(2)}ms`);
 
             // Fire-and-forget nav once Popper & Tippy are available
-            loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4cc5fa024eaf56b942c0fe3052755b3dae7c0771/modules/top-menu.min.js")
+            loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@c4767e3d2eca1786e07bb3c5bf65464184c39ed5/modules/top-menu.min.js")
                 .catch(err => console.warn('[Boot] Top menu failed:', err));
 
             injectCriticalCSS();
@@ -276,11 +276,11 @@ whenBodyReady(() => {
             const phaseDStart = performance.now();
             const resultsD = await Promise.allSettled([
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@2b0abc75ba05e721a2e1eb1760978b40d5260842/modules/media-dimensions.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@d2b083d36dd7b4d3b3ae87e312979c86f1fdb115/modules/twemoji.min.js"),
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@d1a694b315bcf8f613c44a30a8cc16f8f66aa42a/modules/twemoji.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@7d7bea5204abbb3aa8a752458150755867f7e7ab/modules/breadcrumbs.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@bbc714191b92839f16e2f7a94f9b43d95361c6de/modules/boards.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@566f15708584a68cf3b7f2fc44ebb9b9107cc890/modules/posts.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@42d0e64a6c4261ae69c1b985ee9fdc95cb80f1c1/modules/modals.min.js"),
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3308851cd804139b74c7cf3b6737099001a98a47/modules/posts.min.js"),
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6ea9e7e212f2b33fbf823333669fc2c1fcac8e59/modules/modals.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4b6c36ab3cde44f79c3ddb4f7dfbeed8b98a83b6/modules/quote-queue.min.js")
             ]);
             const failedD = resultsD.filter(r => r.status === 'rejected');
