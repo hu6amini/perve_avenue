@@ -493,14 +493,48 @@ function parseDateFromTitle(title) {
     }
 }
 
+    // Authors on a topic page are fetched fresh (cache-busted) but in ONE
+    // request — /api.php?mid=a,b,c (the same comma form modals.js uses) — instead
+    // of one request per author. Ids the batch does not return are fetched
+    // individually, exactly as before.
+    async function fetchUserBatch(mids, signal) {
+        let leftover = mids;
+        try {
+            const response = await fetch('/api.php?mid=' + mids.join(',') + '&_=' + Date.now(),
+                { signal, credentials: 'same-origin', cache: 'no-store' });
+            if (response.ok) {
+                const data = await response.json();
+                leftover = [];
+                mids.forEach(function (mid) {
+                    const user = data && data['m' + mid];
+                    if (user && user.id) userDataCache.set(mid, user);
+                    else leftover.push(mid);
+                });
+            }
+        } catch (e) {
+            if (e && e.name === 'AbortError') return;
+        }
+        if (leftover.length) await Promise.all(leftover.map(mid => fetchUserData(mid, signal)));
+    }
+
     async function fetchMultipleUsers(midList) {
-        const uniqueMids = [...new Set(midList.filter(Boolean))];
+        const uniqueMids = [...new Set(midList.filter(Boolean).map(String))]
+            .filter(mid => !userDataCache.has(mid));
         if (uniqueMids.length === 0) return;
         currentAbortController?.abort();
         currentAbortController = new AbortController();
         const signal = currentAbortController.signal;
         try {
-            await Promise.all(uniqueMids.map(mid => fetchUserData(mid, signal)));
+            if (uniqueMids.length === 1) {
+                await fetchUserData(uniqueMids[0], signal);
+                return;
+            }
+            const BATCH_MAX = 20;
+            const jobs = [];
+            for (let i = 0; i < uniqueMids.length; i += BATCH_MAX) {
+                jobs.push(fetchUserBatch(uniqueMids.slice(i, i + BATCH_MAX), signal));
+            }
+            await Promise.all(jobs);
         } catch (e) {}
     }
 
