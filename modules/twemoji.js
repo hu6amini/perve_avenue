@@ -132,6 +132,7 @@ if (typeof window !== 'undefined') {
             if (originalAttrs.dataEmoticonPreview) img.setAttribute('data-emoticon-preview', originalAttrs.dataEmoticonPreview);
             if (originalAttrs.dataText) img.setAttribute('data-text', originalAttrs.dataText);
             if (originalAttrs.alt) img.alt = originalAttrs.alt;
+            else if (!img.hasAttribute('alt')) img.alt = originalAttrs.dataText || '';
             img.onerror = function() {
                 console.warn('Failed to load emoji: ' + newFile);
                 this.src = originalAttrs.src;
