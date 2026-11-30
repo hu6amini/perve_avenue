@@ -1323,9 +1323,9 @@ function postProcessPreviewContent(el) {
         const avatarData = getUserAvatarData(user, username, userId);
         let avatarHtml = '';
         if (avatarData.type === 'img') {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><img class="avatar-circle" src="' + escapeHtml(avatarData.url) + '" alt="Avatar of ' + escapeHtml(username) + '" width="' + CONFIG.AVATAR_SIZE + '" height="' + CONFIG.AVATAR_SIZE + '" loading="lazy"></a><span class="status-dot ' + statusClass + '" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
+            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><img class="avatar-circle" src="' + escapeHtml(avatarData.url) + '" alt="Avatar of ' + escapeHtml(username) + '" width="' + CONFIG.AVATAR_SIZE + '" height="' + CONFIG.AVATAR_SIZE + '" loading="lazy"></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
         } else {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><div class="initial-avatar" style="background-color: #' + avatarData.bgColor + ';" data-initial="' + escapeHtml(avatarData.initial) + '">' + escapeHtml(avatarData.initial) + '</div></a><span class="status-dot ' + statusClass + '" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
+            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><div class="initial-avatar" style="background-color: #' + avatarData.bgColor + ';" data-initial="' + escapeHtml(avatarData.initial) + '">' + escapeHtml(avatarData.initial) + '</div></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
         }
 
         let groupName = user?.group?.name || 'Member';
@@ -2948,9 +2948,9 @@ emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
         const avatarData = getUserAvatarData(user, username, userId);
         let avatarHtml = '';
         if (avatarData.type === 'img') {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><img class="avatar-circle" src="' + escapeHtml(avatarData.url) + '" alt="Avatar of ' + escapeHtml(username) + '" width="' + CONFIG.AVATAR_SIZE + '" height="' + CONFIG.AVATAR_SIZE + '" loading="lazy"></a><span class="status-dot ' + statusClass + '" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
+            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><img class="avatar-circle" src="' + escapeHtml(avatarData.url) + '" alt="Avatar of ' + escapeHtml(username) + '" width="' + CONFIG.AVATAR_SIZE + '" height="' + CONFIG.AVATAR_SIZE + '" loading="lazy"></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
         } else {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><div class="initial-avatar" style="background-color: #' + avatarData.bgColor + ';" data-initial="' + escapeHtml(avatarData.initial) + '">' + escapeHtml(avatarData.initial) + '</div></a><span class="status-dot ' + statusClass + '" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
+            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><div class="initial-avatar" style="background-color: #' + avatarData.bgColor + ';" data-initial="' + escapeHtml(avatarData.initial) + '">' + escapeHtml(avatarData.initial) + '</div></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
         }
 
         let groupName = data.groupText || user?.group?.name || 'Member';
@@ -4573,9 +4573,9 @@ function buildModernPoll(data) {
 
         let radioHtml = '';
         if (pollState === 'vote') {
-            radioHtml = `<input type="radio" class="choice-radio" id="modern_poll_vote${i}" name="poll_vote" value="${i}" onclick="event.stopPropagation()">`;
+            radioHtml = `<input type="radio" class="choice-radio" id="modern_poll_vote${i}" name="poll_vote" value="${i}" aria-label="${escapeHtml(String(choice.label).replace(/<[^>]*>/g, ''))}" onclick="event.stopPropagation()">`;
         } else if (pollState === 'voted' && isSelected) {
-            radioHtml = `<input type="radio" class="choice-radio" checked disabled>`;
+            radioHtml = `<input type="radio" class="choice-radio" checked disabled aria-label="${escapeHtml(String(choice.label).replace(/<[^>]*>/g, ''))}">`;
         }
 
         let labelHtml = sanitizeHTML(choice.label);
@@ -4610,7 +4610,7 @@ function buildModernPoll(data) {
         <div class="modern-poll" data-poll-state="${pollState}">
             <div class="poll-header">
                 <div class="poll-icon"><i class="fa-regular fa-chart-bar" aria-hidden="true"></i></div>
-                <h3 class="poll-title">${escapeHtml(title)}</h3>
+                <div class="poll-title" role="heading" aria-level="2">${escapeHtml(title)}</div>
                 <div class="poll-stats">${headerStats}</div>
             </div>
             <div class="poll-choices">${choicesHtml}</div>
