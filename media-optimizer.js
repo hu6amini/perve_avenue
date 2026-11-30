@@ -522,19 +522,29 @@
             return !!t && (Date.now() - t) < DIRTY_TTL_MS;
         } catch (e) { return false; }
     }
+    function markIfPostForm(form) {
+        try {
+            if (!form || !form.querySelector) return;
+            var actInput = form.querySelector('input[name="act"]');
+            var action = form.getAttribute('action') || '';
+            if ((actInput && actInput.value === 'Post') || /[?&]act=Post(&|$)/.test(action)) {
+                markApiDirty();
+            }
+        } catch (err) {}
+    }
     try {
         if (/[?&]act=Post(&|$)/.test(document.referrer || '')) markApiDirty();
-        document.addEventListener('submit', function (e) {
-            try {
-                var form = e.target;
-                if (!form || !form.querySelector) return;
-                var actInput = form.querySelector('input[name="act"]');
-                var action = form.getAttribute('action') || '';
-                if ((actInput && actInput.value === 'Post') || /[?&]act=Post(&|$)/.test(action)) {
-                    markApiDirty();
-                }
-            } catch (err) {}
-        }, true);
+        // Normal submits (button click / Enter) fire a "submit" event...
+        document.addEventListener('submit', function (e) { markIfPostForm(e.target); }, true);
+        // ...but form.submit() does NOT. editor-module.js posts the fast reply
+        // with HTMLFormElement.prototype.submit.call(legacyForm), so the event
+        // listener above never saw it, the flag stayed off, and the redirect back
+        // to the topic was served the stale cached JSON for minutes.
+        var nativeFormSubmit = HTMLFormElement.prototype.submit;
+        HTMLFormElement.prototype.submit = function () {
+            markIfPostForm(this);
+            return nativeFormSubmit.apply(this, arguments);
+        };
     } catch (e) {}
 
     function startApiPrefetch(endpoint) {
