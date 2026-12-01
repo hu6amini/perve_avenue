@@ -323,7 +323,8 @@ whenBodyReady(() => {
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@7d7bea5204abbb3aa8a752458150755867f7e7ab/modules/breadcrumbs.min.js"),
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@bbc714191b92839f16e2f7a94f9b43d95361c6de/modules/boards.min.js"),
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6ea9e7e212f2b33fbf823333669fc2c1fcac8e59/modules/modals.min.js"),
-                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@06e9937218c00ef1900b7f1d63d04901bd1aad83/modules/modern-chat.min.js")
+                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@06e9937218c00ef1900b7f1d63d04901bd1aad83/modules/modern-chat.min.js"),
+                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@2eff9795567bbe00cd8e466b73935740217d1159/modules/profile.js")
                 ];
 
                 if (onPage(PAGE_GATES.mediaContent)) {
@@ -358,7 +359,7 @@ whenBodyReady(() => {
                 }
                 console.debug(`[Boot] Enhancements loaded in ${(performance.now() - enhStart).toFixed(2)}ms (${enhTasks.length} module(s))`);
 
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@35593c7029f57f618f56d890c33e4200c79a018f/core/forum-enhancer.min.js")
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@069f8a455b8d6d5e2d0809e5b40b4e533be9ce2a/core/forum-enhancer.min.js")
                     .then(() => console.log('[Boot] System Fully Enhanced'))
                     .catch(err => console.warn('[Boot] Forum enhancer failed to load:', err));
             };
