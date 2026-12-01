@@ -1196,6 +1196,35 @@ function transformLegacyEmbedLinks(html) {
         return await enrichImageDimensions(html);
     }
 
+    // Reads an image's real size from the file the user picked — no network, no
+    // dependency on what the upload server reports (and it already honours EXIF
+    // rotation, like <img> does). Resolves null when it can't be read.
+    function readLocalImageSize(file) {
+        return new Promise(function (resolve) {
+            if (!file || !/^image\//.test(file.type || '')) { resolve(null); return; }
+            function viaImage() {
+                var url = URL.createObjectURL(file);
+                var im = new Image();
+                im.onload = function () {
+                    URL.revokeObjectURL(url);
+                    resolve(im.naturalWidth > 0 && im.naturalHeight > 0
+                        ? { width: im.naturalWidth, height: im.naturalHeight } : null);
+                };
+                im.onerror = function () { URL.revokeObjectURL(url); resolve(null); };
+                im.src = url;
+            }
+            if (typeof createImageBitmap === 'function') {
+                createImageBitmap(file).then(function (bmp) {
+                    var size = bmp.width > 0 && bmp.height > 0 ? { width: bmp.width, height: bmp.height } : null;
+                    if (bmp.close) bmp.close();
+                    if (size) resolve(size); else viaImage();
+                }).catch(viaImage);
+            } else {
+                viaImage();
+            }
+        });
+    }
+
     async function enrichImageDimensions(html) {
         if (!html || html.indexOf('<img') === -1) return html;
 
@@ -1254,6 +1283,9 @@ function transformLegacyEmbedLinks(html) {
     function htmlToLegacy(html) {
         if (!html || typeof html !== 'string') return html;
         var result = html;
+        // draggable="false" is added to <img> only so the editor can't drag them
+        // around; it has no business in the saved post.
+        result = result.replace(/(<img\b[^>]*?)\sdraggable="false"/gi, '$1');
         for (var i = 0; i < 10; i++) {
             var before = result;
 
@@ -3758,6 +3790,8 @@ function buildPollBuilder(legacyForm) {
                         const entry = _uploadRegistryLocal.get(uid);
                         if (!entry || !entry.file) { patch({ status: 'failed', errorMessage: 'File no longer available' }); return; }
 
+                        // measure the local file while it uploads (used if the server reports no size)
+                        const localDims = readLocalImageSize(entry.file);
                         const xhr = new XMLHttpRequest();
                         currentXhr = xhr;
                         xhr.open('POST', UPLOAD_WORKER_URL);
@@ -3771,7 +3805,17 @@ function buildPollBuilder(legacyForm) {
                             let d;
                             try { d = JSON.parse(xhr.responseText); } catch (e) { patch({ status: 'failed', errorMessage: 'Invalid response' }); return; }
                             if (!d.url) { patch({ status: 'failed', errorMessage: 'No URL in response' }); return; }
-                            replaceWithImage({ src: d.url, alt: entry.file.name || 'Uploaded image', loading: 'lazy', decoding: 'async', width: d.width ? parseInt(d.width, 10) : null, height: d.height ? parseInt(d.height, 10) : null });
+                            const serverW = d.width ? parseInt(d.width, 10) : null;
+                            const serverH = d.height ? parseInt(d.height, 10) : null;
+                            Promise.resolve(localDims).then(function (local) {
+                                const haveServer = serverW > 0 && serverH > 0;
+                                replaceWithImage({
+                                    src: d.url, alt: entry.file.name || 'Uploaded image',
+                                    loading: 'lazy', decoding: 'async',
+                                    width: haveServer ? serverW : (local ? local.width : null),
+                                    height: haveServer ? serverH : (local ? local.height : null)
+                                });
+                            });
                             showToast('Image uploaded', 'success');
                         });
                         xhr.addEventListener('error', function () { currentXhr = null; patch({ status: 'failed', errorMessage: 'Network error' }); });
@@ -5614,6 +5658,8 @@ function buildPollBuilder(legacyForm) {
                     if (sig) sig.checked = true;
                     if (trk) trk.checked = true;
                     if (legacySubmit) legacySubmit.disabled = false;
+                    // The page we land on after posting must not read a stale cached topic.
+                    try { if (globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.markDirty) globalThis.ForumApiPrefetch.markDirty(); } catch (e) {}
                     if (legacyForm && legacyForm instanceof HTMLFormElement) {
                         try { HTMLFormElement.prototype.submit.call(legacyForm); }
                         catch (e) { legacyForm.submit(); }
@@ -5709,6 +5755,8 @@ function buildPollBuilder(legacyForm) {
                     if (s2) s2.checked = true;
                     if (t2) t2.checked = true;
                     if (legacySubmit) legacySubmit.disabled = false;
+                    // The page we land on after posting must not read a stale cached topic.
+                    try { if (globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.markDirty) globalThis.ForumApiPrefetch.markDirty(); } catch (e) {}
                     if (legacyForm && legacyForm instanceof HTMLFormElement) {
                         try { HTMLFormElement.prototype.submit.call(legacyForm); }
                         catch (e) { legacyForm.submit(); }
