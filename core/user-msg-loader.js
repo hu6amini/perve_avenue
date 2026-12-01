@@ -281,8 +281,7 @@ whenBodyReady(() => {
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@bbc714191b92839f16e2f7a94f9b43d95361c6de/modules/boards.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3308851cd804139b74c7cf3b6737099001a98a47/modules/posts.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6ea9e7e212f2b33fbf823333669fc2c1fcac8e59/modules/modals.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4b6c36ab3cde44f79c3ddb4f7dfbeed8b98a83b6/modules/quote-queue.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@7732c3f6e3f926c0c9679c1c6133194e447af08f/modules/profile.js")               
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4b6c36ab3cde44f79c3ddb4f7dfbeed8b98a83b6/modules/quote-queue.min.js")              
             ]);
             const failedD = resultsD.filter(r => r.status === 'rejected');
             if (failedD.length > 0) {
@@ -293,7 +292,7 @@ whenBodyReady(() => {
             // PHASE E: Orchestrator.
             const phaseEStart = performance.now();
             try {
-                await loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@069f8a455b8d6d5e2d0809e5b40b4e533be9ce2a/core/forum-enhancer.min.js");
+                await loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@57b8f47e166077ed4c3e91055bac751dbfbeed98/core/forum-enhancer.min.js");
                 console.debug(`[Boot] Phase E completed in ${(performance.now() - phaseEStart).toFixed(2)}ms`);
                 console.log('[Boot] System Fully Enhanced');
             } catch (err) {
