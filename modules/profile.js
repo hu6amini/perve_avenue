@@ -271,6 +271,13 @@
       this.rendered = false;
     }
 
+    async initialize() {
+      if (!this.enhancer && window.ForumEnhancer) {
+        this.enhancer = window.ForumEnhancer;
+      }
+      return this.init();
+    }
+
     isProfilePage() {
       const params = new URLSearchParams(window.location.search);
       return (params.get('act') || '').toLowerCase() === 'profile' || Boolean(document.querySelector('.profile'));
@@ -502,15 +509,16 @@
       return container;
     }
 
-    async init() {
+async init() {
       if (this.rendered || !this.isProfilePage()) return;
 
       const legacyRoot = document.querySelector('.profile');
       if (!legacyRoot) return;
 
-      const wrapper =
+      const target =
+        document.getElementById('modern-profile-container') ||
         document.getElementById('modern-forum-wrapper') ||
-        this.enhancer?.createModernWrapper?.() ||
+        this.enhancer?.getWrapper?.() ||
         legacyRoot.parentElement;
 
       const parsed = parseLegacyProfile(legacyRoot);
@@ -518,12 +526,14 @@
       const merged = mergeApiProfile(parsed, apiData);
 
       const view = this.renderProfileView(merged);
-      wrapper.innerHTML = '';
-      wrapper.appendChild(view);
+      if (target) {
+        target.innerHTML = '';
+        target.appendChild(view);
+      }
 
       // Hide legacy profile container cleanly after render
       const outerBox = legacyRoot.closest('[class^="box_"]');
-      if (outerBox && outerBox !== wrapper) {
+      if (outerBox && outerBox !== target) {
         outerBox.style.display = 'none';
       } else {
         legacyRoot.style.display = 'none';
@@ -532,7 +542,8 @@
       this.rendered = true;
       this.enhancer?.eventBus?.emit?.('profile:rendered', { mid: merged.mid, profile: merged });
     }
-  }
 
-  window.ProfileModule = ProfileModule;
+  const profileInstance = new ProfileModule(window.ForumEnhancer || null);
+  window.ProfileModule = profileInstance;
+  window.ProfileModuleClass = ProfileModule;
 })();
