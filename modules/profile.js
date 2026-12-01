@@ -542,6 +542,7 @@ async init() {
       this.rendered = true;
       this.enhancer?.eventBus?.emit?.('profile:rendered', { mid: merged.mid, profile: merged });
     }
+  }
 
   const profileInstance = new ProfileModule(window.ForumEnhancer || null);
   window.ProfileModule = profileInstance;
