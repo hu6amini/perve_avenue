@@ -334,7 +334,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.editor)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@f0a2bad7f23d20f592796c88f7e1c796ccf42a58/modules/editor-module.min.js")
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@029997a63155f8f83736f3dcd42d5fe5e3a68618/modules/editor-module.min.js")
                     );
                 }
 
