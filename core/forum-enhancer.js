@@ -26,7 +26,6 @@
             'media-dimensions': true,
             twemoji: true,
             posts: true,
-            profile: true,
             modals: true,
             messenger: true,
             'slick-carousel': true,
@@ -272,7 +271,6 @@
         ['modern-breadcrumbs',     'modern-breadcrumbs'],
         ['modern-topic-header',    'modern-topic-header'],
         ['modern-posts-container', 'modern-posts-container'],
-        ['modern-profile-container', 'modern-profile-container'],
         ['modern-pagination',      'modern-pagination']
     ];
     slots.forEach(function (pair) {
@@ -391,13 +389,6 @@ if (typeof SimilarTopicsModule !== 'undefined') {
     log('SimilarTopicsModule not found, similar topics disabled', 'warn');
     ENHANCER_CONFIG.modules['similar-topics'] = false;
 }
-// --- PROFILE MODULE ---
-        if (typeof ProfileModule !== 'undefined') {
-            registerModule('profile', ProfileModule, ['domUtils', 'eventBus']);
-        } else {
-            log('ProfileModule not found, profile enhancement disabled', 'warn');
-            ENHANCER_CONFIG.modules.profile = false;
-        }
         // --- MODERN CHAT (overlay; independent of the wrapper) ---
 // Registered last so the wrapper and other UI settle first.
 // No formal dependencies: ModernChat talks to <hello-box>
