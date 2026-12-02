@@ -378,7 +378,7 @@ whenBodyReady(() => {
                 }
                 console.debug(`[Boot] Enhancements loaded in ${(performance.now() - enhStart).toFixed(2)}ms (${enhTasks.length} module(s))`);
 
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@a19f2d7ef887f56d08ce79e0cf2f782cdea7235c/core/forum-enhancer.min.js")
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@83a6b125cd2bba9bf1020e4a5fd63d1a6ddd2495/core/forum-enhancer.min.js")
                     .then(() => console.log('[Boot] System Fully Enhanced'))
                     .catch(err => console.warn('[Boot] Forum enhancer failed to load:', err));
             };
