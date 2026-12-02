@@ -1,574 +1,592 @@
-// Main orchestrator for Forum Modernizer Suite
-// Coordinates all modules and initializes the enhancement system
-(function() {
+// modules/profile.js
+// Modern member profile — replaces the legacy tabbed table on body#profile.
+//
+// Data sources
+//   API  (/api.php?mid=<id>, via ForumApiCache.getUser): nickname, avatar, group,
+//        status, registration, lastActivity, messages, reputation, banned.
+//   DOM  (the legacy .profile, kept in the page as a hidden data source): the
+//        things the API does not expose — title, birthday, location, interests,
+//        friends, preferred sites, contacts, signature, reaction counters.
+//   Computed: posts per day.
+//
+// The legacy block stays in the DOM (hidden by CSS) because the ForumFree
+// reactions plugin and the "add friend" form live inside it; the modern buttons
+// click through to them instead of re-implementing them.
+//
+// Registered in forum-enhancer.js as `profile`, dependencies ['domUtils'].
+
+var ProfileModule = (function (Utils) {
     'use strict';
 
-    // ===== USER TIMING: mark start =====
     if (typeof performance !== 'undefined' && performance.mark) {
-        performance.mark('enhancer-start');
-    }
-    // ====================================
-
-    // ============================================================================
-    // CONFIGURATION
-    // ============================================================================
-    const ENHANCER_CONFIG = {
-        name: 'Forum Enhancer',
-        version: '1.0.0',
-        debug: false,
-        autoInitialize: true,
-        createWrapper: true,
-        wrapperId: 'modern-forum-wrapper',
-        hideOriginal: false,
-        modules: {
-            'breadcrumbs': true,
-            'theme': true,
-            'media-dimensions': true,
-            twemoji: true,
-            posts: true,
-            modals: true,
-            messenger: true,
-            'slick-carousel': true,
-            boards: true, 
-            'quote-queue': true,
-            'similar-topics': true,
-            editor: true,
-            report: true,
-            'modern-chat': true,
-            navigation: false,
-            sidebar: false,
-            footer: false
-        }
-    };
-    
-    // ============================================================================
-    // MODULE REGISTRY
-    // ============================================================================
-    const modules = [];
-    const moduleStatus = new Map();
-    
-    function log(message, type) {
-        if (!ENHANCER_CONFIG.debug && type !== 'error') return;
-        const prefix = '[ForumEnhancer]';
-        if (type === 'error') {
-            console.error(prefix, message);
-        } else if (type === 'warn') {
-            console.warn(prefix, message);
-        } else {
-            console.log(prefix, message);
-        }
-    }
-    
-    function registerModule(name, module, dependencies) {
-        modules.push({
-            name: name,
-            module: module,
-            dependencies: dependencies || [],
-            initialized: false,
-            enabled: ENHANCER_CONFIG.modules[name] !== false
-        });
-        if (ENHANCER_CONFIG.debug) {
-            log('Registered module: ' + name);
-        }
-    }
-    
-    // ============================================================================
-    // DEPENDENCY CHECKING
-    // ============================================================================
-    function checkDependencies(module) {
-        if (!module.dependencies || module.dependencies.length === 0) {
-            return true;
-        }
-        for (var i = 0; i < module.dependencies.length; i++) {
-            var depName = module.dependencies[i];
-            if (depName === 'forumObserver') {
-                if (!globalThis.forumObserver) return false;
-                continue;
-            }
-            if (depName === 'twemojiLib') {
-                if (typeof twemoji === 'undefined') return false;
-                continue;
-            }
-            if (depName === 'domUtils') {
-                if (typeof ForumDOMUtils === 'undefined') return false;
-                continue;
-            }
-            if (depName === 'eventBus') {
-                if (typeof ForumEventBus === 'undefined') return false;
-                continue;
-            }
-            var dep = modules.find(function(m) { return m.name === depName; });
-            if (!dep || !dep.initialized) {
-                return false;
-            }
-        }
-        return true;
-    }
-    
-    async function initializeModule(module) {
-        if (module.initialized) return true;
-        if (!module.enabled) {
-            log('Module ' + module.name + ' is disabled, skipping', 'warn');
-            return false;
-        }
-        if (!checkDependencies(module)) return false;
-       
-        try {
-            if (module.module && typeof module.module.initialize === 'function') {
-                await module.module.initialize();
-                module.initialized = true;
-                moduleStatus.set(module.name, { status: 'initialized', timestamp: Date.now() });
-                log('✓ Initialized: ' + module.name);
-                return true;
-            }
-        } catch (error) {
-            log('Failed to initialize ' + module.name + ': ' + error.message, 'error');
-            module.failed = true;   // threw: don't keep retrying it
-            moduleStatus.set(module.name, { status: 'failed', error: error.message });
-        }
-        return false;
-    }
-    
-    async function runInitPasses() {
-        var maxAttempts = 10;
-        var attempt = 0;
-        var remainingModules = modules.filter(function(m) { return m.enabled && !m.initialized && !m.failed; });
-
-        while (remainingModules.length > 0 && attempt < maxAttempts) {
-            var initializedAny = false;
-
-            for (var i = 0; i < modules.length; i++) {
-                var module = modules[i];
-                if (module.enabled && !module.initialized && !module.failed) {
-                    if (await initializeModule(module)) {
-                        initializedAny = true;
-                    }
-                }
-            }
-
-            if (!initializedAny) break;
-            remainingModules = modules.filter(function(m) { return m.enabled && !m.initialized && !m.failed; });
-            attempt++;
-        }
+        performance.mark('profile-start');
     }
 
-    async function initializeAllModules() {
-        log('Initializing all modules...');
+    var SLOT_ID = 'modern-profile';
+    var API_WAIT_MS = 1200;     // never keep the (hidden-legacy) page blank longer than this
+    var built = false;
 
-        await runInitPasses();
-
-        // A module can be waiting on something that loads after the first pass
-        // (the Twemoji library, the core observer). Previously it was abandoned
-        // for good; now unmet dependencies are retried for up to ~5 s.
-        for (var retry = 0; retry < 20; retry++) {
-            var waiting = modules.filter(function(m) { return m.enabled && !m.initialized && !m.failed; });
-            if (waiting.length === 0) break;
-            await new Promise(function(resolve) { setTimeout(resolve, 250); });
-            await runInitPasses();
-        }
-
-        var failedModules = modules.filter(function(m) { return m.enabled && !m.initialized; });
-        if (failedModules.length > 0) {
-            log('Warning: ' + failedModules.length + ' modules failed to initialize: ' +
-                failedModules.map(function(m) { return m.name; }).join(', '), 'warn');
-        }
-
-        return modules.filter(function(m) { return m.initialized; }).length;
-    }
-
-    // ============================================================================
-    // DEPENDENCY CHECKING (Core)
-    // ============================================================================
-    function checkDependenciesAvailable() {
-        var required = ['ForumDOMUtils', 'ForumEventBus'];
-        var missing = [];
-        for (var i = 0; i < required.length; i++) {
-            if (typeof window[required[i]] === 'undefined') {
-                missing.push(required[i]);
-            }
-        }
-        if (missing.length > 0) {
-            log('Missing required dependencies: ' + missing.join(', '), 'error');
-            return false;
-        }
-        log('All core dependencies available');
-        return true;
-    }
-    
-    // ============================================================================
-    // WAIT FOR DEPENDENCIES
-    // ============================================================================
-    function waitForDependencies() {
-        return new Promise(function(resolve) {
-            var depsReady = {
-                ForumDOMUtils: false,
-                ForumEventBus: false
-            };
-            
-            function checkAllReady() {
-                if (depsReady.ForumDOMUtils && depsReady.ForumEventBus) {
-                    resolve();
-                }
-            }
-            
-            if (typeof ForumDOMUtils !== 'undefined') {
-                depsReady.ForumDOMUtils = true;
-            } else {
-                window.addEventListener('dom-utils-ready', function() {
-                    depsReady.ForumDOMUtils = true;
-                    checkAllReady();
-                });
-            }
-            
-            if (typeof ForumEventBus !== 'undefined') {
-                depsReady.ForumEventBus = true;
-            } else {
-                window.addEventListener('event-bus-ready', function() {
-                    depsReady.ForumEventBus = true;
-                    checkAllReady();
-                });
-            }
-            
-            checkAllReady();
-            setTimeout(resolve, 5000);
+    // =========================================================================
+    // HELPERS
+    // =========================================================================
+    function esc(v) {
+        if (Utils && typeof Utils.escapeHtml === 'function') return Utils.escapeHtml(v);
+        return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
         });
     }
-    
-    // ============================================================================
-    // WAIT FOR DOM READY
-    // ============================================================================
-    function domReady() {
-        return new Promise(function(resolve) {
-            if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', resolve);
-            } else {
-                resolve();
+
+    function txt(el) {
+        return el ? String(el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+    }
+
+    // "4974", "1,674", "1.674" -> integer
+    function parseCount(str) {
+        var m = String(str || '').match(/\d[\d.,]*/);
+        if (!m) return 0;
+        var n = parseInt(m[0].replace(/[.,]/g, ''), 10);
+        return isNaN(n) ? 0 : n;
+    }
+
+    // "+5,076" / "-3" -> signed integer
+    function parseSigned(str) {
+        var s = String(str || '').replace(/[^\d+\-]/g, '');
+        var n = parseInt(s, 10);
+        return isNaN(n) ? 0 : n;
+    }
+
+    function lang() {
+        return document.documentElement.lang || undefined;
+    }
+
+    function fmtNumber(n) {
+        try { return new Intl.NumberFormat(lang()).format(n); } catch (e) { return String(n); }
+    }
+
+    function fmtSigned(n) {
+        return (n > 0 ? '+' : '') + fmtNumber(n);
+    }
+
+    function fmtDate(date) {
+        try { return new Intl.DateTimeFormat(lang(), { dateStyle: 'medium' }).format(date); }
+        catch (e) { return date.toDateString(); }
+    }
+
+    function fmtDateTime(date) {
+        try { return new Intl.DateTimeFormat(lang(), { dateStyle: 'medium', timeStyle: 'short' }).format(date); }
+        catch (e) { return date.toString(); }
+    }
+
+    function relativeTime(date, now) {
+        var diff = (date.getTime() - (now == null ? Date.now() : now)) / 1000;
+        var abs = Math.abs(diff);
+        var units = [['year', 31536000], ['month', 2592000], ['week', 604800],
+                     ['day', 86400], ['hour', 3600], ['minute', 60]];
+        var rtf;
+        try { rtf = new Intl.RelativeTimeFormat(lang(), { numeric: 'auto' }); }
+        catch (e) { return fmtDate(date); }
+        for (var i = 0; i < units.length; i++) {
+            if (abs >= units[i][1]) return rtf.format(Math.round(diff / units[i][1]), units[i][0]);
+        }
+        return rtf.format(0, 'second');
+    }
+
+    function postsPerDay(messages, registrationIso, now) {
+        var reg = new Date(registrationIso);
+        if (isNaN(reg.getTime()) || !(messages >= 0)) return null;
+        var days = Math.max(1, ((now == null ? Date.now() : now) - reg.getTime()) / 86400000);
+        return Math.round((messages / days) * 10) / 10;
+    }
+
+    // Group colour token (maps to --group-<token> in the critical CSS). Group ids
+    // differ between forums, so go by name / class, not by id.
+    function groupToken(name, cls) {
+        var n = String(name || '').toLowerCase();
+        var all = n + ' ' + String(cls || '').toLowerCase();
+        if (/founder/.test(all)) return 'founder';
+        if (/global\s*mod/.test(n)) return 'global-moderator';
+        if (/administrator|\badmin\b|amministratore/.test(all)) return 'administrator';
+        if (/moderator|\bmod\b|moderatore/.test(all)) return 'moderator';
+        if (/game\s*dev/.test(n)) return 'game-dev';
+        if (/developer|\bdev\b/.test(n)) return 'developer';
+        if (/\bfan\b/.test(n)) return 'fan';
+        if (/guest|ospite/.test(all)) return 'guest';
+        return 'member';
+    }
+
+    function initialOf(name) {
+        var m = String(name || '').match(/[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF\u4E00-\u9FFF]/);
+        return m ? m[0].toUpperCase() : '?';
+    }
+
+    function icon(name) {
+        return '<i class="fa-regular fa-' + name + '" aria-hidden="true"></i>';
+    }
+
+    function validUrl(u) {
+        return typeof u === 'string' && /^(https?:)?\/\//i.test(u) && u !== 'http';
+    }
+
+    function parseLegacyDate(dd) {
+        if (!dd) return null;
+        var t = dd.querySelector('time[datetime]');
+        var d = t ? new Date(t.getAttribute('datetime')) : new Date(txt(dd));
+        return isNaN(d.getTime()) ? null : d;
+    }
+
+    // Clone legacy nodes instead of re-serialising them: keeps the attributes the
+    // other modules already set (optimised image URLs, sizes) and cannot execute
+    // anything new. Ids are dropped so the page never has duplicates.
+    function cloneInto(host, nodes) {
+        nodes.forEach(function (n) {
+            var c = n.cloneNode(true);
+            if (c.removeAttribute) c.removeAttribute('id');
+            if (c.querySelectorAll) {
+                Array.prototype.forEach.call(c.querySelectorAll('[id]'), function (el) { el.removeAttribute('id'); });
             }
+            host.appendChild(c);
         });
     }
-    
-    // ============================================================================
-    // WRAPPER CREATION
-    // ============================================================================
-    function createModernWrapper() {
-    var existingWrapper = document.getElementById(ENHANCER_CONFIG.wrapperId);
-    if (existingWrapper) {
-        return existingWrapper;
+
+    // =========================================================================
+    // READ THE LEGACY PAGE
+    // =========================================================================
+    function legacyMenuLink(code) {
+        return document.querySelector('.menuwrap a[href*="act=UserCP"][href*="CODE=' + code + '"]');
     }
 
-    var wrapper = document.createElement('div');
-    wrapper.id = ENHANCER_CONFIG.wrapperId;
-    wrapper.className = 'modern-forum-wrapper';
+    function readLegacy(root) {
+        var wrap = root.closest('[class*="box_"]') || root.parentElement;
+        var cls = wrap ? wrap.className : '';
+        var midMatch = cls.match(/box_m(\d+)/);
+        var mid = midMatch ? midMatch[1] : (new URLSearchParams(location.search).get('MID') || '');
 
-    // ── CANONICAL SLOT LAYOUT ────────────────────────────────────
-    // The wrapper's structure is the contract. Every module fills
-    // one of these slots with getElementById, regardless of init
-    // order. Slots are created empty here and either filled by a
-    // module or collapsed by CSS (:empty { display: none }).
-    // To add a new top-level section, insert it here — every
-    // module continues to work.
-    var slots = [
-        ['modern-breadcrumbs',     'modern-breadcrumbs'],
-        ['modern-topic-header',    'modern-topic-header'],
-        ['modern-posts-container', 'modern-posts-container'],
-        ['modern-pagination',      'modern-pagination']
-    ];
-    slots.forEach(function (pair) {
-        var slot = document.createElement('div');
-        slot.id = pair[0];
-        slot.className = pair[1];
-        wrapper.appendChild(slot);
-    });
+        var groupSpan = root.querySelector('.profile-group dd span');
+        var rep = root.querySelector('.profile-rep');
+        var repLinks = rep ? rep.querySelectorAll('a[href]') : [];
 
-    var carousel = document.querySelector('.carousel-wrapper');
-    if (carousel && carousel.parentNode) {
-        carousel.parentNode.insertBefore(wrapper, carousel.nextSibling);
-    } else {
-        document.body.insertBefore(wrapper, document.body.firstChild);
-    }
-
-    log('Created modern wrapper with slots: ' + ENHANCER_CONFIG.wrapperId);
-    return wrapper;
-}
-    
-    // ============================================================================
-    // REGISTER MODULES (with boards added)
-    // ============================================================================
-    function registerAllModules() {
-        // --- BREADCRUMBS MODULE (must run before boards / messenger / editor
-    //     so #modern-breadcrumbs is the wrapper's first child) ---
-    if (typeof BreadcrumbsModule !== 'undefined') {
-        registerModule('breadcrumbs', BreadcrumbsModule, ['domUtils', 'eventBus']);
-    } else {
-        log('BreadcrumbsModule not found, breadcrumbs disabled', 'warn');
-        ENHANCER_CONFIG.modules.breadcrumbs = false;
-    }
-        // --- THEME MODULE ---
-if (typeof ThemeModule !== 'undefined') {
-    registerModule('theme', ThemeModule, ['eventBus']);
-} else {
-    log('ThemeModule not found, theme toggle disabled', 'warn');
-    ENHANCER_CONFIG.modules.theme = false;
-}
-        if (typeof ModernReport !== 'undefined') {
-    registerModule('report', ModernReport, ['domUtils', 'eventBus']);
-} else {
-    log('ModernReport not found, report UI disabled', 'warn');
-    ENHANCER_CONFIG.modules.report = false;
-}
-        
-        if (typeof MediaDimensionsModule !== 'undefined') {
-            registerModule('media-dimensions', MediaDimensionsModule, ['forumObserver']);
-        } else {
-            log('MediaDimensionsModule not found, media dimensions disabled', 'warn');
-            ENHANCER_CONFIG.modules['media-dimensions'] = false;
-        }
-
-        if (typeof TwemojiModule !== 'undefined') {
-            registerModule('twemoji', TwemojiModule, ['twemojiLib', 'forumObserver']);
-        } else {
-            log('TwemojiModule not found, emoji replacement disabled', 'warn');
-            ENHANCER_CONFIG.modules.twemoji = false;
-        }
-
-        if (typeof ForumPostsModule !== 'undefined') {
-            registerModule('posts', ForumPostsModule, ['domUtils', 'eventBus']);
-        } else {
-            log('ForumPostsModule not found, posts enhancement disabled', 'warn');
-            ENHANCER_CONFIG.modules.posts = false;
-        }
-
-        if (typeof ModalsModule !== 'undefined') {
-            registerModule('modals', ModalsModule, ['forumObserver']);
-        } else {
-            log('ModalsModule not found, modern modals disabled', 'warn');
-            ENHANCER_CONFIG.modules.modals = false;
-        }
-
-        // --- MESSENGER MODULE ---
-        if (typeof MessengerModule !== 'undefined') {
-            registerModule('messenger', MessengerModule, ['domUtils', 'eventBus']);
-        } else {
-            log('MessengerModule not found, messenger enhancement disabled', 'warn');
-            ENHANCER_CONFIG.modules.messenger = false;
-        }
-
-        // Slick Carousel module registration
-        if (typeof SlickCarouselModule !== 'undefined') {
-            registerModule('slick-carousel', SlickCarouselModule, ['forumObserver']);
-        } else {
-            log('SlickCarouselModule not found, carousels will not be active', 'warn');
-        }
-
-        // --- BOARDS MODULE (NEW) ---
-        if (typeof ForumBoardsModule !== 'undefined') {
-            registerModule('boards', ForumBoardsModule, ['forumObserver']);
-        } else {
-            log('ForumBoardsModule not found, boards enhancement disabled', 'warn');
-            ENHANCER_CONFIG.modules.boards = false;
-        }
-
-        // After the boards registration:
-if (typeof QuoteQueueModule !== 'undefined') {
-    registerModule('quote-queue', QuoteQueueModule, ['forumObserver']);
-} else {
-    log('QuoteQueueModule not found, multi-quote disabled', 'warn');
-    ENHANCER_CONFIG.modules['quote-queue'] = false;
-}
-                 // --- EDITOR MODULE (NEW) ---
-        if (typeof EditorModule !== 'undefined') {
-            registerModule('editor', EditorModule, ['forumObserver']);
-        } else {
-            log('EditorModule not found, modern editors disabled', 'warn');
-            ENHANCER_CONFIG.modules.editor = false;
-        }
-        // --- SIMILAR TOPICS MODULE (no dependencies — scan-once producer) ---
-if (typeof SimilarTopicsModule !== 'undefined') {
-    registerModule('similar-topics', SimilarTopicsModule, []);
-} else {
-    log('SimilarTopicsModule not found, similar topics disabled', 'warn');
-    ENHANCER_CONFIG.modules['similar-topics'] = false;
-}
-        // --- MODERN CHAT (overlay; independent of the wrapper) ---
-// Registered last so the wrapper and other UI settle first.
-// No formal dependencies: ModernChat talks to <hello-box>
-// (injected by Innovation's script-loader) and optionally
-// uses Commons.toast at call time. Requiring domUtils here
-// would only delay boot for no benefit.
-if (typeof ModernChat !== 'undefined') {
-    registerModule('modern-chat', ModernChat, []);
-} else {
-    log('ModernChat not found, chat overlay disabled', 'warn');
-    ENHANCER_CONFIG.modules['modern-chat'] = false;
-}
-    }
-    
-    // ============================================================================
-    // PUBLIC API
-    // ============================================================================
-    const ForumEnhancer = {
-        version: ENHANCER_CONFIG.version,
-        name: ENHANCER_CONFIG.name,
-       
-        registerModule: registerModule,
-       
-        enableModule: function(moduleName) {
-            if (ENHANCER_CONFIG.modules.hasOwnProperty(moduleName)) {
-                ENHANCER_CONFIG.modules[moduleName] = true;
-                var module = modules.find(function(m) { return m.name === moduleName; });
-                if (module) {
-                    module.enabled = true;
-                    initializeModule(module);
-                }
-                log('Enabled module: ' + moduleName);
-            }
-        },
-       
-        disableModule: function(moduleName) {
-            if (ENHANCER_CONFIG.modules.hasOwnProperty(moduleName)) {
-                ENHANCER_CONFIG.modules[moduleName] = false;
-                var module = modules.find(function(m) { return m.name === moduleName; });
-                if (module) {
-                    module.enabled = false;
-                }
-                log('Disabled module: ' + moduleName);
-            }
-        },
-       
-        getModuleStatus: function() {
-            var status = {};
-            modules.forEach(function(m) {
-                status[m.name] = {
-                    enabled: m.enabled,
-                    initialized: m.initialized,
-                    dependencies: m.dependencies
-                };
-            });
-            return status;
-        },
-       
-        getStats: function() {
-            var initialized = modules.filter(function(m) { return m.initialized; }).length;
-            var enabled = modules.filter(function(m) { return m.enabled; }).length;
+        var friends = Array.prototype.map.call(root.querySelectorAll('.profile-friends dd > a'), function (a) {
+            var href = a.getAttribute('href') || '';
+            var m = href.match(/MID=(\d+)/);
+            var img = a.querySelector('img');
             return {
-                version: ENHANCER_CONFIG.version,
-                modules: {
-                    total: modules.length,
-                    enabled: enabled,
-                    initialized: initialized,
-                    failed: enabled - initialized
-                },
-                debug: ENHANCER_CONFIG.debug,
-                timestamp: Date.now()
+                mid: m ? m[1] : '',
+                href: href,
+                name: img ? (img.getAttribute('title') || img.getAttribute('alt') || '') : '',
+                img: img ? (img.getAttribute('data-original') || img.getAttribute('src') || '') : ''
             };
-        },
-       
-        enableDebug: function() {
-            ENHANCER_CONFIG.debug = true;
-            log('Debug mode enabled');
-            if (typeof ForumEventBus !== 'undefined') {
-                ForumEventBus.enableDebug();
-            }
-        },
-       
-        disableDebug: function() {
-            ENHANCER_CONFIG.debug = false;
-            if (typeof ForumEventBus !== 'undefined') {
-                ForumEventBus.disableDebug();
-            }
-        },
-       
-        reinitialize: function() {
-            log('Reinitializing all modules...');
-            modules.forEach(function(m) {
-                m.initialized = false;
-            });
-            initializeAllModules();
-        },
-       
-        getObserver: function() {
-            return globalThis.forumObserver || null;
-        },
-       
-        getWrapper: function() {
-            return document.getElementById(ENHANCER_CONFIG.wrapperId);
-        },
-       
-        getPostsContainer: function() {
-            return document.getElementById('modern-posts-container');
+        });
+
+        var sites = Array.prototype.map.call(root.querySelectorAll('.profile-favs dd a[href]'), function (a) {
+            return { href: a.getAttribute('href'), name: txt(a) };
+        });
+
+        var langDd = root.querySelector('.profile-lang dd');
+        var emailDd = root.querySelector('.profile-email dd');
+        var emailLink = emailDd ? emailDd.querySelector('a[href]') : null;
+
+        return {
+            mid: mid,
+            isMine: /\bbox_mine\b/.test(cls),
+            onlineClass: /\bbox_online\b/.test(cls),
+            nick: txt(root.querySelector('.nick')),
+            groupName: txt(groupSpan),
+            groupClass: groupSpan ? groupSpan.className : '',
+            titleNodes: (function () {
+                var td = root.querySelector('.profile-title dd td');
+                var dd = root.querySelector('.profile-title dd');
+                var src = td || dd;
+                return src ? Array.prototype.slice.call(src.childNodes) : [];
+            })(),
+            gender: txt(root.querySelector('.profile-gender dd')),
+            birthday: txt(root.querySelector('.profile-bday dd')),
+            location: txt(root.querySelector('.profile-location dd')),
+            langName: langDd ? txt(langDd) : '',
+            langImg: langDd ? langDd.querySelector('img') : null,
+            interestsNodes: (function () {
+                var dd = root.querySelector('.profile-interests dd');
+                return dd ? Array.prototype.slice.call(dd.childNodes) : [];
+            })(),
+            signatureNodes: (function () {
+                var it = root.querySelector('#tab4 .Item');
+                return it ? Array.prototype.slice.call(it.childNodes) : [];
+            })(),
+            friends: friends,
+            sites: sites,
+            sitesPopup: !!root.querySelector('.profile-favs dt a[rel]'),
+            lastSite: (function () {
+                var a = root.querySelector('.profile-lastforum dd a[href]');
+                return a ? { href: a.getAttribute('href'), name: txt(a) } : null;
+            })(),
+            posts: parseCount(txt(root.querySelector('.profile-posts dd b'))),
+            perDayDom: (function () {
+                var m = txt(root.querySelector('.profile-posts small')).match(/(\d+(?:[.,]\d+)?)/);
+                return m ? parseFloat(m[1].replace(',', '.')) : null;
+            })(),
+            reputation: parseSigned(txt(root.querySelector('.profile-rep dd a b'))),
+            repGiven: parseCount(txt(root.querySelector('.profile-rep .given'))),
+            repTakenHref: repLinks[0] ? repLinks[0].getAttribute('href') : '',
+            repGivenHref: repLinks[1] ? repLinks[1].getAttribute('href') : '',
+            joined: parseLegacyDate(root.querySelector('.profile-joined dd')),
+            lastAction: parseLegacyDate(root.querySelector('.profile-lastaction dd')),
+            reactionsReceived: parseCount(txt(root.querySelector('.st-emoji-profile-received a'))),
+            reactionsSent: parseCount(txt(root.querySelector('.st-emoji-profile-sent a'))),
+            hasReactions: !!root.querySelector('.st-emoji-profile-received a, .st-emoji-profile-sent a'),
+            pmHref: (function () { var a = root.querySelector('.profile-mp a[href]'); return a ? a.getAttribute('href') : ''; })(),
+            email: emailLink ? { href: emailLink.getAttribute('href'), text: txt(emailLink) } : (emailDd ? { text: txt(emailDd) } : null),
+            otherContacts: txt(root.querySelector('.profile-contacts dd')),
+            postsHref: (function () { var a = root.querySelector('a.member_posts[href]'); return a ? a.getAttribute('href') : ''; })(),
+            topicsHref: (function () { var a = root.querySelector('.profile-search a[href]'); return a ? a.getAttribute('href') : ''; })(),
+            canFriend: !!root.querySelector('form[name="addmem"]'),
+            avatarEditHref: (function () { var a = root.querySelector('h2 > a[href*="UserCP"]'); return a ? a.getAttribute('href') : ''; })(),
+            domAvatar: (function () {
+                var img = root.querySelector('.avatar img');
+                return img ? (img.getAttribute('data-original') || img.getAttribute('src') || '') : '';
+            })()
+        };
+    }
+
+    // =========================================================================
+    // API
+    // =========================================================================
+    function loadUser(mid) {
+        if (!mid) return Promise.resolve(null);
+        var request;
+        if (globalThis.ForumApiCache && typeof globalThis.ForumApiCache.getUser === 'function') {
+            request = globalThis.ForumApiCache.getUser(mid);
+        } else {
+            request = fetch('/api.php?mid=' + encodeURIComponent(mid), { credentials: 'same-origin' })
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (d) { return d && (d['m' + mid] || d.info) || null; })
+                .catch(function () { return null; });
         }
-    };
-    
-    // ============================================================================
-    // INITIALIZATION
-    // ============================================================================
-    async function initialize() {
-        log('========================================');
-        log(ENHANCER_CONFIG.name + ' v' + ENHANCER_CONFIG.version);
-        log('========================================');
-       
-        await waitForDependencies();
-        if (!checkDependenciesAvailable()) {
-            log('Cannot start - missing dependencies', 'error');
+        var timer;
+        var timeout = new Promise(function (resolve) { timer = setTimeout(function () { resolve(null); }, API_WAIT_MS); });
+        return Promise.race([request, timeout]).then(function (u) { clearTimeout(timer); return u; });
+    }
+
+    // =========================================================================
+    // RENDER
+    // =========================================================================
+    function avatarHtml(url, nick, cls) {
+        if (validUrl(url)) {
+            return '<span class="mp-avatar ' + (cls || '') + '"><img src="' + esc(url) + '" alt="" width="160" height="160" decoding="async"></span>';
+        }
+        return '<span class="mp-avatar mp-avatar--initial ' + (cls || '') + '" aria-hidden="true">' + esc(initialOf(nick)) + '</span>';
+    }
+
+    function statCard(label, valueHtml, subHtml, extraCls) {
+        return '<div class="mp-stat' + (extraCls ? ' ' + extraCls : '') + '">' +
+            '<dt>' + esc(label) + '</dt>' +
+            '<dd><span class="mp-stat-value">' + valueHtml + '</span>' +
+            (subHtml ? '<span class="mp-stat-sub">' + subHtml + '</span>' : '') + '</dd></div>';
+    }
+
+    function aboutRow(label, valueHtml) {
+        return '<div class="mp-row"><dt>' + esc(label) + '</dt><dd>' + valueHtml + '</dd></div>';
+    }
+
+    function render(d, u) {
+        var nick = (u && u.nickname) || d.nick || 'Member';
+        var groupName = (u && u.group && u.group.name) || d.groupName || '';
+        var groupCls = (u && u.group && u.group.class) || d.groupClass || '';
+        var token = groupToken(groupName, groupCls);
+
+        var status = (u && u.status) || (d.onlineClass ? 'online' : 'offline');
+        var online = status === 'online';
+
+        var lastActive = (u && u.lastActivity ? new Date(u.lastActivity) : d.lastAction);
+        if (lastActive && isNaN(lastActive.getTime())) lastActive = d.lastAction;
+        var joined = (u && u.registration ? new Date(u.registration) : d.joined);
+        if (joined && isNaN(joined.getTime())) joined = d.joined;
+
+        var posts = (u && typeof u.messages === 'number') ? u.messages : d.posts;
+        var rep = (u && typeof u.reputation === 'number') ? u.reputation : d.reputation;
+        var perDay = (u && u.registration) ? postsPerDay(posts, u.registration) : d.perDayDom;
+        var banned = !!(u && Number(u.banned));
+
+        var avatarUrl = (u && u.avatar) || d.domAvatar;
+
+        var root = document.createElement('article');
+        root.className = 'mp';
+        root.id = 'modern-profile-card';
+        root.setAttribute('data-group', token);
+        root.setAttribute('data-status', online ? 'online' : 'offline');
+        root.setAttribute('data-mid', d.mid);
+        root.setAttribute('aria-labelledby', 'mp-name');
+
+        // ---- actions ------------------------------------------------------
+        var actions = [];
+        if (d.isMine) {
+            var editProfile = legacyMenuLink('01');
+            var editAvatar = d.avatarEditHref || (legacyMenuLink('24') ? legacyMenuLink('24').getAttribute('href') : '');
+            var editSig = legacyMenuLink('22');
+            actions.push('<a class="mp-btn mp-btn--primary" href="' + esc(editProfile ? editProfile.getAttribute('href') : '/?act=UserCP&CODE=01') + '">' + icon('pen-to-square') + ' Edit profile</a>');
+            if (editAvatar) actions.push('<a class="mp-btn" href="' + esc(editAvatar) + '">' + icon('image-portrait') + ' Avatar</a>');
+            if (editSig) actions.push('<a class="mp-btn" href="' + esc(editSig.getAttribute('href')) + '">' + icon('signature') + ' Signature</a>');
+        } else {
+            if (d.pmHref) actions.push('<a class="mp-btn mp-btn--primary" href="' + esc(d.pmHref) + '" rel="nofollow">' + icon('envelope') + ' Message</a>');
+            if (d.canFriend) actions.push('<button type="button" class="mp-btn" data-mp-bridge="friend">' + icon('user-plus') + ' Add friend</button>');
+        }
+        if (d.postsHref) actions.push('<a class="mp-btn" href="' + esc(d.postsHref) + '" rel="nofollow">' + icon('comments') + ' Posts</a>');
+        if (d.topicsHref) actions.push('<a class="mp-btn" href="' + esc(d.topicsHref) + '" rel="nofollow">' + icon('folder-open') + ' Topics</a>');
+
+        // ---- presence -----------------------------------------------------
+        var presence = online
+            ? 'Online now'
+            : (lastActive ? 'Last seen ' + esc(relativeTime(lastActive)) : 'Offline');
+
+        // ---- stats --------------------------------------------------------
+        var stats = '';
+        stats += statCard('Posts', esc(fmtNumber(posts)), perDay != null ? esc(fmtNumber(perDay)) + ' per day' : '');
+        var repSub = '';
+        if (d.repGivenHref) repSub = '<a href="' + esc(d.repGivenHref) + '" rel="nofollow">given ' + esc(fmtNumber(d.repGiven)) + '</a>';
+        else if (d.repGiven) repSub = 'given ' + esc(fmtNumber(d.repGiven));
+        var repVal = d.repTakenHref
+            ? '<a href="' + esc(d.repTakenHref) + '" rel="nofollow">' + esc(fmtSigned(rep)) + '</a>'
+            : esc(fmtSigned(rep));
+        stats += statCard('Reputation', repVal, repSub);
+        if (joined) {
+            stats += statCard('Joined',
+                '<time datetime="' + esc(joined.toISOString()) + '">' + esc(fmtDate(joined)) + '</time>',
+                esc(relativeTime(joined)));
+        }
+        if (lastActive) {
+            stats += statCard('Last active',
+                '<time datetime="' + esc(lastActive.toISOString()) + '">' + esc(relativeTime(lastActive)) + '</time>',
+                esc(fmtDateTime(lastActive)));
+        }
+        if (d.hasReactions) {
+            stats += '<div class="mp-stat mp-stat--reactions"><dt>Reactions</dt><dd>' +
+                '<button type="button" class="mp-chip-btn" data-mp-bridge="reactions-received" aria-label="Reactions received: ' + d.reactionsReceived + '">' +
+                    icon('thumbs-up') + ' <span class="mp-stat-value">' + esc(fmtNumber(d.reactionsReceived)) + '</span><span class="mp-stat-sub">received</span></button>' +
+                '<button type="button" class="mp-chip-btn" data-mp-bridge="reactions-sent" aria-label="Reactions sent: ' + d.reactionsSent + '">' +
+                    icon('thumbs-up') + ' <span class="mp-stat-value">' + esc(fmtNumber(d.reactionsSent)) + '</span><span class="mp-stat-sub">sent</span></button>' +
+                '</dd></div>';
+        }
+
+        // ---- about --------------------------------------------------------
+        var about = '';
+        if (d.gender) about += aboutRow('Gender', esc(d.gender));
+        if (d.birthday) about += aboutRow('Birthday', esc(d.birthday));
+        if (d.location) about += aboutRow('Location', esc(d.location));
+        if (d.langName) about += aboutRow('Language', '<span data-slot="lang"></span>' + esc(d.langName));
+
+        // ---- contacts -----------------------------------------------------
+        var contacts = '';
+        if (d.pmHref) contacts += aboutRow('Private message', '<a href="' + esc(d.pmHref) + '" rel="nofollow">' + icon('envelope') + ' Send a message</a>');
+        if (d.email) {
+            contacts += aboutRow('Email', d.email.href
+                ? '<a href="' + esc(d.email.href) + '">' + esc(d.email.text) + '</a>'
+                : esc(d.email.text));
+        }
+        if (d.otherContacts) contacts += aboutRow('Other', esc(d.otherContacts));
+
+        // ---- sites --------------------------------------------------------
+        var sitesHtml = '';
+        if (d.sites.length) {
+            sitesHtml = '<ul class="mp-chips">' + d.sites.map(function (s) {
+                return '<li><a class="mp-chip" href="' + esc(s.href) + '" target="_blank" rel="noopener">' + icon('globe') + ' ' + esc(s.name) + '</a></li>';
+            }).join('') + '</ul>';
+            if (d.sitesPopup) sitesHtml += '<button type="button" class="mp-link-btn" data-mp-bridge="favs">Show all preferred sites</button>';
+        }
+        if (d.lastSite) {
+            sitesHtml += '<p class="mp-note">Last visited: <a href="' + esc(d.lastSite.href) + '" target="_blank" rel="noopener">' + esc(d.lastSite.name) + '</a></p>';
+        }
+
+        // ---- friends ------------------------------------------------------
+        var friendsHtml = '';
+        if (d.friends.length) {
+            friendsHtml = '<ul class="mp-friends">' + d.friends.map(function (f) {
+                var label = f.name || ('Member ' + f.mid);
+                return '<li><a class="mp-friend" href="' + esc(f.href) + '" rel="nofollow" data-mid="' + esc(f.mid) + '">' +
+                    avatarHtml(f.img, label, 'mp-avatar--sm') +
+                    '<span class="mp-friend-name">' + esc(label) + '</span>' +
+                    '<span class="mp-friend-status" aria-hidden="true"></span></a></li>';
+            }).join('') + '</ul>';
+        }
+
+        // ---- assemble -----------------------------------------------------
+        root.innerHTML =
+            '<header class="mp-hero">' +
+                '<div class="mp-avatar-wrap">' + avatarHtml(avatarUrl, nick, 'mp-avatar--lg') +
+                    '<span class="mp-presence-dot" aria-hidden="true"></span></div>' +
+                '<div class="mp-ident">' +
+                    '<h1 class="mp-name" id="mp-name">' + esc(nick) + '</h1>' +
+                    '<p class="mp-badges">' +
+                        (groupName ? '<span class="mp-badge mp-badge--group">' + esc(groupName) + '</span>' : '') +
+                        (banned ? '<span class="mp-badge mp-badge--banned">' + icon('ban') + ' Banned</span>' : '') +
+                        (d.isMine ? '<span class="mp-badge">You</span>' : '') +
+                    '</p>' +
+                    '<div class="mp-title" data-slot="title"></div>' +
+                    '<p class="mp-presence"><span class="mp-presence-text">' + presence + '</span></p>' +
+                '</div>' +
+                (actions.length ? '<div class="mp-actions">' + actions.join('') + '</div>' : '') +
+            '</header>' +
+            '<dl class="mp-stats" aria-label="Statistics">' + stats + '</dl>' +
+            '<div class="mp-body">' +
+                '<div class="mp-col mp-col--main">' +
+                    (about ? '<section class="mp-card" aria-labelledby="mp-h-about"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-about">' + icon('circle-info') + ' About</div><dl class="mp-rows">' + about + '</dl></section>' : '') +
+                    (d.interestsNodes.length ? '<section class="mp-card" aria-labelledby="mp-h-int"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-int">' + icon('star') + ' Interests</div><div class="mp-prose" data-slot="interests"></div></section>' : '') +
+                    (d.signatureNodes.length ? '<section class="mp-card" aria-labelledby="mp-h-sig"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-sig">' + icon('signature') + ' Signature</div><div class="mp-prose" data-slot="signature"></div></section>' : '') +
+                '</div>' +
+                '<div class="mp-col mp-col--side">' +
+                    (contacts ? '<section class="mp-card" aria-labelledby="mp-h-con"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-con">' + icon('address-book') + ' Contacts</div><dl class="mp-rows">' + contacts + '</dl></section>' : '') +
+                    (sitesHtml ? '<section class="mp-card" aria-labelledby="mp-h-sites"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-sites">' + icon('globe') + ' Sites</div>' + sitesHtml + '</section>' : '') +
+                    (friendsHtml ? '<section class="mp-card" aria-labelledby="mp-h-fr"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-fr">' + icon('users') + ' Friends</div>' + friendsHtml + '</section>' : '') +
+                '</div>' +
+            '</div>';
+
+        // cloned legacy rich content
+        var slot;
+        if ((slot = root.querySelector('[data-slot="title"]'))) { if (d.titleNodes.length) cloneInto(slot, d.titleNodes); else slot.remove(); }
+        if ((slot = root.querySelector('[data-slot="interests"]'))) cloneInto(slot, d.interestsNodes);
+        if ((slot = root.querySelector('[data-slot="signature"]'))) cloneInto(slot, d.signatureNodes);
+        if ((slot = root.querySelector('[data-slot="lang"]'))) {
+            if (d.langImg) cloneInto(slot, [d.langImg]); else slot.remove();
+        }
+        return root;
+    }
+
+    // Friends: names, avatars and online state come from the API in one batched
+    // request (ForumApiCache.getUser coalesces the calls).
+    function enrichFriends(root, d) {
+        d.friends.forEach(function (f) {
+            if (!f.mid) return;
+            loadUser(f.mid).then(function (fu) {
+                if (!fu) return;
+                var el = root.querySelector('.mp-friend[data-mid="' + f.mid + '"]');
+                if (!el) return;
+                var nameEl = el.querySelector('.mp-friend-name');
+                if (nameEl && fu.nickname) nameEl.textContent = fu.nickname;
+                if (validUrl(fu.avatar)) {
+                    var holder = el.querySelector('.mp-avatar');
+                    if (holder) holder.outerHTML = avatarHtml(fu.avatar, fu.nickname, 'mp-avatar--sm');
+                }
+                el.setAttribute('data-status', fu.status === 'online' ? 'online' : 'offline');
+                if (fu.group) el.setAttribute('data-group', groupToken(fu.group.name, fu.group.class));
+                if (fu.status === 'online') el.setAttribute('title', (fu.nickname || '') + ' — online');
+            });
+        });
+    }
+
+    // =========================================================================
+    // INTERACTION — click through to the legacy controls
+    // =========================================================================
+    function attachBridges(root, legacy) {
+        root.addEventListener('click', function (e) {
+            var btn = e.target.closest('[data-mp-bridge]');
+            if (!btn) return;
+            e.preventDefault();
+            var kind = btn.getAttribute('data-mp-bridge');
+            var target = null;
+            if (kind === 'friend') {
+                var form = document.forms['addmem'] || legacy.querySelector('form[name="addmem"]');
+                if (form) { form.submit(); return; }
+            } else if (kind === 'reactions-received') {
+                target = legacy.querySelector('.st-emoji-profile-received a');
+            } else if (kind === 'reactions-sent') {
+                target = legacy.querySelector('.st-emoji-profile-sent a');
+            } else if (kind === 'favs') {
+                target = legacy.querySelector('.profile-favs dt a');
+            }
+            if (target) target.click();
+            else console.warn('[ProfileModule] Legacy control not found for', kind);
+        });
+    }
+
+    // =========================================================================
+    // MOUNT
+    // =========================================================================
+    function mount(el, legacyRoot) {
+        var slot = document.getElementById(SLOT_ID);
+        if (!slot) {
+            var wrapper = document.getElementById('modern-forum-wrapper');
+            if (wrapper) {
+                slot = document.createElement('div');
+                slot.id = SLOT_ID;
+                slot.className = 'modern-profile';
+                wrapper.appendChild(slot);
+            }
+        }
+        if (slot) {
+            slot.textContent = '';
+            slot.appendChild(el);
             return;
         }
-       
-        await domReady();
-        log('DOM ready');
-       
-        if (ENHANCER_CONFIG.createWrapper) {
-            createModernWrapper();
-        }
-       
-        registerAllModules();
-        var initializedCount = await initializeAllModules();
-        log(initializedCount + ' of ' + modules.length + ' modules initialized');
+        var legacyWrap = legacyRoot.closest('[class*="box_"]') || legacyRoot;
+        legacyWrap.parentNode.insertBefore(el, legacyWrap);
+    }
 
-        // ---- FALLBACK: ensure ForumPostsModule runs ----
-        if (typeof ForumPostsModule !== 'undefined' && ForumPostsModule.initialize) {
-            var postsMod = modules.find(function(m) { return m.name === 'posts'; });
-            if (!postsMod || !postsMod.initialized) {
-                log('Posts module not initialized – forcing start', 'warn');
-                try {
-                    await ForumPostsModule.initialize();
-                } catch (e) {
-                    log('Force‑start of posts module failed: ' + e.message, 'error');
-                }
-            }
-        }
-        // -----------------------------------------------
+    // =========================================================================
+    // BUILD / LIFECYCLE
+    // =========================================================================
+    async function build() {
+        if (built) return;
+        var legacyRoot = document.querySelector('body#profile .profile');
+        if (!legacyRoot) return;
+        built = true;
 
-        if (typeof ForumEventBus !== 'undefined') {
-            ForumEventBus.trigger('forum:enhancer:ready', {
-                version: ENHANCER_CONFIG.version,
-                modules: initializedCount,
-                wrapper: document.getElementById(ENHANCER_CONFIG.wrapperId)
-            });
-        }
-       
-        log('========================================');
-        log(ENHANCER_CONFIG.name + ' is ready!');
-        log('========================================');
+        try {
+            var data = readLegacy(legacyRoot);
+            var user = await loadUser(data.mid);
+            var card = render(data, user);
+            mount(card, legacyRoot);
+            attachBridges(card, legacyRoot);
+            enrichFriends(card, data);
 
-        // ===== USER TIMING: enhancer fully initialized =====
-        if (typeof performance !== 'undefined' && performance.mark) {
-            performance.mark('enhancer-ready');
+            // legacy twemoji pass for titles / signatures containing Unicode emoji
             try {
-                performance.measure('enhancer-init-time', 'enhancer-start', 'enhancer-ready');
-            } catch (e) {
-                // Ignore if marks are missing
+                if (window.emojiReplacer && typeof window.emojiReplacer.replaceSync === 'function') {
+                    window.emojiReplacer.replaceSync(card);
+                }
+            } catch (e) { /* the observer path still covers it */ }
+
+            if (typeof ForumEventBus !== 'undefined' && ForumEventBus.trigger) {
+                try { ForumEventBus.trigger('profile:rendered', { mid: data.mid }); } catch (e) { /* ignore */ }
             }
+            console.log('[ProfileModule] Profile rendered for MID', data.mid);
+        } catch (err) {
+            // Never leave the page empty: show the legacy block again.
+            built = false;
+            console.error('[ProfileModule] Render failed, showing legacy profile:', err);
+            document.documentElement.classList.add('mp-fallback');
         }
-        // ===================================================
     }
-    
-    // ============================================================================
-    // EXPOSE GLOBALLY
-    // ============================================================================
-    window.ForumEnhancer = ForumEnhancer;
-   
-    if (ENHANCER_CONFIG.autoInitialize) {
-        initialize();
+
+    function initialize() {
+        if (!document.body || document.body.id !== 'profile') return;
+        build();
+        if (!built && globalThis.forumObserver && typeof globalThis.forumObserver.register === 'function') {
+            try {
+                globalThis.forumObserver.register({
+                    id: 'profile-module',
+                    selector: '.profile',
+                    priority: 'high',
+                    callback: build
+                });
+            } catch (e) { /* observer may already have this id */ }
+        }
+
+        if (typeof performance !== 'undefined' && performance.mark) {
+            performance.mark('profile-ready');
+            try { performance.measure('profile-load-time', 'profile-start', 'profile-ready'); } catch (e) { /* ignore */ }
+        }
     }
-   
-})();
+
+    return {
+        initialize: initialize,
+        name: 'profile',
+        dependencies: ['domUtils'],
+        _internals: {
+            parseCount: parseCount, parseSigned: parseSigned, relativeTime: relativeTime,
+            postsPerDay: postsPerDay, groupToken: groupToken, initialOf: initialOf, fmtSigned: fmtSigned
+        }
+    };
+
+})(typeof ForumDOMUtils !== 'undefined' ? ForumDOMUtils : window.ForumDOMUtils);
+
+if (typeof window !== 'undefined') {
+    window.ProfileModule = ProfileModule;
+    window.dispatchEvent(new CustomEvent('profile-module-ready'));
+}
