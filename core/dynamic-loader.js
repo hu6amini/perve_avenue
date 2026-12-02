@@ -56,6 +56,8 @@ whenBodyReady(() => {
     //                  → similar-topics
     //   topicOnly    : topic
     //                  → quote-queue, report
+    //   profileOnly  : profile
+    //                  → profile (modern member page) + profile.css
     //
     // Note: this file never runs on `msg` (see guard above), so `msg` in
     // mediaContent is only meaningful once user-msg-loader.js is updated
@@ -66,7 +68,8 @@ whenBodyReady(() => {
         mediaContent: ['topic', 'send', 'blog', 'msg', 'search'],
         editor:       ['topic', 'blog', 'send'],
         topicAndBlog: ['topic', 'blog'],
-        topicOnly:    ['topic']
+        topicOnly:    ['topic'],
+        profileOnly:  ['profile']
     });
     const onPage = (gates) => gates.includes(PAGE_ID);
 
@@ -219,9 +222,20 @@ whenBodyReady(() => {
     // ========================================================================
     // 6. PHASED EXECUTION
     // ========================================================================
+
+    // profile.css is only needed on body#profile. It is started before phase A
+    // so it is already there when the profile card renders (the legacy profile
+    // is hidden by the critical CSS, so an unstyled card would flash).
+    // TODO: paste the jsDelivr URL of profile.css here (pinned commit, like the rest).
+    const PROFILE_CSS = "";
+
     async function bootSystem() {
         try {
             const startTime = performance.now();
+
+            if (onPage(PAGE_GATES.profileOnly) && PROFILE_CSS) {
+                injectStylesheet(PROFILE_CSS);
+            }
 
             // PHASE A: Foundation (Popper + API cache before tippy, media optimizer & event bus)
             //
@@ -345,6 +359,12 @@ whenBodyReady(() => {
                     );
                 }
 
+                if (onPage(PAGE_GATES.profileOnly)) {
+                    enhTasks.push(
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@167d8bb8780742ff06716303d9f3341ab615296d/modules/profile.js")
+                    );
+                }
+
                 if (onPage(PAGE_GATES.topicAndBlog)) {
                     enhTasks.push(
                         loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@20ef33b86625a0afb5baae939a319ef3467f25bb/modules/similar-topics.min.js")
@@ -358,12 +378,14 @@ whenBodyReady(() => {
                 }
                 console.debug(`[Boot] Enhancements loaded in ${(performance.now() - enhStart).toFixed(2)}ms (${enhTasks.length} module(s))`);
 
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@57b8f47e166077ed4c3e91055bac751dbfbeed98/core/forum-enhancer.min.js")
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@a19f2d7ef887f56d08ce79e0cf2f782cdea7235c/core/forum-enhancer.min.js")
                     .then(() => console.log('[Boot] System Fully Enhanced'))
                     .catch(err => console.warn('[Boot] Forum enhancer failed to load:', err));
             };
 
-            scheduleWork(loadEnhancements, IDLE_TIMEOUT_ENHANCEMENTS);
+            // On the profile page the module output IS the page (the legacy profile
+            // is hidden), so don't wait up to IDLE_TIMEOUT_ENHANCEMENTS for idle.
+            scheduleWork(loadEnhancements, onPage(PAGE_GATES.profileOnly) ? 0 : IDLE_TIMEOUT_ENHANCEMENTS);
 
             // LightGallery — media content pages only.
             const checkAndLoadLightGallery = () => {
