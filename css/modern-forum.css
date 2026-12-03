@@ -9025,17 +9025,6 @@ html.mp-fallback body#profile .profile {
   color: #fff;
 }
 
-.mp-link-btn {
-  min-height: 2.75rem;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--link-color, var(--primary-light));
-  font: inherit;
-  cursor: pointer;
-  text-decoration: underline;
-}
-
 /* ------------------------------------------------------------
    Stat tiles
    ------------------------------------------------------------ */
@@ -9137,24 +9126,8 @@ html.mp-fallback body#profile .profile {
 .mp-prose a { color: var(--link-color, var(--primary-light)); }
 
 /* ------------------------------------------------------------
-   Sites + friends
+   Friends
    ------------------------------------------------------------ */
-.mp-chips { display: flex; flex-wrap: wrap; gap: var(--space-xs); list-style: none; }
-.mp-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-xs);
-  min-height: 2.75rem;
-  padding: 0 var(--space-sm);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-full);
-  color: var(--link-color, var(--primary-light));
-  text-decoration: none;
-}
-.mp-chip:hover { background: var(--hover-color); text-decoration: none; }
-.mp-note { margin-top: var(--space-sm); color: var(--text-secondary); font-size: var(--text-sm); }
-.mp-note a { color: var(--link-color, var(--primary-light)); }
-
 .mp-friends {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(5.5rem, 1fr));
@@ -9194,7 +9167,7 @@ html.mp-fallback body#profile .profile {
 .mp-friend[data-group="developer"]        .mp-avatar { outline-color: var(--group-developer); }
 .mp-friend[data-group="fan"]              .mp-avatar { outline-color: var(--group-fan); }
 .mp-friend[data-group="member"]           .mp-avatar { outline-color: var(--group-member); }
-.mp-friend-status[data-status="online"] {
+.mp-friend-status {
   position: absolute;
   /* bottom-right corner of the 3.5rem avatar */
   top: calc(var(--space-sm) + 3.5rem - 0.9rem);
@@ -9229,7 +9202,7 @@ html.mp-fallback body#profile .profile {
 }
 
 @media (forced-colors: active) {
-  .mp-hero, .mp-stat, .mp-card, .mp-btn, .mp-chip, .mp-chip-btn { border: 1px solid CanvasText; }
+  .mp-hero, .mp-stat, .mp-card, .mp-btn, .mp-chip-btn { border: 1px solid CanvasText; }
   .mp-presence-dot { forced-color-adjust: none; }
 }
 
