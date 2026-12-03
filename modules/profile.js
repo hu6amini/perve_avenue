@@ -6,7 +6,7 @@
 //        status, registration, lastActivity, messages, reputation, banned.
 //   DOM  (the legacy .profile, kept in the page as a hidden data source): the
 //        things the API does not expose — title, birthday, location, interests,
-//        friends, preferred sites, contacts, signature, reaction counters.
+//        friends, contacts, signature, reaction counters.
 //   Computed: posts per day.
 //
 // The legacy block stays in the DOM (hidden by CSS) because the ForumFree
@@ -114,6 +114,18 @@ var ProfileModule = (function (Utils) {
         return 'member';
     }
 
+    // The API returns text entity-encoded ("Mormont&trade;", "Maya&#039;s"). Decode
+    // once, then escape on output like everything else. A <textarea> holds its
+    // content as plain text, so decoding never creates elements.
+    function decodeEntities(str) {
+        if (str == null) return '';
+        var s = String(str);
+        if (s.indexOf('&') === -1) return s;
+        var ta = document.createElement('textarea');
+        ta.innerHTML = s;
+        return ta.value;
+    }
+
     function initialOf(name) {
         var m = String(name || '').match(/[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF\u4E00-\u9FFF]/);
         return m ? m[0].toUpperCase() : '?';
@@ -177,10 +189,6 @@ var ProfileModule = (function (Utils) {
             };
         });
 
-        var sites = Array.prototype.map.call(root.querySelectorAll('.profile-favs dd a[href]'), function (a) {
-            return { href: a.getAttribute('href'), name: txt(a) };
-        });
-
         var langDd = root.querySelector('.profile-lang dd');
         var emailDd = root.querySelector('.profile-email dd');
         var emailLink = emailDd ? emailDd.querySelector('a[href]') : null;
@@ -198,7 +206,6 @@ var ProfileModule = (function (Utils) {
                 var src = td || dd;
                 return src ? Array.prototype.slice.call(src.childNodes) : [];
             })(),
-            gender: txt(root.querySelector('.profile-gender dd')),
             birthday: txt(root.querySelector('.profile-bday dd')),
             location: txt(root.querySelector('.profile-location dd')),
             langName: langDd ? txt(langDd) : '',
@@ -212,12 +219,6 @@ var ProfileModule = (function (Utils) {
                 return it ? Array.prototype.slice.call(it.childNodes) : [];
             })(),
             friends: friends,
-            sites: sites,
-            sitesPopup: !!root.querySelector('.profile-favs dt a[rel]'),
-            lastSite: (function () {
-                var a = root.querySelector('.profile-lastforum dd a[href]');
-                return a ? { href: a.getAttribute('href'), name: txt(a) } : null;
-            })(),
             posts: parseCount(txt(root.querySelector('.profile-posts dd b'))),
             perDayDom: (function () {
                 var m = txt(root.querySelector('.profile-posts small')).match(/(\d+(?:[.,]\d+)?)/);
@@ -287,8 +288,8 @@ var ProfileModule = (function (Utils) {
     }
 
     function render(d, u) {
-        var nick = (u && u.nickname) || d.nick || 'Member';
-        var groupName = (u && u.group && u.group.name) || d.groupName || '';
+        var nick = (u && u.nickname) ? decodeEntities(u.nickname) : (d.nick || 'Member');
+        var groupName = (u && u.group && u.group.name) ? decodeEntities(u.group.name) : (d.groupName || '');
         var groupCls = (u && u.group && u.group.class) || d.groupClass || '';
         var token = groupToken(groupName, groupCls);
 
@@ -367,7 +368,6 @@ var ProfileModule = (function (Utils) {
 
         // ---- about --------------------------------------------------------
         var about = '';
-        if (d.gender) about += aboutRow('Gender', esc(d.gender));
         if (d.birthday) about += aboutRow('Birthday', esc(d.birthday));
         if (d.location) about += aboutRow('Location', esc(d.location));
         if (d.langName) about += aboutRow('Language', '<span data-slot="lang"></span>' + esc(d.langName));
@@ -381,18 +381,6 @@ var ProfileModule = (function (Utils) {
                 : esc(d.email.text));
         }
         if (d.otherContacts) contacts += aboutRow('Other', esc(d.otherContacts));
-
-        // ---- sites --------------------------------------------------------
-        var sitesHtml = '';
-        if (d.sites.length) {
-            sitesHtml = '<ul class="mp-chips">' + d.sites.map(function (s) {
-                return '<li><a class="mp-chip" href="' + esc(s.href) + '" target="_blank" rel="noopener">' + icon('globe') + ' ' + esc(s.name) + '</a></li>';
-            }).join('') + '</ul>';
-            if (d.sitesPopup) sitesHtml += '<button type="button" class="mp-link-btn" data-mp-bridge="favs">Show all preferred sites</button>';
-        }
-        if (d.lastSite) {
-            sitesHtml += '<p class="mp-note">Last visited: <a href="' + esc(d.lastSite.href) + '" target="_blank" rel="noopener">' + esc(d.lastSite.name) + '</a></p>';
-        }
 
         // ---- friends ------------------------------------------------------
         var friendsHtml = '';
@@ -432,7 +420,6 @@ var ProfileModule = (function (Utils) {
                 '</div>' +
                 '<div class="mp-col mp-col--side">' +
                     (contacts ? '<section class="mp-card" aria-labelledby="mp-h-con"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-con">' + icon('address-book') + ' Contacts</div><dl class="mp-rows">' + contacts + '</dl></section>' : '') +
-                    (sitesHtml ? '<section class="mp-card" aria-labelledby="mp-h-sites"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-sites">' + icon('globe') + ' Sites</div>' + sitesHtml + '</section>' : '') +
                     (friendsHtml ? '<section class="mp-card" aria-labelledby="mp-h-fr"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-fr">' + icon('users') + ' Friends</div>' + friendsHtml + '</section>' : '') +
                 '</div>' +
             '</div>';
@@ -457,15 +444,16 @@ var ProfileModule = (function (Utils) {
                 if (!fu) return;
                 var el = root.querySelector('.mp-friend[data-mid="' + f.mid + '"]');
                 if (!el) return;
+                var friendName = decodeEntities(fu.nickname);
                 var nameEl = el.querySelector('.mp-friend-name');
-                if (nameEl && fu.nickname) nameEl.textContent = fu.nickname;
+                if (nameEl && friendName) nameEl.textContent = friendName;
                 if (validUrl(fu.avatar)) {
                     var holder = el.querySelector('.mp-avatar');
-                    if (holder) holder.outerHTML = avatarHtml(fu.avatar, fu.nickname, 'mp-avatar--sm');
+                    if (holder) holder.outerHTML = avatarHtml(fu.avatar, friendName, 'mp-avatar--sm');
                 }
                 el.setAttribute('data-status', fu.status === 'online' ? 'online' : 'offline');
-                if (fu.group) el.setAttribute('data-group', groupToken(fu.group.name, fu.group.class));
-                if (fu.status === 'online') el.setAttribute('title', (fu.nickname || '') + ' — online');
+                if (fu.group) el.setAttribute('data-group', groupToken(decodeEntities(fu.group.name), fu.group.class));
+                if (fu.status === 'online') el.setAttribute('title', friendName + ' — online');
             });
         });
     }
@@ -487,8 +475,6 @@ var ProfileModule = (function (Utils) {
                 target = legacy.querySelector('.st-emoji-profile-received a');
             } else if (kind === 'reactions-sent') {
                 target = legacy.querySelector('.st-emoji-profile-sent a');
-            } else if (kind === 'favs') {
-                target = legacy.querySelector('.profile-favs dt a');
             }
             if (target) target.click();
             else console.warn('[ProfileModule] Legacy control not found for', kind);
@@ -580,7 +566,8 @@ var ProfileModule = (function (Utils) {
         dependencies: ['domUtils'],
         _internals: {
             parseCount: parseCount, parseSigned: parseSigned, relativeTime: relativeTime,
-            postsPerDay: postsPerDay, groupToken: groupToken, initialOf: initialOf, fmtSigned: fmtSigned
+            postsPerDay: postsPerDay, groupToken: groupToken, initialOf: initialOf, fmtSigned: fmtSigned,
+            decodeEntities: decodeEntities
         }
     };
 
