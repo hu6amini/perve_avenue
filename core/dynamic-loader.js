@@ -361,7 +361,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.profileOnly)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3e300ef72b941970cd822b0173d39bbcc5070c8d/modules/profile.js")
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@e8a557c5df0abf3173e005ae36969b02a830fdb7/modules/profile.js")
                     );
                 }
 
