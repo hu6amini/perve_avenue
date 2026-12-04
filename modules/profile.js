@@ -6,7 +6,7 @@
 //        status, registration, lastActivity, messages, reputation, banned.
 //   DOM  (the legacy .profile, kept in the page as a hidden data source): the
 //        things the API does not expose — title, birthday, location, interests,
-//        friends, contacts, signature, reaction counters.
+//        friends, signature, reaction counters.
 //   Computed: posts per day.
 //
 // The legacy block stays in the DOM (hidden by CSS) because the ForumFree
@@ -126,17 +126,70 @@ var ProfileModule = (function (Utils) {
         return ta.value;
     }
 
-    function initialOf(name) {
-        var m = String(name || '').match(/[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF\u4E00-\u9FFF]/);
-        return m ? m[0].toUpperCase() : '?';
+    // ---- Avatars: same logic and colours as the post cards (posts.js) --------
+    // API avatar -> optimised image; no / default avatar -> a letter on a colour
+    // hashed from the nickname, so a member looks identical in a post and here.
+    var AVATAR_COLORS = [
+        '059669', '10B981', '34D399', '6EE7B7', 'A7F3D0',
+        '0D9488', '14B8A6', '2DD4BF', '5EEAD4', '99F6E4',
+        '3B82F6', '60A5FA', '93C5FD', '2563EB', '1D4ED8',
+        '6366F1', '818CF8', 'A5B4FC', '4F46E5', '4338CA',
+        '8B5CF6', 'A78BFA', 'C4B5FD', '7C3AED', '6D28D9',
+        'D97706', 'F59E0B', 'FBBF24', 'FCD34D', 'B45309',
+        '64748B', '94A3B8', 'CBD5E1', '475569', '334155'
+    ];
+
+    function colorFromNickname(nickname, userId) {
+        var hash = 0;
+        var str = nickname || userId || 'user';
+        for (var i = 0; i < str.length; i++) {
+            hash = ((hash << 5) - hash) + str.charCodeAt(i);
+            hash = hash & hash;
+        }
+        return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
+    }
+
+    function isValidAvatarUrl(url) {
+        if (!url || typeof url !== 'string') return false;
+        var t = url.trim();
+        if (!/^(https?:)?\/\//i.test(t)) return false;
+        if (t === 'http' || t === 'https' || t === '//') return false;
+        return true;
+    }
+
+    function isDefaultAvatarUrl(url) {
+        return !!url && url.indexOf('style_images/default_avatar.png') !== -1;
+    }
+
+    function optimizeAvatarUrl(url, size) {
+        var lower = url.toLowerCase();
+        if (lower.indexOf('weserv.nl') !== -1 || lower.indexOf('data:') === 0) return url;
+        var isGif = /\.gif($|\?|#)/i.test(lower);
+        var out = 'https://images.weserv.nl/?url=' + encodeURIComponent(url) +
+            '&output=webp&maxage=1y&q=80&w=' + size + '&h=' + size + '&fit=cover&a=attention&il';
+        if (isGif) out += '&n=-1&lossless=true';
+        return out;
+    }
+
+    // Returns { type: 'img', url } or { type: 'initial', initial, bgColor } — the
+    // shape getUserAvatarData() returns in posts.js.
+    function avatarData(url, name, mid, px) {
+        if (url && isValidAvatarUrl(url) && !isDefaultAvatarUrl(url)) {
+            var u = url;
+            if (u.indexOf('//') === 0) u = 'https:' + u;
+            if (u.indexOf('http://') === 0 && window.location.protocol === 'https:') u = u.replace('http://', 'https://');
+            return { type: 'img', url: optimizeAvatarUrl(u, px) };
+        }
+        var initial = name ? String(name).charAt(0).toUpperCase() : '?';
+        return {
+            type: 'initial',
+            initial: /[A-Z0-9]/i.test(initial) ? initial : '?',
+            bgColor: colorFromNickname(name, mid)
+        };
     }
 
     function icon(name) {
         return '<i class="fa-regular fa-' + name + '" aria-hidden="true"></i>';
-    }
-
-    function validUrl(u) {
-        return typeof u === 'string' && /^(https?:)?\/\//i.test(u) && u !== 'http';
     }
 
     function parseLegacyDate(dd) {
@@ -190,8 +243,6 @@ var ProfileModule = (function (Utils) {
         });
 
         var langDd = root.querySelector('.profile-lang dd');
-        var emailDd = root.querySelector('.profile-email dd');
-        var emailLink = emailDd ? emailDd.querySelector('a[href]') : null;
 
         return {
             mid: mid,
@@ -234,8 +285,6 @@ var ProfileModule = (function (Utils) {
             reactionsSent: parseCount(txt(root.querySelector('.st-emoji-profile-sent a'))),
             hasReactions: !!root.querySelector('.st-emoji-profile-received a, .st-emoji-profile-sent a'),
             pmHref: (function () { var a = root.querySelector('.profile-mp a[href]'); return a ? a.getAttribute('href') : ''; })(),
-            email: emailLink ? { href: emailLink.getAttribute('href'), text: txt(emailLink) } : (emailDd ? { text: txt(emailDd) } : null),
-            otherContacts: txt(root.querySelector('.profile-contacts dd')),
             postsHref: (function () { var a = root.querySelector('a.member_posts[href]'); return a ? a.getAttribute('href') : ''; })(),
             topicsHref: (function () { var a = root.querySelector('.profile-search a[href]'); return a ? a.getAttribute('href') : ''; })(),
             canFriend: !!root.querySelector('form[name="addmem"]'),
@@ -269,11 +318,13 @@ var ProfileModule = (function (Utils) {
     // =========================================================================
     // RENDER
     // =========================================================================
-    function avatarHtml(url, nick, cls) {
-        if (validUrl(url)) {
-            return '<span class="mp-avatar ' + (cls || '') + '"><img src="' + esc(url) + '" alt="" width="160" height="160" decoding="async"></span>';
+    // px = image size to request (about 2x the displayed size for sharp screens)
+    function avatarHtml(url, nick, cls, mid, px) {
+        var a = avatarData(url, nick, mid, px || 120);
+        if (a.type === 'img') {
+            return '<span class="mp-avatar ' + (cls || '') + '"><img src="' + esc(a.url) + '" alt="" width="' + (px || 120) + '" height="' + (px || 120) + '" decoding="async"></span>';
         }
-        return '<span class="mp-avatar mp-avatar--initial ' + (cls || '') + '" aria-hidden="true">' + esc(initialOf(nick)) + '</span>';
+        return '<span class="mp-avatar mp-avatar--initial ' + (cls || '') + '" style="background-color: #' + a.bgColor + ';" aria-hidden="true">' + esc(a.initial) + '</span>';
     }
 
     function statCard(label, valueHtml, subHtml, extraCls) {
@@ -372,23 +423,13 @@ var ProfileModule = (function (Utils) {
         if (d.location) about += aboutRow('Location', esc(d.location));
         if (d.langName) about += aboutRow('Language', '<span data-slot="lang"></span>' + esc(d.langName));
 
-        // ---- contacts -----------------------------------------------------
-        var contacts = '';
-        if (d.pmHref) contacts += aboutRow('Private message', '<a href="' + esc(d.pmHref) + '" rel="nofollow">' + icon('envelope') + ' Send a message</a>');
-        if (d.email) {
-            contacts += aboutRow('Email', d.email.href
-                ? '<a href="' + esc(d.email.href) + '">' + esc(d.email.text) + '</a>'
-                : esc(d.email.text));
-        }
-        if (d.otherContacts) contacts += aboutRow('Other', esc(d.otherContacts));
-
         // ---- friends ------------------------------------------------------
         var friendsHtml = '';
         if (d.friends.length) {
             friendsHtml = '<ul class="mp-friends">' + d.friends.map(function (f) {
                 var label = f.name || ('Member ' + f.mid);
                 return '<li><a class="mp-friend" href="' + esc(f.href) + '" rel="nofollow" data-mid="' + esc(f.mid) + '">' +
-                    avatarHtml(f.img, label, 'mp-avatar--sm') +
+                    avatarHtml(f.img, label, 'mp-avatar--sm', f.mid, 120) +
                     '<span class="mp-friend-name">' + esc(label) + '</span>' +
                     '<span class="mp-friend-status" aria-hidden="true"></span></a></li>';
             }).join('') + '</ul>';
@@ -397,7 +438,7 @@ var ProfileModule = (function (Utils) {
         // ---- assemble -----------------------------------------------------
         root.innerHTML =
             '<header class="mp-hero">' +
-                '<div class="mp-avatar-wrap">' + avatarHtml(avatarUrl, nick, 'mp-avatar--lg') +
+                '<div class="mp-avatar-wrap">' + avatarHtml(avatarUrl, nick, 'mp-avatar--lg', d.mid, 320) +
                     '<span class="mp-presence-dot" aria-hidden="true"></span></div>' +
                 '<div class="mp-ident">' +
                     '<h1 class="mp-name" id="mp-name">' + esc(nick) + '</h1>' +
@@ -419,7 +460,6 @@ var ProfileModule = (function (Utils) {
                     (d.signatureNodes.length ? '<section class="mp-card" aria-labelledby="mp-h-sig"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-sig">' + icon('signature') + ' Signature</div><div class="mp-prose" data-slot="signature"></div></section>' : '') +
                 '</div>' +
                 '<div class="mp-col mp-col--side">' +
-                    (contacts ? '<section class="mp-card" aria-labelledby="mp-h-con"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-con">' + icon('address-book') + ' Contacts</div><dl class="mp-rows">' + contacts + '</dl></section>' : '') +
                     (friendsHtml ? '<section class="mp-card" aria-labelledby="mp-h-fr"><div class="mp-card-title" role="heading" aria-level="2" id="mp-h-fr">' + icon('users') + ' Friends</div>' + friendsHtml + '</section>' : '') +
                 '</div>' +
             '</div>';
@@ -447,9 +487,13 @@ var ProfileModule = (function (Utils) {
                 var friendName = decodeEntities(fu.nickname);
                 var nameEl = el.querySelector('.mp-friend-name');
                 if (nameEl && friendName) nameEl.textContent = friendName;
-                if (validUrl(fu.avatar)) {
+                if (isValidAvatarUrl(fu.avatar) && !isDefaultAvatarUrl(fu.avatar)) {
                     var holder = el.querySelector('.mp-avatar');
-                    if (holder) holder.outerHTML = avatarHtml(fu.avatar, friendName, 'mp-avatar--sm');
+                    if (holder) holder.outerHTML = avatarHtml(fu.avatar, friendName, 'mp-avatar--sm', f.mid, 120);
+                }
+                else if (!el.querySelector('.mp-avatar--initial') && !isValidAvatarUrl((el.querySelector('img') || {}).src)) {
+                    var holder2 = el.querySelector('.mp-avatar');
+                    if (holder2) holder2.outerHTML = avatarHtml('', friendName, 'mp-avatar--sm', f.mid, 120);
                 }
                 el.setAttribute('data-status', fu.status === 'online' ? 'online' : 'offline');
                 if (fu.group) el.setAttribute('data-group', groupToken(decodeEntities(fu.group.name), fu.group.class));
@@ -566,7 +610,7 @@ var ProfileModule = (function (Utils) {
         dependencies: ['domUtils'],
         _internals: {
             parseCount: parseCount, parseSigned: parseSigned, relativeTime: relativeTime,
-            postsPerDay: postsPerDay, groupToken: groupToken, initialOf: initialOf, fmtSigned: fmtSigned,
+            postsPerDay: postsPerDay, groupToken: groupToken, avatarData: avatarData, colorFromNickname: colorFromNickname, fmtSigned: fmtSigned,
             decodeEntities: decodeEntities
         }
     };
