@@ -8914,9 +8914,12 @@ html.mp-fallback body#profile .profile {
 }
 .mp-avatar img { width: 100%; height: 100%; object-fit: cover; }
 .mp-avatar--initial {
-  background: color-mix(in srgb, var(--mp-accent) 30%, var(--surface-color));
-  font-weight: 700;
-  font-size: calc(var(--size) * 0.4);
+  /* background colour is set inline from the nickname hash, exactly as the post cards do */
+  background: var(--btn-primary-bg, var(--primary-dark));
+  font-family: 'Quicksand', 'Bree Serif', system-ui, sans-serif;
+  font-weight: 600;
+  color: white;
+  font-size: calc(var(--size) * 0.618);
   line-height: 1;
   user-select: none;
 }
@@ -9167,7 +9170,7 @@ html.mp-fallback body#profile .profile {
 .mp-friend[data-group="developer"]        .mp-avatar { outline-color: var(--group-developer); }
 .mp-friend[data-group="fan"]              .mp-avatar { outline-color: var(--group-fan); }
 .mp-friend[data-group="member"]           .mp-avatar { outline-color: var(--group-member); }
-.mp-friend-status[data-status="online"] {
+.mp-friend-status {
   position: absolute;
   /* bottom-right corner of the 3.5rem avatar */
   top: calc(var(--space-sm) + 3.5rem - 0.9rem);
