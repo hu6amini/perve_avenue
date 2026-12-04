@@ -282,7 +282,7 @@ whenBodyReady(() => {
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3308851cd804139b74c7cf3b6737099001a98a47/modules/posts.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6ea9e7e212f2b33fbf823333669fc2c1fcac8e59/modules/modals.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4b6c36ab3cde44f79c3ddb4f7dfbeed8b98a83b6/modules/quote-queue.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3e300ef72b941970cd822b0173d39bbcc5070c8d/modules/profile.js")                
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@e8a557c5df0abf3173e005ae36969b02a830fdb7/modules/profile.js")                
             ]);
             const failedD = resultsD.filter(r => r.status === 'rejected');
             if (failedD.length > 0) {
