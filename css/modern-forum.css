@@ -9171,7 +9171,7 @@ html.mp-fallback body#profile .profile {
 .mp-friend[data-group="developer"]        .mp-avatar { outline-color: var(--group-developer); }
 .mp-friend[data-group="fan"]              .mp-avatar { outline-color: var(--group-fan); }
 .mp-friend[data-group="member"]           .mp-avatar { outline-color: var(--group-member); }
-.mp-friend-status {
+.mp-friend-status[data-status="online"] {
   position: absolute;
   /* bottom-right corner of the 3.5rem avatar */
   top: calc(var(--space-sm) + 3.5rem - 0.9rem);
