@@ -279,10 +279,10 @@ whenBodyReady(() => {
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@d1a694b315bcf8f613c44a30a8cc16f8f66aa42a/modules/twemoji.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@7d7bea5204abbb3aa8a752458150755867f7e7ab/modules/breadcrumbs.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@bbc714191b92839f16e2f7a94f9b43d95361c6de/modules/boards.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3308851cd804139b74c7cf3b6737099001a98a47/modules/posts.min.js"),
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@2b237169af3a13d4dcac89bcdf5be8fb2264e9f3/modules/posts.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6ea9e7e212f2b33fbf823333669fc2c1fcac8e59/modules/modals.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4b6c36ab3cde44f79c3ddb4f7dfbeed8b98a83b6/modules/quote-queue.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@e8a557c5df0abf3173e005ae36969b02a830fdb7/modules/profile.js")                
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@df1ed035c45bb77069bb934ee8c694cff93413b6/modules/profile.js")                
             ]);
             const failedD = resultsD.filter(r => r.status === 'rejected');
             if (failedD.length > 0) {
