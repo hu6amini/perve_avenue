@@ -1084,14 +1084,6 @@ function getGroupClass(user) {
                     }
                 }, 300);
             });
-                        const data = await res.json();
-                        acResults = (data && data.users) ? data.users : [];
-                        renderAutocomplete();
-                    } catch (err) {
-                        if (err.name !== 'AbortError') console.warn('[TopMenu] Search failed:', err);
-                    }
-                }, 300);
-            });
 
             searchInput.addEventListener('keydown', (e) => {
                 if (!autocompletePanel.classList.contains('is-active')) return;
