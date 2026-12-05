@@ -64,6 +64,96 @@ const ForumTopMenuModule = (function () {
         return '<i class="fa-' + (style || 'regular') + ' ' + name + '" aria-hidden="true"></i>';
     }
 
+    // ── Hashtag GraphQL helpers ───────────────────────────────
+    const HASHTAG_GQL = 'https://script.forumfree.it:8443/i/graphql-http';
+
+    async function getInnovationToken() {
+        // Re-use the token the HashTags script already obtained
+        const cache = window.innovationTokenCache;
+        if (cache && cache.value) return cache.value;
+        if (cache && cache.pendingRequest) return cache.pendingRequest;
+
+        // Fallback: request a fresh token (same endpoint Innovation scripts use)
+        const authSession = window.Commons && window.Commons.utilities &&
+            typeof window.Commons.utilities.getCookie === 'function'
+                ? window.Commons.utilities.getCookie('auth_session')
+                : null;
+        if (!authSession || (window.Commons && window.Commons.user && window.Commons.user.isGuest)) {
+            return null;
+        }
+
+        try {
+            const domain = (window.Commons && window.Commons.forum && window.Commons.forum.domain)
+                ? window.Commons.forum.domain
+                : 'forumcommunity.net';
+            const res = await fetch(
+                'https://script.' + domain + ':8443/i/jwt-forum-token',
+                {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-forumfree-token': authSession
+                    },
+                    credentials: 'include',
+                    body: '{}'
+                }
+            );
+            const data = await res.json();
+            if (data && data.token) {
+                window.innovationTokenCache = window.innovationTokenCache || {};
+                window.innovationTokenCache.value = data.token;
+                return data.token;
+            }
+        } catch (e) {
+            console.warn('[TopMenu] Hashtag token error', e);
+        }
+        return null;
+    }
+
+    async function listHashtags(startsWith) {
+        startsWith = (startsWith || '').replace(/^#/, '');
+        const communityId = window.Commons && window.Commons.forum && window.Commons.forum.cid;
+        if (!communityId) return [];
+
+        const token = await getInnovationToken();
+        const query =
+            'query ListHashtags($communityId: String!, $startsWith: String) {' +
+            '  listHashtags(communityId: $communityId, startsWith: $startsWith) {' +
+            '    entity' +
+            '    count' +
+            '  }' +
+            '}';
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) headers.Authorization = 'Bearer ' + token;
+
+        try {
+            const res = await fetch(HASHTAG_GQL, {
+                method: 'POST',
+                headers: headers,
+                credentials: 'include',
+                body: JSON.stringify({
+                    query: query,
+                    variables: { communityId: communityId, startsWith: startsWith }
+                })
+            });
+            const json = await res.json();
+            return (json && json.data && json.data.listHashtags) || [];
+        } catch (e) {
+            console.warn('[TopMenu] listHashtags failed', e);
+            return [];
+        }
+    }
+
+    function openHashtagModal() {
+        const trigger = document.createElement('button');
+        trigger.className = 'ffb_hashtag_list';
+        trigger.style.display = 'none';
+        document.body.appendChild(trigger);
+        trigger.click();
+        trigger.remove();
+    }
+
     // ── Tippy Polling Loader ──────────────────────────────────
     function initHeaderTippys() {
         // If tippy isn't loaded yet, wait 100ms and try again
@@ -832,28 +922,55 @@ function getGroupClass(user) {
                 }
             });
 
-            // Helper: open the official HashTags modal (Innovation sid 27)
-            function openHashtagModal() {
-                const trigger = document.createElement('button');
-                trigger.className = 'ffb_hashtag_list';
-                trigger.style.display = 'none';
-                document.body.appendChild(trigger);
-                trigger.click();
-                trigger.remove();
-            }
-
             function closeAutocomplete() {
                 autocompletePanel.classList.remove('is-active');
                 acFocusIndex = -1;
             }
 
             function renderAutocomplete() {
-                if (!acResults.length && currentScope !== 'section') {
+                if (!acResults.length && currentScope !== 'section' && currentScope !== 'hashtag') {
                     closeAutocomplete();
                     return;
                 }
                 autocompletePanel.innerHTML = '';
                 acFocusIndex = -1;
+
+                if (currentScope === 'hashtag') {
+                    acResults.forEach((tag, i) => {
+                        const item = h('button', {
+                            type: 'button',
+                            className: 'mfn-ac-item',
+                            'data-index': String(i)
+                        });
+                        item.innerHTML =
+                            '<span class="mfn-ac-icon"><i class="fa-regular fa-hashtag" aria-hidden="true"></i></span>' +
+                            '<span class="mfn-ac-name">' + escapeHtml(tag.entity) + '</span>' +
+                            '<span class="mfn-ac-meta">' + (tag.count || 0) + '</span>';
+                        item.addEventListener('click', () => {
+                            searchInput.value = tag.entity;
+                            closeAutocomplete();
+                            openHashtagModal();
+                        });
+                        autocompletePanel.appendChild(item);
+                    });
+                    // Always offer a "Browse all" shortcut
+                    const browse = h('button', {
+                        type: 'button',
+                        className: 'mfn-ac-item mfn-ac-browse-all'
+                    });
+                    browse.innerHTML =
+                        '<span class="mfn-ac-icon"><i class="fa-regular fa-list" aria-hidden="true"></i></span>' +
+                        '<span class="mfn-ac-name">Browse all hashtags…</span>';
+                    browse.addEventListener('click', () => {
+                        closeAutocomplete();
+                        openHashtagModal();
+                    });
+                    autocompletePanel.appendChild(browse);
+
+                    if (acResults.length || true) autocompletePanel.classList.add('is-active');
+                    else closeAutocomplete();
+                    return;
+                }
 
                 if (currentScope === 'section') {
                     cachedSections.filter(s => s.name.toLowerCase().includes(searchInput.value.trim().toLowerCase())).forEach((sec, i) => {
@@ -924,14 +1041,32 @@ function getGroupClass(user) {
                 const query = e.target.value.trim();
                 clearTimeout(searchTimeout);
                 if (searchAbort) searchAbort.abort();
-                
+
                 if (currentScope === 'section') {
-                    renderAutocomplete(); 
+                    renderAutocomplete();
+                    if (autocompletePanel.children.length) autocompletePanel.classList.add('is-active');
+                    else closeAutocomplete();
                     return;
                 }
 
-                closeAutocomplete();
-                if (query.length < 2) return;
+                if (currentScope === 'hashtag') {
+                    if (query.length < 1) {
+                        // Still show the "Browse all" entry
+                        acResults = [];
+                        renderAutocomplete();
+                        return;
+                    }
+                    searchTimeout = setTimeout(async () => {
+                        acResults = await listHashtags(query);
+                        renderAutocomplete();
+                    }, 280);
+                    return;
+                }
+
+                if (!query || query.length < 2) {
+                    closeAutocomplete();
+                    return;
+                }
 
                 searchTimeout = setTimeout(async () => {
                     searchAbort = new AbortController();
@@ -939,6 +1074,16 @@ function getGroupClass(user) {
                         const res = await fetch(`/api.php?search&name=${encodeURIComponent(query)}&n=10&cookie=1`, {
                             credentials: 'include', signal: searchAbort.signal
                         });
+                        const data = await res.json();
+                        acResults = (data && data.users) || [];
+                        renderAutocomplete();
+                        if (acResults.length) autocompletePanel.classList.add('is-active');
+                        else closeAutocomplete();
+                    } catch (err) {
+                        if (err.name !== 'AbortError') console.warn('[TopMenu] Search failed:', err);
+                    }
+                }, 300);
+            });
                         const data = await res.json();
                         acResults = (data && data.users) ? data.users : [];
                         renderAutocomplete();
@@ -1015,15 +1160,12 @@ function getGroupClass(user) {
                     }
                     searchInput.placeholder = 'Filter sections...';
                 } else if (scope === 'hashtag') {
-                    // Open the official HashTags modal immediately
-                    openHashtagModal();
-
                     form.action = 'javascript:void(0)';
                     form.method = 'get';
                     searchInput.name = 'dummy';
-                    searchInput.placeholder = 'Browse hashtags…';
-                    // Clear any previous hidden inputs
+                    searchInput.placeholder = 'Search hashtags…  (e.g. adventure)';
                     form.querySelectorAll('input[type="hidden"]').forEach(el => el.remove());
+                    // Autocomplete will handle suggestions; modal opens on selection / Enter
                 }
                 
                 searchInput.focus();
