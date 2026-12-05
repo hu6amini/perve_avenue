@@ -773,9 +773,10 @@ function getGroupClass(user) {
             const scopePanel = h('div', { className: 'mfn-dropdown-panel mfn-scope-panel' });
             
             const scopeOptions = [
-                { value: 'forum', label: 'Forum', icon: 'fa-regular fa-folder' },
-                { value: 'user', label: 'Users', icon: 'fa-regular fa-user' },
-                { value: 'section', label: 'Sections', icon: 'fa-regular fa-layer-group' }
+                { value: 'forum',   label: 'Forum',    icon: 'fa-regular fa-folder' },
+                { value: 'user',    label: 'Users',    icon: 'fa-regular fa-user' },
+                { value: 'section', label: 'Sections', icon: 'fa-regular fa-layer-group' },
+                { value: 'hashtag', label: 'Hashtags', icon: 'fa-regular fa-hashtag' }
             ];
 
             scopeOptions.forEach(opt => {
@@ -819,14 +820,27 @@ function getGroupClass(user) {
 
             const searchInput = form.querySelector('#mfn-search-input');
 
-            // Prevent native form submit when filtering sections
+            // Prevent native form submit for non-forum scopes that handle themselves
             form.addEventListener('submit', (e) => {
                 if (currentScope === 'section') {
                     e.preventDefault();
                     const first = autocompletePanel.querySelector('.mfn-ac-item');
                     if (first) first.click();
+                } else if (currentScope === 'hashtag') {
+                    e.preventDefault();
+                    openHashtagModal();
                 }
             });
+
+            // Helper: open the official HashTags modal (Innovation sid 27)
+            function openHashtagModal() {
+                const trigger = document.createElement('button');
+                trigger.className = 'ffb_hashtag_list';
+                trigger.style.display = 'none';
+                document.body.appendChild(trigger);
+                trigger.click();
+                trigger.remove();
+            }
 
             function closeAutocomplete() {
                 autocompletePanel.classList.remove('is-active');
@@ -1000,6 +1014,16 @@ function getGroupClass(user) {
                         } catch (err) { cachedSections = []; }
                     }
                     searchInput.placeholder = 'Filter sections...';
+                } else if (scope === 'hashtag') {
+                    // Open the official HashTags modal immediately
+                    openHashtagModal();
+
+                    form.action = 'javascript:void(0)';
+                    form.method = 'get';
+                    searchInput.name = 'dummy';
+                    searchInput.placeholder = 'Browse hashtags…';
+                    // Clear any previous hidden inputs
+                    form.querySelectorAll('input[type="hidden"]').forEach(el => el.remove());
                 }
                 
                 searchInput.focus();
