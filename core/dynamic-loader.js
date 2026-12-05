@@ -9,12 +9,10 @@ document.documentElement.lang = "en";
 // attached to `window` so that `boot-loader.js`'s releaseAssets() can
 // also consult it as a defence-in-depth check.
 //
-// Every script element created below is given `async = true` so that
-// boot-loader.js's trap condition
-//     (!el.hasAttribute("async") && !el.hasAttribute("defer"))
-// fails and the element is left alone. Dynamic scripts are force-async
-// per spec, so this attribute is semantically a no-op for execution;
-// its only effect is to bypass the trap.
+// Script elements created via document.createElement are non-blocking
+// dynamically inserted scripts; setting `async = true` on non-module
+// scripts also satisfies `boot-loader.js`'s trap check
+// (!el.hasAttribute("async") && !el.hasAttribute("defer")).
 // ============================================================================
 const __loadedScriptUrls = (window.__loadedScriptUrls = window.__loadedScriptUrls || new Set());
 
@@ -22,7 +20,7 @@ function whenBodyReady(callback) {
     if (document.body) {
         callback();
     } else {
-        document.addEventListener('DOMContentLoaded', () => callback(), { once: true });
+        document.addEventListener("DOMContentLoaded", () => callback(), { once: true });
     }
 }
 
@@ -30,15 +28,12 @@ whenBodyReady(() => {
     // ========================================================================
     // PAGE GUARD
     //
-    // user-msg-loader.js owns msg/user pages and loads the same core scripts
-    // (forum_core_observer, media-dimensions, breadcrumbs, boards, posts,
-    // modals, quote-queue, twemoji, forum-enhancer, ...). Without this guard
-    // both loaders execute on msg/user pages, evaluating every module twice
-    // and throwing "Identifier 'X' has already been declared" for each
-    // lexical declaration.
+    // user-msg-loader.js owns `msg` and `user` pages and loads the same core
+    // modules. Exiting early here avoids duplicate lexical declarations and
+    // double initialization on those views.
     // ========================================================================
-    if (document.body && (document.body.id === 'msg' || document.body.id === 'user')) {
-        console.debug('[Boot] dynamic-loader skipping — user-msg-loader handles this page');
+    if (document.body && (document.body.id === "msg" || document.body.id === "user")) {
+        console.debug("[Boot] dynamic-loader skipping — user-msg-loader handles this page");
         return;
     }
 
@@ -48,7 +43,7 @@ whenBodyReady(() => {
     // Every conditional script in this file reads its gate from here so the
     // rules are visible in one place. `PAGE_ID` is the <body> id.
     //
-    //   mediaContent : topic / send / blog / msg / search
+    //   mediaContent : topic / send / blog / search
     //                  → lightgallery, lite-embed, posts
     //   editor       : topic / blog / send
     //                  → editor-module
@@ -58,18 +53,14 @@ whenBodyReady(() => {
     //                  → quote-queue, report
     //   profileOnly  : profile
     //                  → profile (modern member page) + profile.css
-    //
-    // Note: this file never runs on `msg` (see guard above), so `msg` in
-    // mediaContent is only meaningful once user-msg-loader.js is updated
-    // to match.
     // ========================================================================
-    const PAGE_ID = (document.body && document.body.id) || '';
+    const PAGE_ID = (document.body && document.body.id) || "";
     const PAGE_GATES = Object.freeze({
-        mediaContent: ['topic', 'send', 'blog', 'msg', 'search'],
-        editor:       ['topic', 'blog', 'send'],
-        topicAndBlog: ['topic', 'blog'],
-        topicOnly:    ['topic'],
-        profileOnly:  ['profile']
+        mediaContent: ["topic", "send", "blog", "search"],
+        editor:       ["topic", "blog", "send"],
+        topicAndBlog: ["topic", "blog"],
+        topicOnly:    ["topic"],
+        profileOnly:  ["profile"]
     });
     const onPage = (gates) => gates.includes(PAGE_ID);
 
@@ -83,30 +74,34 @@ whenBodyReady(() => {
     const IDLE_TIMEOUT_SLICK = 500;
     const IDLE_TIMEOUT_ENHANCEMENTS = 800;
 
+    function applyNonBlockingStylesheet(url) {
+        const preload = document.createElement("link");
+        preload.rel = "preload";
+        preload.as = "style";
+        preload.href = url;
+
+        const sheet = document.createElement("link");
+        sheet.rel = "stylesheet";
+        sheet.media = "print";
+        sheet.onload = () => {
+            sheet.media = "all";
+        };
+        sheet.href = url;
+
+        document.head.append(preload, sheet);
+    }
+
     // ========================================================================
     // 1. STYLESHEETS (global – no lightgallery)
     // ========================================================================
-    STYLESHEETS.forEach(url => {
-        const n = document.createElement("link");
-        Object.assign(n, { rel: "preload", as: "style", href: url });
-        const t = document.createElement("link");
-        Object.assign(t, { rel: "stylesheet", href: url, media: "print" });
-        t.onload = () => { t.media = "all"; };
-        document.head.append(n, t);
-    });
+    STYLESHEETS.forEach(applyNonBlockingStylesheet);
 
     // ========================================================================
     // 2. SCRIPT LOADER ENGINE
     //
-    // Notes on loading semantics:
-    //  - Scripts inserted via document.createElement are always executed
-    //    as soon as they are available (equivalent to `async`); the
-    //    `defer` attribute is ignored by the spec for such scripts.
-    //  - Execution order across the phases below is preserved by awaiting
-    //    the Promise returned by loadScript, which resolves on `onload`.
-    //  - `crossOrigin = "anonymous"` matches the <link rel="preload">
-    //    hints the boot loader creates for the foundation scripts, so the
-    //    fetch is reused instead of performed twice.
+    // Execution order across phases is controlled by awaiting Promises and
+    // Promise.allSettled(). `crossOrigin = "anonymous"` aligns with any
+    // matching crossorigin hints on preloaded foundation assets.
     // ========================================================================
     function loadScript(src, isModule = false) {
         if (__loadedScriptUrls.has(src)) {
@@ -115,29 +110,24 @@ whenBodyReady(() => {
         __loadedScriptUrls.add(src);
 
         return new Promise((resolve, reject) => {
-            const script = document.createElement('script');
-            script.src = src;
+            const script = document.createElement("script");
+            const fileName = src.split("/")
+                .pop()
+                .replace(/\.min\.js$/, ".js")
+                .replace(/\.js$/, "");
 
-            const fileName = src.split('/').pop()
-                               .replace(/\.min\.(js|css)$/, '.$1')
-                               .replace(/\.(js|css)$/, '');
-
-            if (isModule || fileName === 'media-optimizer') {
-                script.type = 'module';
+            if (isModule || fileName === "media-optimizer") {
+                script.type = "module";
+            } else {
+                script.async = true;
             }
 
-            script.async = true;
             script.crossOrigin = "anonymous";
             script.onload = () => resolve();
             script.onerror = () => reject(new Error(`Failed to load ${src}`));
+            script.src = src;
             document.head.appendChild(script);
         });
-    }
-
-    async function loadScriptsSequentially(sources) {
-        for (const src of sources) {
-            await loadScript(src);
-        }
     }
 
     // ========================================================================
@@ -155,7 +145,7 @@ whenBodyReady(() => {
     // 4. LCP HELPERS
     // ========================================================================
     function injectCriticalCSS() {
-        const style = document.createElement('style');
+        const style = document.createElement("style");
         style.textContent = `
             /* Ensure first carousel slide is visible before Slick initialises */
             .slick_carousel .slick-slide:first-child,
@@ -167,13 +157,13 @@ whenBodyReady(() => {
     }
 
     function preloadLCPImage() {
-        const heroImg = document.querySelector('.slick_carousel .slick-slide:first-child img');
+        const heroImg = document.querySelector(".slick_carousel .slick-slide:first-child img");
         if (heroImg && heroImg.src) {
-            const link = document.createElement('link');
-            link.rel = 'preload';
-            link.as = 'image';
+            const link = document.createElement("link");
+            link.rel = "preload";
+            link.as = "image";
+            link.fetchPriority = "high";
             link.href = heroImg.src;
-            link.fetchPriority = 'high';
             document.head.appendChild(link);
         }
     }
@@ -182,15 +172,6 @@ whenBodyReady(() => {
     // 5. CONDITIONAL LIGHTGALLERY LOADING
     //    Gated on PAGE_GATES.mediaContent
     // ========================================================================
-    function injectStylesheet(url) {
-        const preload = document.createElement("link");
-        Object.assign(preload, { rel: "preload", as: "style", href: url });
-        const link = document.createElement("link");
-        Object.assign(link, { rel: "stylesheet", href: url, media: "print" });
-        link.onload = () => { link.media = "all"; };
-        document.head.append(preload, link);
-    }
-
     async function loadLightGallery() {
         const LIGHTGALLERY_CSS = [
             "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@b1f4e12ce14b0a52bcaef8d222bd2700a8f45f80/lightgallery@2.7.1/lightgallery.min.css",
@@ -201,7 +182,7 @@ whenBodyReady(() => {
             "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@c64ef501230b0ff4e87c4be912ba83686da2a8e6/lightgallery@2.7.1/lg-autoplay.min.css"
         ];
 
-        LIGHTGALLERY_CSS.forEach(url => injectStylesheet(url));
+        LIGHTGALLERY_CSS.forEach(applyNonBlockingStylesheet);
 
         const results = await Promise.allSettled([
             loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@77a2243547e38cee67f93610cf59391795e8380c/lightgallery@2.7.1/lightgallery.min.js"),
@@ -213,9 +194,9 @@ whenBodyReady(() => {
             loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@c98180cb5d0223215fbcce99520b806470836e40/lightgallery@2.7.1/lg-hash.min.js")
         ]);
 
-        const failed = results.filter(r => r.status === 'rejected');
+        const failed = results.filter((r) => r.status === "rejected");
         if (failed.length > 0) {
-            console.warn('[Boot] Some lightgallery modules failed to load:', failed);
+            console.warn("[Boot] Some lightgallery modules failed to load:", failed);
         }
     }
 
@@ -223,10 +204,9 @@ whenBodyReady(() => {
     // 6. PHASED EXECUTION
     // ========================================================================
 
-    // profile.css is only needed on body#profile. It is started before phase A
-    // so it is already there when the profile card renders (the legacy profile
-    // is hidden by the critical CSS, so an unstyled card would flash).
-    // TODO: paste the jsDelivr URL of profile.css here (pinned commit, like the rest).
+    // profile.css is only needed on body#profile. Start it before Phase A so
+    // it is already requested when the profile UI renders.
+    // TODO: paste the pinned jsDelivr URL for profile.css here.
     const PROFILE_CSS = "";
 
     async function bootSystem() {
@@ -234,25 +214,20 @@ whenBodyReady(() => {
             const startTime = performance.now();
 
             if (onPage(PAGE_GATES.profileOnly) && PROFILE_CSS) {
-                injectStylesheet(PROFILE_CSS);
+                applyNonBlockingStylesheet(PROFILE_CSS);
             }
 
             // PHASE A: Foundation (Popper + API cache before tippy, media optimizer & event bus)
-            //
-            // - popper: required by tippy and top-menu. Critical — throw on failure.
-            // - api-cache: required by media-optimizer (this phase) and
-            //   media-dimensions (idle enhancements below). Non-critical —
-            //   both modules fall back if ForumApiCache is absent.
             const phaseAStart = performance.now();
             const prereqs = await Promise.allSettled([
                 loadScript("https://cdn.jsdelivr.net/npm/@popperjs/core@2.11.8/dist/umd/popper.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@5b946c6a86148ff47588e7254a6059a0a386a837/modules/api-cache.js")
             ]);
-            if (prereqs[0].status === 'rejected') {
-                throw new Error('[Boot] Popper failed to load — critical');
+            if (prereqs[0].status === "rejected") {
+                throw new Error("[Boot] Popper failed to load — critical");
             }
-            if (prereqs[1].status === 'rejected') {
-                console.warn('[Boot] api-cache failed to load — media preload/seeding disabled:', prereqs[1].reason);
+            if (prereqs[1].status === "rejected") {
+                console.warn("[Boot] api-cache failed to load — media preload/seeding disabled:", prereqs[1].reason);
             }
 
             const resultsA = await Promise.allSettled([
@@ -260,15 +235,15 @@ whenBodyReady(() => {
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@dae54c55f1687137b36aee7f1aefdd25cc28dbe3/media-optimizer.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@7ea426bc5bb6e9522458b0825d23ae9f5138b77a/core/event-bus.min.js")
             ]);
-            const failedA = resultsA.filter(r => r.status === 'rejected');
+            const failedA = resultsA.filter((r) => r.status === "rejected");
             if (failedA.length > 0) {
-                console.error('[Boot] Phase A failures – system may not function correctly:', failedA);
+                console.error("[Boot] Phase A failures – system may not function correctly:", failedA);
             }
             console.debug(`[Boot] Phase A completed in ${(performance.now() - phaseAStart).toFixed(2)}ms`);
 
             // Fire-and-forget nav once Popper & Tippy are available
             loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@de6210e96a40116f9899579cdf51bd44068478c8/modules/top-menu.min.js")
-                .catch(err => console.warn('[Boot] Top menu failed:', err));
+                .catch((err) => console.warn("[Boot] Top menu failed:", err));
 
             injectCriticalCSS();
             preloadLCPImage();
@@ -281,9 +256,9 @@ whenBodyReady(() => {
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@856c37ee6931e1277065cf4a01b1afe8c830dffa/forum_core_observer.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@f026ad7f7daaf1eeb12eb4b6bcb46fe9f2d6d2cd/modules/theme.min.js")
             ]);
-            const failedB = resultsB.filter(r => r.status === 'rejected');
+            const failedB = resultsB.filter((r) => r.status === "rejected");
             if (failedB.length > 0) {
-                console.warn('[Boot] Phase B had failures:', failedB);
+                console.warn("[Boot] Phase B had failures:", failedB);
             }
             console.debug(`[Boot] Phase B completed in ${(performance.now() - phaseBStart).toFixed(2)}ms`);
 
@@ -299,9 +274,9 @@ whenBodyReady(() => {
             }
             const phaseCStart = performance.now();
             const resultsC = await Promise.allSettled(phaseCTasks);
-            const failedC = resultsC.filter(r => r.status === 'rejected');
+            const failedC = resultsC.filter((r) => r.status === "rejected");
             if (failedC.length > 0) {
-                console.warn('[Boot] Phase C had failures:', failedC);
+                console.warn("[Boot] Phase C had failures:", failedC);
             }
             console.debug(`[Boot] Phase C completed in ${(performance.now() - phaseCStart).toFixed(2)}ms`);
 
@@ -311,14 +286,14 @@ whenBodyReady(() => {
                 await loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@aa4b053757399bdc7d19ad6e9ae0892b30922b2c/modules/slick-carousel.min.js");
                 console.debug(`[Boot] Phase D completed in ${(performance.now() - phaseDStart).toFixed(2)}ms`);
             } catch (err) {
-                console.error('[Boot] Phase D critical failure:', err);
+                console.error("[Boot] Phase D critical failure:", err);
             }
 
             // Initialise Slick carousel after a short idle delay
             const initSlick = () => {
-                if (window.SlickCarouselModule && typeof window.SlickCarouselModule.initialize === 'function') {
+                if (window.SlickCarouselModule && typeof window.SlickCarouselModule.initialize === "function") {
                     window.SlickCarouselModule.initialize();
-                    console.debug('[Boot] Slick carousel initialized');
+                    console.debug("[Boot] Slick carousel initialized");
                 }
             };
             scheduleWork(initSlick, IDLE_TIMEOUT_SLICK);
@@ -372,15 +347,15 @@ whenBodyReady(() => {
                 }
 
                 const results = await Promise.allSettled(enhTasks);
-                const failed = results.filter(r => r.status === 'rejected');
+                const failed = results.filter((r) => r.status === "rejected");
                 if (failed.length > 0) {
-                    console.warn('[Boot] Enhancement load had failures:', failed);
+                    console.warn("[Boot] Enhancement load had failures:", failed);
                 }
                 console.debug(`[Boot] Enhancements loaded in ${(performance.now() - enhStart).toFixed(2)}ms (${enhTasks.length} module(s))`);
 
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@83a6b125cd2bba9bf1020e4a5fd63d1a6ddd2495/core/forum-enhancer.min.js")
-                    .then(() => console.log('[Boot] System Fully Enhanced'))
-                    .catch(err => console.warn('[Boot] Forum enhancer failed to load:', err));
+                    .then(() => console.log("[Boot] System Fully Enhanced"))
+                    .catch((err) => console.warn("[Boot] Forum enhancer failed to load:", err));
             };
 
             // On the profile page the module output IS the page (the legacy profile
@@ -390,18 +365,18 @@ whenBodyReady(() => {
             // LightGallery — media content pages only.
             const checkAndLoadLightGallery = () => {
                 if (onPage(PAGE_GATES.mediaContent)) {
-                    loadLightGallery().catch(err => console.error('[Boot] LightGallery failed:', err));
+                    loadLightGallery().catch((err) => console.error("[Boot] LightGallery failed:", err));
                 }
             };
-            if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', checkAndLoadLightGallery, { once: true });
+            if (document.readyState === "loading") {
+                document.addEventListener("DOMContentLoaded", checkAndLoadLightGallery, { once: true });
             } else {
                 checkAndLoadLightGallery();
             }
 
             console.log(`[Boot] System initialization completed in ${(performance.now() - startTime).toFixed(2)}ms`);
         } catch (err) {
-            console.error('[Boot] Critical failure:', err);
+            console.error("[Boot] Critical failure:", err);
         }
     }
 
