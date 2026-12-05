@@ -428,8 +428,14 @@ var ProfileModule = (function (Utils) {
         if (d.friends.length) {
             friendsHtml = '<ul class="mp-friends">' + d.friends.map(function (f) {
                 var label = f.name || ('Member ' + f.mid);
+                // No name in the page and no image: the letter and colour depend on the
+                // real nickname, which only the API has — show a neutral circle until then
+                // instead of a letter/colour that would change.
+                var pending = !f.name && !isValidAvatarUrl(f.img);
                 return '<li><a class="mp-friend" href="' + esc(f.href) + '" rel="nofollow" data-mid="' + esc(f.mid) + '">' +
-                    avatarHtml(f.img, label, 'mp-avatar--sm', f.mid, 120) +
+                    (pending
+                        ? '<span class="mp-avatar mp-avatar--sm mp-avatar--pending" aria-hidden="true"></span>'
+                        : avatarHtml(f.img, label, 'mp-avatar--sm', f.mid, 120)) +
                     '<span class="mp-friend-name">' + esc(label) + '</span>' +
                     '<span class="mp-friend-status" aria-hidden="true"></span></a></li>';
             }).join('') + '</ul>';
@@ -481,23 +487,35 @@ var ProfileModule = (function (Utils) {
         d.friends.forEach(function (f) {
             if (!f.mid) return;
             loadUser(f.mid).then(function (fu) {
-                if (!fu) return;
                 var el = root.querySelector('.mp-friend[data-mid="' + f.mid + '"]');
                 if (!el) return;
-                var friendName = decodeEntities(fu.nickname);
+                var holder = el.querySelector('.mp-avatar');
                 var nameEl = el.querySelector('.mp-friend-name');
+                var hasImg = !!(holder && holder.querySelector('img'));
+
+                if (!fu) {
+                    // API unavailable: settle the placeholder with what the page gave us
+                    if (holder && holder.classList.contains('mp-avatar--pending')) {
+                        holder.outerHTML = avatarHtml('', nameEl ? nameEl.textContent : '', 'mp-avatar--sm', f.mid, 120);
+                    }
+                    return;
+                }
+
+                var friendName = decodeEntities(fu.nickname);
                 if (nameEl && friendName) nameEl.textContent = friendName;
-                if (isValidAvatarUrl(fu.avatar) && !isDefaultAvatarUrl(fu.avatar)) {
-                    var holder = el.querySelector('.mp-avatar');
-                    if (holder) holder.outerHTML = avatarHtml(fu.avatar, friendName, 'mp-avatar--sm', f.mid, 120);
+                var name = friendName || (nameEl ? nameEl.textContent : '');
+
+                // Avatar: the API image when it has a usable one; otherwise keep the page's
+                // image; otherwise the posts-style letter from the REAL nickname (so the
+                // colour matches the member's post cards).
+                var apiAvatar = (isValidAvatarUrl(fu.avatar) && !isDefaultAvatarUrl(fu.avatar)) ? fu.avatar : '';
+                if (holder && (apiAvatar || !hasImg)) {
+                    holder.outerHTML = avatarHtml(apiAvatar, name, 'mp-avatar--sm', f.mid, 120);
                 }
-                else if (!el.querySelector('.mp-avatar--initial') && !isValidAvatarUrl((el.querySelector('img') || {}).src)) {
-                    var holder2 = el.querySelector('.mp-avatar');
-                    if (holder2) holder2.outerHTML = avatarHtml('', friendName, 'mp-avatar--sm', f.mid, 120);
-                }
+
                 el.setAttribute('data-status', fu.status === 'online' ? 'online' : 'offline');
                 if (fu.group) el.setAttribute('data-group', groupToken(decodeEntities(fu.group.name), fu.group.class));
-                if (fu.status === 'online') el.setAttribute('title', friendName + ' — online');
+                if (fu.status === 'online') el.setAttribute('title', name + ' \u2014 online');
             });
         });
     }
