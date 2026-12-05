@@ -342,7 +342,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.mediaContent)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3308851cd804139b74c7cf3b6737099001a98a47/modules/posts.min.js")
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@2b237169af3a13d4dcac89bcdf5be8fb2264e9f3/modules/posts.min.js")
                     );
                 }
 
@@ -361,7 +361,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.profileOnly)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@e8a557c5df0abf3173e005ae36969b02a830fdb7/modules/profile.js")
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@df1ed035c45bb77069bb934ee8c694cff93413b6/modules/profile.js")
                     );
                 }
 
