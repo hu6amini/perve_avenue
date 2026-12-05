@@ -5103,8 +5103,10 @@ function buildPostDataFromApi({ message, topicData, apiUser, viewerContext, post
         postId: String(message.id),
         mid: user.id != null ? String(user.id) : null,
         originalPost: null,
-        username: user.nickname || 'Unknown',
-        groupText: user.group?.name || 'Member',
+        // the API sends entity-encoded text ("Mormont&trade;"); decode once here so the
+        // card, the letter avatar and its colour all work from the real name
+        username: decodeHtmlEntities(user.nickname) || 'Unknown',
+        groupText: decodeHtmlEntities(user.group?.name) || 'Member',
         postCount: apiUser?.messages ?? 0,
         reputation: apiUser?.reputation ?? 0,
         isOnline: user.status === 'online',
