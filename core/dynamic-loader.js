@@ -242,7 +242,7 @@ whenBodyReady(() => {
             console.debug(`[Boot] Phase A completed in ${(performance.now() - phaseAStart).toFixed(2)}ms`);
 
             // Fire-and-forget nav once Popper & Tippy are available
-            loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@a75fd5c90d25ddcb042d8d5b08e6ec6b7c77455b/modules/top-menu.min.js")
+            loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@d9c4f07b926a5f2db8f8ae68b02c20c130b9636e/modules/top-menu.min.js")
                 .catch((err) => console.warn("[Boot] Top menu failed:", err));
 
             injectCriticalCSS();
