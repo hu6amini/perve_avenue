@@ -8454,6 +8454,19 @@ a.mfn-ac-item.mfn-ac-topic-item,
     box-sizing: border-box;
 }
 
+.mfn-ac-avatar-wrap .mfn-ac-avatar-initial {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    color: #ffffff;
+    font-size: 0.78rem;
+    font-weight: 600;
+    line-height: 1;
+    text-transform: uppercase;
+}
+
 /* ── Group Role Rings ─────────────────────── */
 .mfn-avatar.group-founder,           .mfn-ac-avatar-wrap.group-founder           { border-color: var(--group-founder); }
 .mfn-avatar.group-administrator,     .mfn-ac-avatar-wrap.group-administrator     { border-color: var(--group-administrator); }
