@@ -242,7 +242,7 @@ whenBodyReady(() => {
             console.debug(`[Boot] Phase A completed in ${(performance.now() - phaseAStart).toFixed(2)}ms`);
 
             // Fire-and-forget nav once Popper & Tippy are available
-            loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@de6210e96a40116f9899579cdf51bd44068478c8/modules/top-menu.min.js")
+            loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@65c2de87b2a9b8a11762665f7c4e6d4eceb4906e/modules/top-menu.min.js")
                 .catch((err) => console.warn("[Boot] Top menu failed:", err));
 
             injectCriticalCSS();
@@ -308,7 +308,7 @@ whenBodyReady(() => {
 
                 const enhTasks = [
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@2b0abc75ba05e721a2e1eb1760978b40d5260842/modules/media-dimensions.min.js"),
-                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@d1a694b315bcf8f613c44a30a8cc16f8f66aa42a/modules/twemoji.min.js"),
+                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@46350020f484a2835c0ea5c044bd480c7693a650/modules/twemoji.min.js"),
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@7d7bea5204abbb3aa8a752458150755867f7e7ab/modules/breadcrumbs.min.js"),
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@bbc714191b92839f16e2f7a94f9b43d95361c6de/modules/boards.min.js"),
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6ea9e7e212f2b33fbf823333669fc2c1fcac8e59/modules/modals.min.js"),
@@ -336,7 +336,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.profileOnly)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@df1ed035c45bb77069bb934ee8c694cff93413b6/modules/profile.js")
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@32ce62306651e6091a4f9cdbae72cf0f4cb62123/modules/profile.js")
                     );
                 }
 
