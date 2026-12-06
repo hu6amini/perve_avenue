@@ -64,8 +64,12 @@ const ForumTopMenuModule = (function () {
         return '<i class="fa-' + (style || 'regular') + ' ' + name + '" aria-hidden="true"></i>';
     }
 
-    // ── Hashtag GraphQL helpers ───────────────────────────────
-    const HASHTAG_GQL = 'https://script.forumfree.it:8443/i/graphql-http';
+    // ── Hashtag GraphQL & Post Lookup Helpers ───────────────
+    const HASHTAG_GQL = window.location.search.indexOf('localEnv') !== -1
+        ? 'http://localhost:8443/graphql-http'
+        : 'https://script.forumfree.it:8443/i/graphql-http';
+
+    let _hashtagEntriesCachePromise = null;
 
     async function getInnovationToken() {
         const cache = window.innovationTokenCache;
@@ -141,6 +145,106 @@ const ForumTopMenuModule = (function () {
             console.warn('[TopMenu] listHashtags failed', e);
             return [];
         }
+    }
+
+    async function fetchAllHashtagEntries() {
+        if (!_hashtagEntriesCachePromise) {
+            const communityId = window.Commons && window.Commons.forum && window.Commons.forum.cid;
+            if (!communityId) return [];
+
+            const token = await getInnovationToken();
+            const query =
+                'query GetHashtags($communityId: String!) {' +
+                '  getHashtags(communityId: $communityId) {' +
+                '    userId' +
+                '    entities' +
+                '    sectionId' +
+                '    topicId' +
+                '    startPostId' +
+                '    postId' +
+                '    date' +
+                '  }' +
+                '}';
+
+            const headers = {
+                'Content-Type': 'application/json',
+                'X-GQL-Operation': 'query:GetHashtags'
+            };
+            if (token) headers.Authorization = 'Bearer ' + token;
+
+            _hashtagEntriesCachePromise = fetch(HASHTAG_GQL, {
+                method: 'POST',
+                headers: headers,
+                credentials: 'include',
+                body: JSON.stringify({
+                    query: query,
+                    variables: { communityId: communityId },
+                    operationName: 'GetHashtags'
+                })
+            })
+                .then(res => res.json())
+                .then(json => {
+                    if (json && json.errors) {
+                        throw new Error(JSON.stringify(json.errors));
+                    }
+                    return (json && json.data && json.data.getHashtags) || [];
+                })
+                .catch(err => {
+                    _hashtagEntriesCachePromise = null;
+                    console.warn('[TopMenu] getHashtags failed', err);
+                    return [];
+                });
+        }
+
+        return _hashtagEntriesCachePromise;
+    }
+
+    function normalizeHashtagQuery(rawQuery) {
+        return String(rawQuery || '')
+            .split(/[\s,]+/)
+            .map(token => token.trim().toLowerCase())
+            .filter(Boolean)
+            .map(token => (token.startsWith('#') ? token : '#' + token));
+    }
+
+    async function searchPostsByHashtags(rawQuery) {
+        const tags = normalizeHashtagQuery(rawQuery);
+        if (!tags.length) return [];
+
+        const entries = await fetchAllHashtagEntries();
+        const matchingPostIds = [
+            ...new Set(
+                entries
+                    .filter(entry => {
+                        const entities = (entry.entities || []).map(e => String(e).toLowerCase());
+                        return tags.every(tag => entities.includes(tag));
+                    })
+                    .map(entry => Number(entry.postId))
+                    .filter(Boolean)
+            )
+        ].sort((a, b) => b - a);
+
+        if (!matchingPostIds.length) return [];
+
+        const apiUrl = `/api.php?p=${encodeURIComponent(matchingPostIds.join(','))}&cookie=1`;
+        const res = await fetch(apiUrl, { credentials: 'include' });
+        if (!res.ok) return [];
+        const payload = await res.json();
+
+        return matchingPostIds
+            .map(pid => {
+                const post = payload && payload['p' + pid];
+                if (!post || !post.info) return null;
+                return {
+                    postId: pid,
+                    topicId: post.info.topic_id,
+                    topicTitle: post.info.topic_title || ('Topic #' + post.info.topic_id),
+                    date: post.info.date || '',
+                    authorName: (post.user && post.user.name) || '',
+                    url: `/?t=${post.info.topic_id}&p=${pid}&ht-redirect=1`
+                };
+            })
+            .filter(Boolean);
     }
 
     function openHashtagModal() {
@@ -928,9 +1032,33 @@ const ForumTopMenuModule = (function () {
             let searchTimeout = null;
             let searchAbort = null;
             let acResults = [];
+            let acPostResults = [];
+            let acPostSearched = false;
             let acFocusIndex = -1;
 
             const searchInput = form.querySelector('#mfn-search-input');
+
+            async function runHashtagPostSearch(rawQuery) {
+                const trimmed = (rawQuery || '').trim();
+                if (!trimmed) {
+                    acPostResults = [];
+                    acPostSearched = false;
+                    renderAutocomplete();
+                    return;
+                }
+
+                acPostSearched = true;
+                autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Searching posts…</div>';
+                autocompletePanel.classList.add('is-active');
+
+                try {
+                    acPostResults = await searchPostsByHashtags(trimmed);
+                } catch (err) {
+                    console.warn('[TopMenu] Hashtag post search failed:', err);
+                    acPostResults = [];
+                }
+                renderAutocomplete();
+            }
 
             // Prevent native form submit for non-forum scopes that handle themselves
             form.addEventListener('submit', (e) => {
@@ -940,7 +1068,7 @@ const ForumTopMenuModule = (function () {
                     if (first) first.click();
                 } else if (currentScope === 'hashtag') {
                     e.preventDefault();
-                    openHashtagModal();
+                    runHashtagPostSearch(searchInput.value);
                 }
             });
 
@@ -950,7 +1078,7 @@ const ForumTopMenuModule = (function () {
             }
 
             function renderAutocomplete() {
-                if (!acResults.length && currentScope !== 'section' && currentScope !== 'hashtag') {
+                if (!acResults.length && !acPostResults.length && !acPostSearched && currentScope !== 'section' && currentScope !== 'hashtag') {
                     closeAutocomplete();
                     return;
                 }
@@ -970,11 +1098,31 @@ const ForumTopMenuModule = (function () {
                             '<span class="mfn-ac-meta">' + (tag.count || 0) + '</span>';
                         item.addEventListener('click', () => {
                             searchInput.value = tag.entity;
-                            closeAutocomplete();
-                            openHashtagModal();
+                            runHashtagPostSearch(tag.entity);
                         });
                         autocompletePanel.appendChild(item);
                     });
+
+                    if (acPostResults.length) {
+                        autocompletePanel.appendChild(
+                            h('div', { className: 'mfn-ac-header', textContent: 'Matching posts' })
+                        );
+                        acPostResults.forEach((post, idx) => {
+                            const link = h('a', {
+                                href: post.url,
+                                className: 'mfn-ac-item mfn-ac-topic-item',
+                                'data-index': String(acResults.length + idx)
+                            });
+                            link.innerHTML =
+                                '<span class="mfn-ac-topic-title">' + escapeHtml(post.topicTitle) + '</span>' +
+                                '<span class="mfn-ac-topic-section">' + escapeHtml([post.authorName, post.date].filter(Boolean).join(' · ')) + '</span>';
+                            autocompletePanel.appendChild(link);
+                        });
+                    } else if (acPostSearched && !acResults.length) {
+                        autocompletePanel.appendChild(
+                            h('div', { className: 'mfn-ac-empty', textContent: 'No matching posts found.' })
+                        );
+                    }
 
                     const browse = h('button', {
                         type: 'button',
@@ -1071,6 +1219,8 @@ const ForumTopMenuModule = (function () {
                 }
 
                 if (currentScope === 'hashtag') {
+                    acPostResults = [];
+                    acPostSearched = false;
                     if (query.length < 1) {
                         acResults = [];
                         renderAutocomplete();
@@ -1079,7 +1229,7 @@ const ForumTopMenuModule = (function () {
                     searchTimeout = setTimeout(async () => {
                         acResults = await listHashtags(query);
                         renderAutocomplete();
-                    }, 280);
+                    }, 220);
                     return;
                 }
 
@@ -1117,7 +1267,10 @@ const ForumTopMenuModule = (function () {
                 }
             });
 
-            searchInput.addEventListener('blur', () => { setTimeout(closeAutocomplete, 200); });
+            searchInput.addEventListener('blur', (e) => {
+                if (e.relatedTarget && autocompletePanel.contains(e.relatedTarget)) return;
+                setTimeout(closeAutocomplete, 200);
+            });
 
             scopePanel.addEventListener('click', async (e) => {
                 const btn = e.target.closest('.mfn-scope-option');
@@ -1133,6 +1286,9 @@ const ForumTopMenuModule = (function () {
                 scopeTrigger.setAttribute('aria-expanded', 'false');
 
                 currentScope = scope;
+                acResults = [];
+                acPostResults = [];
+                acPostSearched = false;
                 searchInput.value = '';
                 closeAutocomplete();
 
