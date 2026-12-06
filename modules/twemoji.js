@@ -59,7 +59,14 @@ var TwemojiModule = (function() {
         ['https://img.forumfree.net/html/emoticons/new/ph34r.svg','1f628.svg'], 
         ['https://img.forumfree.net/html/emoticons/new/alien.svg', '1f47d.svg'], 
         ['https://img.forumfree.net/html/emoticons/new/shifty.svg', '1f608.svg'], 
-        ['https://img.forumfree.net/html/emoticons/new/blink.svg', '1f440.svg'] 
+        ['https://img.forumfree.net/html/emoticons/new/blink.svg', '1f440.svg'],
+        // Language flags (profile "Lang" row, language pickers): always the Twemoji flag.
+        ['https://img.forumfree.net/home/img/flag-gb.png', '1f1ec-1f1e7.svg'],
+        ['https://img.forumfree.net/home/img/flag-it.png', '1f1ee-1f1f9.svg'],
+        ['https://img.forumfree.net/home/img/flag-es.png', '1f1ea-1f1f8.svg'],
+        ['https://img.forumfree.net/home/img/flag-fr.png', '1f1eb-1f1f7.svg'],
+        ['https://img.forumfree.net/home/img/flag-de.png', '1f1e9-1f1ea.svg'],
+        ['https://img.forumfree.net/home/img/flag-pt.png', '1f1f5-1f1f9.svg']
     ]);
 
     // Expose for editor-module.js. The map is definitionally part of the
@@ -95,11 +102,14 @@ if (typeof window !== 'undefined') {
         return false;
     }
 
-    const EMOTICON_PATH = '/emoticons/new/';
-    const EMOTICON_SELECTOR =
-        'img[src*="' + EMOTICON_PATH + '"]:not(.' + PROCESSED_CLASS + '), ' +
-        'img[data-emoticon-url*="' + EMOTICON_PATH + '"]:not(.' + PROCESSED_CLASS + '), ' +
-        'img[data-emoticon-preview*="' + EMOTICON_PATH + '"]:not(.' + PROCESSED_CLASS + ')';
+    // Emoticons and language flags. media-optimizer rewrites src to a Weserv URL and
+    // keeps the original in data-original, so that attribute is matched too.
+    const EMOTICON_PATHS = ['/emoticons/new/', '/home/img/flag-'];
+    const EMOTICON_SELECTOR = EMOTICON_PATHS.map(function (p) {
+        return ['src', 'data-emoticon-url', 'data-emoticon-preview', 'data-original'].map(function (attr) {
+            return 'img[' + attr + '*="' + p + '"]:not(.' + PROCESSED_CLASS + ')';
+        }).join(', ');
+    }).join(', ');
 
     function replaceCustomEmojis(container, sync) {
         if (shouldSkipContainer(container)) return;
@@ -114,7 +124,8 @@ if (typeof window !== 'undefined') {
             const img = imgs[i];
             const newFile = EMOJI_MAP.get(img.getAttribute('src')) ||
                             EMOJI_MAP.get(img.getAttribute('data-emoticon-url')) ||
-                            EMOJI_MAP.get(img.getAttribute('data-emoticon-preview'));
+                            EMOJI_MAP.get(img.getAttribute('data-emoticon-preview')) ||
+                            EMOJI_MAP.get(img.getAttribute('data-original'));
             if (!newFile) continue;
             if (shouldSkipContainer(img)) continue;
             const originalAttrs = {
