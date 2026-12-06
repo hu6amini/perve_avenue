@@ -425,12 +425,17 @@ const ForumTopMenuModule = (function () {
         if (!res.ok) return [];
         const payload = await res.json();
 
-        return matchingPostIds
+        const posts = matchingPostIds
             .map(pid => {
                 const post = payload && payload['p' + pid];
                 if (!post || !post.info) return null;
                 const authorId = post.user && post.user.id ? post.user.id : null;
-                const authorName = (post.user && post.user.name) || '';
+                const authorName = (post.user && (post.user.nickname || post.user.name)) || '';
+                const cachedUser = authorId ? peekUserData(authorId) : null;
+                const resolvedUser = cachedUser || (post.user && post.user.group ? post.user : null);
+                const groupClass = getGroupClass(resolvedUser);
+                const rawAvatar = (cachedUser && cachedUser.avatar) || (post.user && post.user.avatar) || '';
+
                 return {
                     postId: pid,
                     topicId: post.info.topic_id,
@@ -438,11 +443,50 @@ const ForumTopMenuModule = (function () {
                     date: post.info.date || '',
                     authorId,
                     authorName,
-                    avatarUrl: post.user && post.user.avatar ? optimizeImageUrl(post.user.avatar, 36, 36) : null,
+                    groupClass,
+                    avatarUrl: rawAvatar ? optimizeImageUrl(rawAvatar, 36, 36) : null,
                     url: `/?t=${post.info.topic_id}&p=${pid}&ht-redirect=1`
                 };
             })
             .filter(Boolean);
+
+        // Hydrate missing user group/avatar info asynchronously for any author not yet in cache
+        const uniqueAuthorIds = [...new Set(posts.map(p => p.authorId).filter(id => id && !peekUserData(id)))];
+        if (uniqueAuthorIds.length) {
+            Promise.all(uniqueAuthorIds.map(id => fetchUserData(id).then(u => [id, u]))).then(pairs => {
+                pairs.forEach(([id, u]) => {
+                    if (!u) return;
+                    const gClass = getGroupClass(u);
+                    const optAvatar = u.avatar ? optimizeImageUrl(u.avatar, 36, 36) : null;
+                    posts.forEach(p => {
+                        if (String(p.authorId) === String(id)) {
+                            p.groupClass = gClass;
+                            if (optAvatar) p.avatarUrl = optAvatar;
+                        }
+                    });
+                    document.querySelectorAll(`.mfn-ac-avatar-wrap[data-mid="${id}"]`).forEach(wrap => {
+                        wrap.className = `mfn-ac-avatar-wrap ${gClass}`;
+                        wrap.setAttribute('data-mid', String(id));
+                        const pMatch = posts.find(p => String(p.authorId) === String(id));
+                        if (pMatch) {
+                            wrap.innerHTML = buildAcAvatarInnerHtml(pMatch);
+                        }
+                    });
+                });
+            });
+        }
+
+        return posts;
+    }
+
+    function buildAcAvatarInnerHtml(post) {
+        const isDefaultAvatar = post.avatarUrl && post.avatarUrl.includes('default_avatar');
+        if (post.avatarUrl && !isDefaultAvatar) {
+            return `<img class="mfn-ac-avatar-img" src="${escapeHtml(post.avatarUrl)}" alt="${escapeHtml(post.authorName)}" width="28" height="28" loading="lazy">`;
+        }
+        const initial = (post.authorName || '?').charAt(0).toUpperCase();
+        const bgColor = getColorFromNickname(post.authorName, post.authorId);
+        return `<span class="mfn-ac-avatar-initial" style="background-color:#${bgColor}">${escapeHtml(initial)}</span>`;
     }
 
     // ── Tippy Polling Loader ──────────────────────────────────
@@ -1315,11 +1359,12 @@ const ForumTopMenuModule = (function () {
                                     className: 'mfn-ac-item mfn-ac-topic-item',
                                     'data-index': String(idx)
                                 });
-                                const avatarNode = post.avatarUrl
-                                    ? `<img class="mfn-ac-avatar-img" src="${escapeHtml(post.avatarUrl)}" alt="${escapeHtml(post.authorName)}" width="28" height="28" loading="lazy">`
-                                    : `<span class="mfn-ac-avatar-initial" style="background-color:#${getColorFromNickname(post.authorName, post.authorId)}">${escapeHtml((post.authorName || '?').charAt(0).toUpperCase())}</span>`;
+                                const groupClass = post.groupClass || 'group-member';
+                                const midAttr = post.authorId ? ` data-mid="${escapeHtml(post.authorId)}"` : '';
                                 link.innerHTML =
-                                    '<span class="mfn-ac-avatar-wrap">' + avatarNode + '</span>' +
+                                    `<span class="mfn-ac-avatar-wrap ${groupClass}"${midAttr}>` +
+                                        buildAcAvatarInnerHtml(post) +
+                                    '</span>' +
                                     '<span class="mfn-ac-post-body">' +
                                         '<span class="mfn-ac-topic-title">' +
                                             (post.date ? '<span class="mfn-ac-date">[' + escapeHtml(post.date) + ']</span> ' : '') +
