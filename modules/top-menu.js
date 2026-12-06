@@ -1700,4 +1700,3 @@ const ForumTopMenuModule = (function () {
 
     return { init };
 })();
-```[cite: 5, 6]
