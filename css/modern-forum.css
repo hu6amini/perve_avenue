@@ -8268,10 +8268,6 @@ a.mfn-ac-item.mfn-ac-topic-item,
     flex-shrink: 0;
 }
 
-/* Hide the text labels permanently on the top bar */
-.mfn-action-label {
-    display: none !important;
-}
 /* ── Action buttons ────────────────────────── */
 .mfn-action {
     display: inline-flex;
@@ -8375,10 +8371,6 @@ a.mfn-ac-item.mfn-ac-topic-item,
     font-size: .72rem;
     opacity: .65;
     margin-left: -2px;
-}
-
-.mfn-action .mfn-chev, .mfn-user-trigger .mfn-chev {
-   display: none !important;
 }
 
 /* ── User trigger (logged-in) ──────────────── */
