@@ -64,96 +64,6 @@ const ForumTopMenuModule = (function () {
         return '<i class="fa-' + (style || 'regular') + ' ' + name + '" aria-hidden="true"></i>';
     }
 
-    // ── Hashtag GraphQL helpers ───────────────────────────────
-    const HASHTAG_GQL = 'https://script.forumfree.it:8443/i/graphql-http';
-
-    async function getInnovationToken() {
-        // Re-use the token the HashTags script already obtained
-        const cache = window.innovationTokenCache;
-        if (cache && cache.value) return cache.value;
-        if (cache && cache.pendingRequest) return cache.pendingRequest;
-
-        // Fallback: request a fresh token (same endpoint Innovation scripts use)
-        const authSession = window.Commons && window.Commons.utilities &&
-            typeof window.Commons.utilities.getCookie === 'function'
-                ? window.Commons.utilities.getCookie('auth_session')
-                : null;
-        if (!authSession || (window.Commons && window.Commons.user && window.Commons.user.isGuest)) {
-            return null;
-        }
-
-        try {
-            const domain = (window.Commons && window.Commons.forum && window.Commons.forum.domain)
-                ? window.Commons.forum.domain
-                : 'forumcommunity.net';
-            const res = await fetch(
-                'https://script.' + domain + ':8443/i/jwt-forum-token',
-                {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'x-forumfree-token': authSession
-                    },
-                    credentials: 'include',
-                    body: '{}'
-                }
-            );
-            const data = await res.json();
-            if (data && data.token) {
-                window.innovationTokenCache = window.innovationTokenCache || {};
-                window.innovationTokenCache.value = data.token;
-                return data.token;
-            }
-        } catch (e) {
-            console.warn('[TopMenu] Hashtag token error', e);
-        }
-        return null;
-    }
-
-    async function listHashtags(startsWith) {
-        startsWith = (startsWith || '').replace(/^#/, '');
-        const communityId = window.Commons && window.Commons.forum && window.Commons.forum.cid;
-        if (!communityId) return [];
-
-        const token = await getInnovationToken();
-        const query =
-            'query ListHashtags($communityId: String!, $startsWith: String) {' +
-            '  listHashtags(communityId: $communityId, startsWith: $startsWith) {' +
-            '    entity' +
-            '    count' +
-            '  }' +
-            '}';
-
-        const headers = { 'Content-Type': 'application/json' };
-        if (token) headers.Authorization = 'Bearer ' + token;
-
-        try {
-            const res = await fetch(HASHTAG_GQL, {
-                method: 'POST',
-                headers: headers,
-                credentials: 'include',
-                body: JSON.stringify({
-                    query: query,
-                    variables: { communityId: communityId, startsWith: startsWith }
-                })
-            });
-            const json = await res.json();
-            return (json && json.data && json.data.listHashtags) || [];
-        } catch (e) {
-            console.warn('[TopMenu] listHashtags failed', e);
-            return [];
-        }
-    }
-
-    function openHashtagModal() {
-        const trigger = document.createElement('button');
-        trigger.className = 'ffb_hashtag_list';
-        trigger.style.display = 'none';
-        document.body.appendChild(trigger);
-        trigger.click();
-        trigger.remove();
-    }
-
     // ── Tippy Polling Loader ──────────────────────────────────
     function initHeaderTippys() {
         // If tippy isn't loaded yet, wait 100ms and try again
@@ -441,7 +351,7 @@ function getGroupClass(user) {
             }
 
             const href = a.getAttribute('href') || '';
-            const label = getEnglishLabel(rawLabel, href);
+            const label = getEnglishLabel(rawLabel, href, false, a);
 
             if (submenu) {
                 out.push({
@@ -472,8 +382,63 @@ function getGroupClass(user) {
         return out;
     }
 
-    function getEnglishLabel(originalLabel, href, isTopLevel = false) {
+    // ─── Labels that never depend on the forum language ──────────────────
+    // The legacy menu text is translated (Italian, Spanish, Portuguese…). The
+    // icon lookup and the badge sync both key off the English label, so a
+    // translated entry fell through to the generic circle icon. These rules
+    // identify an entry by what it IS — its onclick, id, class, URL or what it
+    // contains — and return the English label.
+    const MOD_CODE_LABELS = {
+        '00': 'Close this topic', '05': 'Edit this Topic', '16': 'Pin / unpin topic',
+        '18': 'Announcement', '02': 'Move this topic', '03': 'Delete this topic',
+        '26': 'Move selected posts', '24': 'Delete selected posts',
+        '41': 'Close', '20': 'Edit', '22': 'Delete'
+    };
+
+    function structuralLabel(a, isTopLevel) {
+        if (!a) return null;
+        const li = a.parentElement;
+        const onclick = a.getAttribute('onclick') || '';
+        const id = a.getAttribute('id') || '';
+        let m;
+
+        if (/Logout\.CODE\.value\s*=\s*'05'/.test(onclick)) return 'Mark all as read';
+        if (/^\s*Logout\.submit\(\)\s*;?\s*$/.test(onclick)) return 'Log Out';
+        if ((m = onclick.match(/modform\.CODE\.value\s*=\s*'(\d+)'/)) && MOD_CODE_LABELS[m[1]]) return MOD_CODE_LABELS[m[1]];
+        if (a.classList && a.classList.contains('sn-open-modal')) return 'Notifications from scripts';
+        if (li && li.classList) {
+            if (li.classList.contains('report_menu')) return 'Posts reported';
+            if (li.classList.contains('st-emoji-notice')) return 'Reactions';
+        }
+        if (/^n\d+$/.test(id)) return 'Notifications';
+        if (isTopLevel && /^i\d+$/.test(id)) return 'Messenger';
+
+        // entries identified by what they contain
+        const sub = li && li.querySelector ? li.querySelector(':scope > ul') : null;
+        if (sub) {
+            const links = Array.prototype.slice.call(sub.querySelectorAll('a'));
+            const hrefs = links.map(x => x.getAttribute('href') || '').join(' ');
+            const clicks = links.map(x => x.getAttribute('onclick') || '').join(' ');
+            const hasPostsReported = !!(sub.querySelector && sub.querySelector('li.report_menu'));
+            if (isTopLevel) {
+                if (/modform\.CODE/.test(clicks)) return 'Moderation';
+                if (/act=(modforum|modsezioni|newsletter|gruppi|modhtml|mobile)\b/.test(hrefs)) return 'Administration';
+                if (/act=UserCP&CODE=26/.test(hrefs)) return 'Topics';
+                if (/act=Msg&CODE=04/.test(hrefs)) return 'Messenger';
+            } else {
+                if (/act=(modforum|modsezioni|modpages|blog|logs|queue|stats|transfer|delforum)\b/.test(hrefs)) return 'Website';
+                if (/act=(newsletter|gruppi|ban|userapprove|convalida|modnick|modlivelli|avatar)\b/.test(hrefs)) return 'Users';
+                if (/act=(mobile|modhtml|modcss|modimg|modskin|modemo|modmenu|modtabs)\b/.test(hrefs)) return 'Graphic';
+                if (hasPostsReported || /act=(link|top|allegati|addtagboard)\b/.test(hrefs)) return 'Additional features';
+            }
+        }
+        return null;
+    }
+
+    function getEnglishLabel(originalLabel, href, isTopLevel = false, anchor = null) {
         if (!href) href = '';
+        const structural = structuralLabel(anchor, isTopLevel);
+        if (structural) return structural;
         const lower = originalLabel.toLowerCase();
 
         // 1. FIX: Top-level items that share URLs with their submenus
@@ -512,7 +477,7 @@ function getGroupClass(user) {
         // 3. URL Fallbacks
         if (href.includes('act=Profile')) return 'Profile';
         if (href.includes('act=Msg&CODE=04')) return 'Send New PM';
-        if (href.includes('act=Msg&CODE=01') && lower.includes('inbox')) return 'Go to Inbox';
+        if (href.includes('act=Msg&CODE=01')) return 'Go to Inbox';
         if (href.includes('act=Msg&CODE=07')) return 'Edit Folders';
         if (href.includes('act=Msg&CODE=14')) return 'Archive Messages';
         if (href.includes('act=Msg&CODE=02')) return 'Contact List';
@@ -527,6 +492,10 @@ function getGroupClass(user) {
         if (href.includes('act=UserCP&CODE=26')) return 'Subscriptions';
         if (href.includes('act=Search&CODE=getactive&pop=1')) return 'Popular topics';
         if (href.includes('act=Search&CODE=getactive')) return 'Active topics';
+        if (href.includes('act=Search&CODE=cron') && /[?&]admin\b/.test(href)) return "Site's messages";
+        if (href.includes('act=Search&CODE=cron')) return 'Topics planned';
+        if (/[?&]act=image(&|$)/.test(href)) return 'My album';
+        if (href.includes('act=newsletter')) return 'Send newsletter';
         if (href.includes('act=Search&CODE=02')) return 'My topics';
         if (href.includes('act=Search') && !href.includes('CODE')) return 'My posts';
         if (href.includes('act=Members&rep=1')) return 'Top Members';
@@ -590,7 +559,7 @@ function getGroupClass(user) {
             }
 
             const href = a.getAttribute('href') || '';
-            const label = getEnglishLabel(rawLabel, href, true);
+            const label = getEnglishLabel(rawLabel, href, true, a);
 
             if (submenu) {
                 out.push({
@@ -863,10 +832,9 @@ function getGroupClass(user) {
             const scopePanel = h('div', { className: 'mfn-dropdown-panel mfn-scope-panel' });
             
             const scopeOptions = [
-                { value: 'forum',   label: 'Forum',    icon: 'fa-regular fa-folder' },
-                { value: 'user',    label: 'Users',    icon: 'fa-regular fa-user' },
-                { value: 'section', label: 'Sections', icon: 'fa-regular fa-layer-group' },
-                { value: 'hashtag', label: 'Hashtags', icon: 'fa-regular fa-hashtag' }
+                { value: 'forum', label: 'Forum', icon: 'fa-regular fa-folder' },
+                { value: 'user', label: 'Users', icon: 'fa-regular fa-user' },
+                { value: 'section', label: 'Sections', icon: 'fa-regular fa-layer-group' }
             ];
 
             scopeOptions.forEach(opt => {
@@ -910,15 +878,12 @@ function getGroupClass(user) {
 
             const searchInput = form.querySelector('#mfn-search-input');
 
-            // Prevent native form submit for non-forum scopes that handle themselves
+            // Prevent native form submit when filtering sections
             form.addEventListener('submit', (e) => {
                 if (currentScope === 'section') {
                     e.preventDefault();
                     const first = autocompletePanel.querySelector('.mfn-ac-item');
                     if (first) first.click();
-                } else if (currentScope === 'hashtag') {
-                    e.preventDefault();
-                    openHashtagModal();
                 }
             });
 
@@ -928,49 +893,12 @@ function getGroupClass(user) {
             }
 
             function renderAutocomplete() {
-                if (!acResults.length && currentScope !== 'section' && currentScope !== 'hashtag') {
+                if (!acResults.length && currentScope !== 'section') {
                     closeAutocomplete();
                     return;
                 }
                 autocompletePanel.innerHTML = '';
                 acFocusIndex = -1;
-
-                if (currentScope === 'hashtag') {
-                    acResults.forEach((tag, i) => {
-                        const item = h('button', {
-                            type: 'button',
-                            className: 'mfn-ac-item',
-                            'data-index': String(i)
-                        });
-                        item.innerHTML =
-                            '<span class="mfn-ac-icon"><i class="fa-regular fa-hashtag" aria-hidden="true"></i></span>' +
-                            '<span class="mfn-ac-name">' + escapeHtml(tag.entity) + '</span>' +
-                            '<span class="mfn-ac-meta">' + (tag.count || 0) + '</span>';
-                        item.addEventListener('click', () => {
-                            searchInput.value = tag.entity;
-                            closeAutocomplete();
-                            openHashtagModal();
-                        });
-                        autocompletePanel.appendChild(item);
-                    });
-                    // Always offer a "Browse all" shortcut
-                    const browse = h('button', {
-                        type: 'button',
-                        className: 'mfn-ac-item mfn-ac-browse-all'
-                    });
-                    browse.innerHTML =
-                        '<span class="mfn-ac-icon"><i class="fa-regular fa-list" aria-hidden="true"></i></span>' +
-                        '<span class="mfn-ac-name">Browse all hashtags…</span>';
-                    browse.addEventListener('click', () => {
-                        closeAutocomplete();
-                        openHashtagModal();
-                    });
-                    autocompletePanel.appendChild(browse);
-
-                    if (acResults.length || true) autocompletePanel.classList.add('is-active');
-                    else closeAutocomplete();
-                    return;
-                }
 
                 if (currentScope === 'section') {
                     cachedSections.filter(s => s.name.toLowerCase().includes(searchInput.value.trim().toLowerCase())).forEach((sec, i) => {
@@ -1041,32 +969,14 @@ function getGroupClass(user) {
                 const query = e.target.value.trim();
                 clearTimeout(searchTimeout);
                 if (searchAbort) searchAbort.abort();
-
+                
                 if (currentScope === 'section') {
-                    renderAutocomplete();
-                    if (autocompletePanel.children.length) autocompletePanel.classList.add('is-active');
-                    else closeAutocomplete();
+                    renderAutocomplete(); 
                     return;
                 }
 
-                if (currentScope === 'hashtag') {
-                    if (query.length < 1) {
-                        // Still show the "Browse all" entry
-                        acResults = [];
-                        renderAutocomplete();
-                        return;
-                    }
-                    searchTimeout = setTimeout(async () => {
-                        acResults = await listHashtags(query);
-                        renderAutocomplete();
-                    }, 280);
-                    return;
-                }
-
-                if (!query || query.length < 2) {
-                    closeAutocomplete();
-                    return;
-                }
+                closeAutocomplete();
+                if (query.length < 2) return;
 
                 searchTimeout = setTimeout(async () => {
                     searchAbort = new AbortController();
@@ -1075,10 +985,8 @@ function getGroupClass(user) {
                             credentials: 'include', signal: searchAbort.signal
                         });
                         const data = await res.json();
-                        acResults = (data && data.users) || [];
+                        acResults = (data && data.users) ? data.users : [];
                         renderAutocomplete();
-                        if (acResults.length) autocompletePanel.classList.add('is-active');
-                        else closeAutocomplete();
                     } catch (err) {
                         if (err.name !== 'AbortError') console.warn('[TopMenu] Search failed:', err);
                     }
@@ -1151,13 +1059,6 @@ function getGroupClass(user) {
                         } catch (err) { cachedSections = []; }
                     }
                     searchInput.placeholder = 'Filter sections...';
-                } else if (scope === 'hashtag') {
-                    form.action = 'javascript:void(0)';
-                    form.method = 'get';
-                    searchInput.name = 'dummy';
-                    searchInput.placeholder = 'Search hashtags…  (e.g. adventure)';
-                    form.querySelectorAll('input[type="hidden"]').forEach(el => el.remove());
-                    // Autocomplete will handle suggestions; modal opens on selection / Enter
                 }
                 
                 searchInput.focus();
@@ -1588,7 +1489,7 @@ function getGroupClass(user) {
                 }
 
                 const href = a.getAttribute('href') || '';
-                const label = getEnglishLabel(rawLabel, href, true);
+                const label = getEnglishLabel(rawLabel, href, true, a);
                 const modernEl = navEl.querySelector(`.mfn-action[data-menu-label="${label}"]`);
                 
                 if (modernEl) {
@@ -1638,6 +1539,7 @@ function getGroupClass(user) {
                     badge = em.textContent.trim();
                     label = label.replace(badge, '').trim();
                 }
+                label = getEnglishLabel(label, a.getAttribute('href') || '', false, a);
                 [navEl, drawerEl].forEach(root => {
                     const modernEl = root && root.querySelector(`.mfn-submenu-summary[data-menu-label="${label}"]`);
                     if (!modernEl) return;
@@ -1667,7 +1569,7 @@ function getGroupClass(user) {
                 const em = legacyLink.querySelector('em');
                 if (em) rawLabel = rawLabel.replace(em.textContent.trim(), '').trim();
                 
-                const label = getEnglishLabel(rawLabel, '', false);
+                const label = getEnglishLabel(rawLabel, legacyLink.getAttribute('href') || '', false, legacyLink);
                 const legacyUl = legacySub.querySelector(':scope > ul');
                 if (!legacyUl) return;
 
