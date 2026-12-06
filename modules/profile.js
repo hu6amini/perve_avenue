@@ -55,8 +55,10 @@ var ProfileModule = (function (Utils) {
         return isNaN(n) ? 0 : n;
     }
 
+    // The forum is moving to English as its only language: every label and every
+    // date/number format on this page is English regardless of the page's lang.
     function lang() {
-        return document.documentElement.lang || undefined;
+        return 'en';
     }
 
     function fmtNumber(n) {
@@ -188,6 +190,77 @@ var ProfileModule = (function (Utils) {
         };
     }
 
+    // ---- Birthday: the legacy text is in the forum language ("19 Novembro 1984",
+    // "19 de noviembre de 1984", "19. November 1984"). Recognise the month in the
+    // six languages the forum offers and print it in English.
+    var MONTHS3 = {
+        jan: 1, ene: 1, gen: 1, feb: 2, fev: 2, mar: 3, mrz: 3, apr: 4, abr: 4, avr: 4,
+        may: 5, mai: 5, mag: 5, jun: 6, giu: 6, jul: 7, lug: 7, aug: 8, ago: 8, aou: 8,
+        sep: 9, set: 9, oct: 10, okt: 10, ott: 10, out: 10, nov: 11, dec: 12, dez: 12, dic: 12
+    };
+
+    function monthFromWord(word) {
+        var w = String(word || '').normalize('NFD').replace(/[\u0300-\u036f.]/g, '').toLowerCase();
+        if (w.slice(0, 3) === 'jui') return w.slice(0, 4) === 'juil' ? 7 : 6;   // juin / juillet
+        return MONTHS3[w.slice(0, 3)] || null;
+    }
+
+    function parseBirthday(text) {
+        var s = String(text || '').trim();
+        if (!s) return null;
+        var nums = s.match(/\d+/g) || [];
+        var words = s.match(/[A-Za-z\u00C0-\u024F]+\.?/g) || [];
+        var day = null, year = null, month = null;
+        nums.forEach(function (n) {
+            if (n.length === 4 && year == null) year = parseInt(n, 10);
+            else if (n.length <= 2 && day == null) day = parseInt(n, 10);
+        });
+        for (var i = 0; i < words.length && !month; i++) month = monthFromWord(words[i]);
+        if (!day || !month || day > 31) return null;
+        return { day: day, month: month, year: year };
+    }
+
+    function formatBirthday(text) {
+        var b = parseBirthday(text);
+        if (!b) return String(text || '').trim();       // unknown format: show it as written
+        var d = new Date(Date.UTC(b.year || 2000, b.month - 1, b.day));   // leap year so Feb 29 works
+        try {
+            var opts = { day: 'numeric', month: 'long', timeZone: 'UTC' };
+            if (b.year) opts.year = 'numeric';
+            return new Intl.DateTimeFormat('en-US', opts).format(d);
+        } catch (e) {
+            return String(text).trim();
+        }
+    }
+
+    // ---- Language: English name + Twemoji flag (never the ForumFree flag image) ----
+    var LANG_FLAG = { en: 'gb', it: 'it', es: 'es', fr: 'fr', de: 'de', pt: 'pt' };
+    var FLAG_LANG = { gb: 'en', it: 'it', es: 'es', fr: 'fr', de: 'de', pt: 'pt' };
+    var LANG_NAMES = { en: 'English', it: 'Italian', es: 'Spanish', fr: 'French', de: 'German', pt: 'Portuguese' };
+    var TWEMOJI_SVG = 'https://twemoji.maxcdn.com/v/latest/svg/';
+
+    function languageName(code) {
+        if (!code) return '';
+        try {
+            var n = new Intl.DisplayNames(['en'], { type: 'language' }).of(code);
+            if (n && n !== code) return n;
+        } catch (e) { /* fall through */ }
+        return LANG_NAMES[code] || String(code).toUpperCase();
+    }
+
+    // country code -> Twemoji file name: GB -> 1f1ec-1f1e7.svg (regional indicators)
+    function flagFile(country) {
+        var c = String(country || '').toUpperCase();
+        if (!/^[A-Z]{2}$/.test(c)) return '';
+        return c.split('').map(function (ch) { return (0x1F1E6 + ch.charCodeAt(0) - 65).toString(16); }).join('-') + '.svg';
+    }
+
+    function flagHtml(langCode) {
+        var file = flagFile(LANG_FLAG[langCode]);
+        if (!file) return '';
+        return '<img class="twemoji" src="' + TWEMOJI_SVG + file + '" alt="" width="20" height="20" decoding="async" data-optimized="skipped"> ';
+    }
+
     function icon(name) {
         return '<i class="fa-regular fa-' + name + '" aria-hidden="true"></i>';
     }
@@ -259,8 +332,12 @@ var ProfileModule = (function (Utils) {
             })(),
             birthday: txt(root.querySelector('.profile-bday dd')),
             location: txt(root.querySelector('.profile-location dd')),
-            langName: langDd ? txt(langDd) : '',
-            langImg: langDd ? langDd.querySelector('img') : null,
+            langCode: (function () {
+                var img = langDd ? langDd.querySelector('img') : null;
+                var src = img ? (img.getAttribute('data-original') || img.getAttribute('src') || '') : '';
+                var m = src.match(/flag-([a-z]{2})\.png/i);
+                return m ? (FLAG_LANG[m[1].toLowerCase()] || '') : '';
+            })(),
             interestsNodes: (function () {
                 var dd = root.querySelector('.profile-interests dd');
                 return dd ? Array.prototype.slice.call(dd.childNodes) : [];
@@ -419,9 +496,10 @@ var ProfileModule = (function (Utils) {
 
         // ---- about --------------------------------------------------------
         var about = '';
-        if (d.birthday) about += aboutRow('Birthday', esc(d.birthday));
+        if (d.birthday) about += aboutRow('Birthday', esc(formatBirthday(d.birthday)));
         if (d.location) about += aboutRow('Location', esc(d.location));
-        if (d.langName) about += aboutRow('Language', '<span data-slot="lang"></span>' + esc(d.langName));
+        var langCode = String((u && u.language) || d.langCode || '').toLowerCase();
+        if (langCode) about += aboutRow('Language', flagHtml(langCode) + esc(languageName(langCode)));
 
         // ---- friends ------------------------------------------------------
         var friendsHtml = '';
@@ -475,9 +553,6 @@ var ProfileModule = (function (Utils) {
         if ((slot = root.querySelector('[data-slot="title"]'))) { if (d.titleNodes.length) cloneInto(slot, d.titleNodes); else slot.remove(); }
         if ((slot = root.querySelector('[data-slot="interests"]'))) cloneInto(slot, d.interestsNodes);
         if ((slot = root.querySelector('[data-slot="signature"]'))) cloneInto(slot, d.signatureNodes);
-        if ((slot = root.querySelector('[data-slot="lang"]'))) {
-            if (d.langImg) cloneInto(slot, [d.langImg]); else slot.remove();
-        }
         return root;
     }
 
@@ -629,7 +704,8 @@ var ProfileModule = (function (Utils) {
         _internals: {
             parseCount: parseCount, parseSigned: parseSigned, relativeTime: relativeTime,
             postsPerDay: postsPerDay, groupToken: groupToken, avatarData: avatarData, colorFromNickname: colorFromNickname, fmtSigned: fmtSigned,
-            decodeEntities: decodeEntities
+            decodeEntities: decodeEntities, formatBirthday: formatBirthday, parseBirthday: parseBirthday,
+            flagFile: flagFile, languageName: languageName, fmtNumber: fmtNumber
         }
     };
 
