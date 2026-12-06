@@ -7770,11 +7770,11 @@ body.has-docked-editor {
     display: flex;
     align-items: center;
     position: relative;
-    flex: 1 1 auto;       
-    max-width: 450px;     
+    flex: 1 1 auto;
+    max-width: 450px;
     min-width: 250px;
-    margin: 0 auto;       
-    background: rgba(255, 255, 255, 0.03); 
+    margin: 0 auto;
+    background: rgba(255, 255, 255, 0.03);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: var(--mfn-radius);
     transition: border-color .18s var(--mfn-ease), box-shadow .18s var(--mfn-ease), background .18s var(--mfn-ease);
@@ -7784,6 +7784,7 @@ body.has-docked-editor {
     border-color: var(--mfn-accent);
     box-shadow: 0 0 0 3px var(--mfn-accent-soft);
 }
+
 /* ── Autocomplete Dropdown ─────────────────── */
 .mfn-search-autocomplete {
     position: absolute;
@@ -7794,7 +7795,7 @@ body.has-docked-editor {
     border: 1px solid var(--mfn-border);
     border-radius: var(--mfn-radius);
     box-shadow: var(--mfn-shadow);
-    max-height: 320px;
+    max-height: 340px;
     overflow-y: auto;
     z-index: 100;
     padding: 6px;
@@ -7809,20 +7810,36 @@ body.has-docked-editor {
     transform: translateY(0);
 }
 
-.mfn-ac-item {
+.mfn-ac-item,
+a.mfn-ac-item,
+button.mfn-ac-item {
+    appearance: none;
+    box-sizing: border-box;
     display: flex;
     align-items: center;
     gap: 10px;
+    width: 100%;
     padding: 8px 12px;
+    margin: 0;
+    border: none;
     border-radius: 6px;
+    background: transparent;
     cursor: pointer;
     color: var(--mfn-fg);
+    font: inherit;
+    text-align: left;
     text-decoration: none;
-    transition: background 0.15s;
+    transition: background 0.15s var(--mfn-ease), color 0.15s var(--mfn-ease);
 }
-.mfn-ac-item:hover, 
+.mfn-ac-item + .mfn-ac-item {
+    margin-top: 2px;
+}
+.mfn-ac-item:hover,
+.mfn-ac-item:focus-visible,
 .mfn-ac-item.is-focused {
-    background: rgba(255, 255, 255, 0.06);
+    background: color-mix(in srgb, var(--mfn-accent) 14%, rgba(255, 255, 255, 0.04));
+    color: var(--mfn-fg);
+    outline: none;
 }
 
 .mfn-ac-avatar {
@@ -7834,12 +7851,38 @@ body.has-docked-editor {
 }
 
 .mfn-ac-name {
+    flex: 1 1 auto;
+    min-width: 0;
     font-size: 0.875rem;
     font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+
+.mfn-ac-meta {
+    flex: 0 0 auto;
+    margin-left: auto;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--mfn-accent) 14%, transparent);
+    color: var(--mfn-accent);
+    font-size: 0.72rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+}
+
+.mfn-ac-date {
+    display: inline-flex;
+    align-items: center;
+    color: var(--mfn-accent);
+    font-size: 0.75rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    margin-right: 4px;
+}
+
 /* The custom scope trigger */
 .mfn-scope-dropdown {
     position: relative;
@@ -7876,8 +7919,8 @@ body.has-docked-editor {
 .mfn-scope-panel {
     min-width: 160px;
     left: 0;
-    right: auto; /* Forces it to align to the left edge of the trigger */
-    padding: 6px; /* Adds a little breathing room around the buttons */
+    right: auto;
+    padding: 6px;
 }
 
 /* Individual option styling */
@@ -7885,7 +7928,7 @@ body.has-docked-editor {
     font-size: .875rem;
 }
 .mfn-scope-option i {
-    width: 16px; /* Align icons */
+    width: 16px;
     text-align: center;
 }
 
@@ -7901,7 +7944,6 @@ body.has-docked-editor {
     box-shadow: none;
     background: transparent;
 }
-/* Remove old focus-within from .mfn-search as it's now on the wrap */
 .mfn-search:focus-within {
     border-color: transparent;
     box-shadow: none;
@@ -7948,12 +7990,13 @@ body.has-docked-editor {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex: 0 0 26px;
     width: 26px;
     height: 26px;
     border-radius: 50%;
-    background: rgba(255, 255, 255, 0.05);
-    color: var(--mfn-fg-muted);
-    margin-right: 10px;
+    background: color-mix(in srgb, var(--mfn-accent) 12%, rgba(255, 255, 255, 0.05));
+    color: var(--mfn-accent);
+    font-size: 0.8rem;
 }
 
 .mfn-ac-topics-btn {
@@ -7979,6 +8022,10 @@ body.has-docked-editor {
 }
 
 .mfn-ac-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     padding: 8px 12px;
     font-size: 0.75rem;
     font-weight: 600;
@@ -7989,27 +8036,74 @@ body.has-docked-editor {
     margin-bottom: 6px;
 }
 
+.mfn-ac-back-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--mfn-accent) 35%, transparent);
+    background: color-mix(in srgb, var(--mfn-accent) 14%, transparent);
+    color: var(--mfn-accent);
+    font: inherit;
+    font-size: 0.72rem;
+    font-weight: 600;
+    line-height: 1.2;
+    text-transform: none;
+    letter-spacing: 0;
+    cursor: pointer;
+    transition: background 0.15s var(--mfn-ease), color 0.15s var(--mfn-ease), border-color 0.15s var(--mfn-ease);
+}
+.mfn-ac-back-btn:hover,
+.mfn-ac-back-btn:focus-visible {
+    background: var(--mfn-accent);
+    border-color: var(--mfn-accent);
+    color: #0b1913;
+    outline: none;
+}
+
+a.mfn-ac-item.mfn-ac-topic-item,
 .mfn-ac-topic-item {
     display: flex;
-    flex-direction: column;
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
     padding: 10px 12px;
     border-radius: 6px;
     text-decoration: none;
     transition: background 0.15s;
 }
 .mfn-ac-topic-item:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: color-mix(in srgb, var(--mfn-accent) 14%, rgba(255, 255, 255, 0.04));
+}
+.mfn-ac-post-body {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    flex: 1 1 auto;
+    min-width: 0;
 }
 .mfn-ac-topic-title {
+    display: block;
+    width: 100%;
     color: var(--mfn-fg);
     font-size: 0.875rem;
     font-weight: 500;
     line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 .mfn-ac-topic-section {
+    display: block;
+    width: 100%;
     color: var(--mfn-fg-muted);
     font-size: 0.75rem;
     margin-top: 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 /* ── Guest Inline Login Bar ─────────────────── */
@@ -8032,7 +8126,7 @@ body.has-docked-editor {
 .mfn-login-inline input {
     height: 38px;
     padding: 0 12px;
-    background: var(--mfn-bg-elev) !important; /* Force dark background */
+    background: var(--mfn-bg-elev) !important;
     border: 1px solid var(--mfn-border);
     border-radius: 6px;
     color: var(--mfn-fg);
@@ -8123,12 +8217,12 @@ body.has-docked-editor {
         flex: 0 0 auto;
     }
     .mfn-login-inline,
-    .mfn-btn--ghost, /* Hide register button */
+    .mfn-btn--ghost,
     .mfn-social-trigger {
-        display: none !important; 
+        display: none !important;
     }
     .mfn-mobile-login-trigger {
-        display: inline-flex !important; 
+        display: inline-flex !important;
     }
 }
 
@@ -8158,10 +8252,10 @@ body.has-docked-editor {
     .mfn-login-inline,
     .mfn-register-link--inline,
     .mfn-social-trigger {
-        display: none !important; /* Hide all desktop elements */
+        display: none !important;
     }
     .mfn-mobile-login-trigger {
-        display: inline-flex !important; /* Show the Login button */
+        display: inline-flex !important;
     }
 }
 
@@ -8176,7 +8270,7 @@ body.has-docked-editor {
 
 /* Hide the text labels permanently on the top bar */
 .mfn-action-label {
-    display: none !important; 
+    display: none !important;
 }
 /* ── Action buttons ────────────────────────── */
 .mfn-action {
@@ -8219,9 +8313,9 @@ body.has-docked-editor {
     height: 16px;
     padding: 0 4px;
     font-size: 0.65rem;
-    background: var(--danger-color); /* Use red for unread notifications */
+    background: var(--danger-color);
     color: #fff;
-    border: 2px solid var(--mfn-bg); /* Creates a cutout effect against the header */
+    border: 2px solid var(--mfn-bg);
     border-radius: 10px;
     pointer-events: none;
 }
@@ -8235,7 +8329,7 @@ body.has-docked-editor {
     margin-left: 8px;
 }
 .mfn-submenu-summary .mfn-badge {
-    margin-left: auto; /* Pushes the badge to the right, next to the chevron */
+    margin-left: auto;
     margin-right: 6px;
 }
 /* Style the theme toggle specifically to be a perfect square */
@@ -8245,7 +8339,7 @@ body.has-docked-editor {
     justify-content: center;
 }
 .mfn-theme-toggle i {
-    font-size: 1.15rem; /* Make the moon/sun slightly larger */
+    font-size: 1.15rem;
 }
 .mfn-action--primary {
     background: var(--mfn-accent);
@@ -8322,8 +8416,7 @@ body.has-docked-editor {
     border-radius: 50%;
     overflow: hidden;
     flex-shrink: 0;
-    /* Default ring */
-    border: 2px solid var(--group-member); 
+    border: 2px solid var(--group-member);
     box-sizing: border-box;
 }
 .mfn-avatar--lg {
@@ -8454,14 +8547,12 @@ body.has-docked-editor {
     text-decoration: none;
     transition: background .12s var(--mfn-ease), color .12s var(--mfn-ease);
 
-    /* ── ADD THESE LINES TO FIX THE BUTTONS ── */
-    background: transparent; /* Removes the white background */
-    border: none;            /* Removes the default button border */
-    width: 100%;             /* Forces the button to fill the dropdown width */
-    text-align: left;        /* Aligns the text correctly */
-    font-family: inherit;    /* Ensures it uses the forum's font, not the OS font */
-    cursor: pointer;         /* Shows the hand cursor on hover */
-    /* ─────────────────────────────────────── */
+    background: transparent;
+    border: none;
+    width: 100%;
+    text-align: left;
+    font-family: inherit;
+    cursor: pointer;
 }
 .mfn-dd-link:hover,
 .mfn-dd-link:focus-visible {
