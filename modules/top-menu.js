@@ -112,41 +112,6 @@ const ForumTopMenuModule = (function () {
         return null;
     }
 
-    async function listHashtags(startsWith) {
-        startsWith = (startsWith || '').replace(/^#/, '');
-        const communityId = window.Commons && window.Commons.forum && window.Commons.forum.cid;
-        if (!communityId) return [];
-
-        const token = await getInnovationToken();
-        const query =
-            'query ListHashtags($communityId: String!, $startsWith: String) {' +
-            '  listHashtags(communityId: $communityId, startsWith: $startsWith) {' +
-            '    entity' +
-            '    count' +
-            '  }' +
-            '}';
-
-        const headers = { 'Content-Type': 'application/json' };
-        if (token) headers.Authorization = 'Bearer ' + token;
-
-        try {
-            const res = await fetch(HASHTAG_GQL, {
-                method: 'POST',
-                headers: headers,
-                credentials: 'include',
-                body: JSON.stringify({
-                    query: query,
-                    variables: { communityId: communityId, startsWith: startsWith }
-                })
-            });
-            const json = await res.json();
-            return (json && json.data && json.data.listHashtags) || [];
-        } catch (e) {
-            console.warn('[TopMenu] listHashtags failed', e);
-            return [];
-        }
-    }
-
     async function fetchAllHashtagEntries() {
         if (!_hashtagEntriesCachePromise) {
             const communityId = window.Commons && window.Commons.forum && window.Commons.forum.cid;
@@ -199,6 +164,32 @@ const ForumTopMenuModule = (function () {
         return _hashtagEntriesCachePromise;
     }
 
+    async function listHashtags(startsWith) {
+        const needle = String(startsWith || '').trim().replace(/^#+/, '').toLowerCase();
+        const entries = await fetchAllHashtagEntries();
+        const counts = new Map();
+
+        entries.forEach(entry => {
+            (entry.entities || []).forEach(rawTag => {
+                const tag = String(rawTag || '').trim();
+                if (!tag) return;
+                const normalized = tag.startsWith('#') ? tag : '#' + tag;
+                const plain = normalized.replace(/^#+/, '').toLowerCase();
+                if (!needle || plain.startsWith(needle) || plain.includes(needle)) {
+                    const key = normalized.toLowerCase();
+                    const prev = counts.get(key);
+                    if (prev) {
+                        prev.count += 1;
+                    } else {
+                        counts.set(key, { entity: normalized, count: 1 });
+                    }
+                }
+            });
+        });
+
+        return Array.from(counts.values()).sort((a, b) => b.count - a.count || a.entity.localeCompare(b.entity));
+    }
+
     function normalizeHashtagQuery(rawQuery) {
         return String(rawQuery || '')
             .split(/[\s,]+/)
@@ -216,7 +207,10 @@ const ForumTopMenuModule = (function () {
             ...new Set(
                 entries
                     .filter(entry => {
-                        const entities = (entry.entities || []).map(e => String(e).toLowerCase());
+                        const entities = (entry.entities || []).map(e => {
+                            const s = String(e || '').trim().toLowerCase();
+                            return s.startsWith('#') ? s : '#' + s;
+                        });
                         return tags.every(tag => entities.includes(tag));
                     })
                     .map(entry => Number(entry.postId))
@@ -235,25 +229,20 @@ const ForumTopMenuModule = (function () {
             .map(pid => {
                 const post = payload && payload['p' + pid];
                 if (!post || !post.info) return null;
+                const authorId = post.user && post.user.id ? post.user.id : null;
+                const authorName = (post.user && post.user.name) || '';
                 return {
                     postId: pid,
                     topicId: post.info.topic_id,
                     topicTitle: post.info.topic_title || ('Topic #' + post.info.topic_id),
                     date: post.info.date || '',
-                    authorName: (post.user && post.user.name) || '',
+                    authorId,
+                    authorName,
+                    avatarUrl: post.user && post.user.avatar ? optimizeImageUrl(post.user.avatar, 36, 36) : null,
                     url: `/?t=${post.info.topic_id}&p=${pid}&ht-redirect=1`
                 };
             })
             .filter(Boolean);
-    }
-
-    function openHashtagModal() {
-        const trigger = document.createElement('button');
-        trigger.className = 'ffb_hashtag_list';
-        trigger.style.display = 'none';
-        document.body.appendChild(trigger);
-        trigger.click();
-        trigger.remove();
     }
 
     // ── Tippy Polling Loader ──────────────────────────────────
@@ -1033,30 +1022,39 @@ const ForumTopMenuModule = (function () {
             let searchAbort = null;
             let acResults = [];
             let acPostResults = [];
-            let acPostSearched = false;
+            let acSelectedTag = '';
+            let acViewMode = 'tags'; // 'tags' | 'posts'
             let acFocusIndex = -1;
 
             const searchInput = form.querySelector('#mfn-search-input');
 
-            async function runHashtagPostSearch(rawQuery) {
-                const trimmed = (rawQuery || '').trim();
-                if (!trimmed) {
-                    acPostResults = [];
-                    acPostSearched = false;
-                    renderAutocomplete();
-                    return;
-                }
-
-                acPostSearched = true;
-                autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Searching posts…</div>';
+            async function selectHashtagAndLoadPosts(tagEntity) {
+                acSelectedTag = tagEntity;
+                acViewMode = 'posts';
+                autocompletePanel.innerHTML =
+                    '<div class="mfn-ac-header">' +
+                        '<span>Posts with ' + escapeHtml(tagEntity) + '</span>' +
+                        '<button type="button" class="mfn-ac-back-btn">All tags</button>' +
+                    '</div>' +
+                    '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading posts…</div>';
                 autocompletePanel.classList.add('is-active');
 
                 try {
-                    acPostResults = await searchPostsByHashtags(trimmed);
+                    acPostResults = await searchPostsByHashtags(tagEntity);
                 } catch (err) {
-                    console.warn('[TopMenu] Hashtag post search failed:', err);
+                    console.warn('[TopMenu] Hashtag post lookup failed:', err);
                     acPostResults = [];
                 }
+                renderAutocomplete();
+            }
+
+            async function browseAllHashtags() {
+                acSelectedTag = '';
+                acPostResults = [];
+                acViewMode = 'tags';
+                autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading hashtags…</div>';
+                autocompletePanel.classList.add('is-active');
+                acResults = await listHashtags('');
                 renderAutocomplete();
             }
 
@@ -1068,7 +1066,13 @@ const ForumTopMenuModule = (function () {
                     if (first) first.click();
                 } else if (currentScope === 'hashtag') {
                     e.preventDefault();
-                    runHashtagPostSearch(searchInput.value);
+                    const raw = searchInput.value.trim();
+                    if (!raw) {
+                        browseAllHashtags();
+                        return;
+                    }
+                    const tags = normalizeHashtagQuery(raw);
+                    selectHashtagAndLoadPosts(tags[0] || raw);
                 }
             });
 
@@ -1078,7 +1082,7 @@ const ForumTopMenuModule = (function () {
             }
 
             function renderAutocomplete() {
-                if (!acResults.length && !acPostResults.length && !acPostSearched && currentScope !== 'section' && currentScope !== 'hashtag') {
+                if (!acResults.length && !acPostResults.length && currentScope !== 'section' && currentScope !== 'hashtag') {
                     closeAutocomplete();
                     return;
                 }
@@ -1086,42 +1090,75 @@ const ForumTopMenuModule = (function () {
                 acFocusIndex = -1;
 
                 if (currentScope === 'hashtag') {
-                    acResults.forEach((tag, i) => {
-                        const item = h('button', {
-                            type: 'button',
-                            className: 'mfn-ac-item',
-                            'data-index': String(i)
+                    if (acViewMode === 'posts') {
+                        const header = h('div', { className: 'mfn-ac-header' });
+                        header.innerHTML =
+                            '<span>' + escapeHtml(acSelectedTag || 'Hashtag posts') + ' (' + acPostResults.length + ')</span>' +
+                            '<button type="button" class="mfn-ac-back-btn">← Tags</button>';
+                        header.querySelector('.mfn-ac-back-btn').addEventListener('mousedown', (e) => {
+                            e.preventDefault();
+                            acViewMode = 'tags';
+                            acPostResults = [];
+                            renderAutocomplete();
                         });
-                        item.innerHTML =
-                            '<span class="mfn-ac-icon"><i class="fa-regular fa-hashtag" aria-hidden="true"></i></span>' +
-                            '<span class="mfn-ac-name">' + escapeHtml(tag.entity) + '</span>' +
-                            '<span class="mfn-ac-meta">' + (tag.count || 0) + '</span>';
-                        item.addEventListener('click', () => {
-                            searchInput.value = tag.entity;
-                            runHashtagPostSearch(tag.entity);
-                        });
-                        autocompletePanel.appendChild(item);
-                    });
+                        autocompletePanel.appendChild(header);
 
-                    if (acPostResults.length) {
-                        autocompletePanel.appendChild(
-                            h('div', { className: 'mfn-ac-header', textContent: 'Matching posts' })
-                        );
-                        acPostResults.forEach((post, idx) => {
-                            const link = h('a', {
-                                href: post.url,
-                                className: 'mfn-ac-item mfn-ac-topic-item',
-                                'data-index': String(acResults.length + idx)
+                        if (!acPostResults.length) {
+                            autocompletePanel.appendChild(
+                                h('div', { className: 'mfn-ac-empty', textContent: 'No posts found for this hashtag.' })
+                            );
+                        } else {
+                            acPostResults.forEach((post, idx) => {
+                                const link = h('a', {
+                                    href: post.url,
+                                    className: 'mfn-ac-item mfn-ac-topic-item',
+                                    'data-index': String(idx)
+                                });
+                                const avatarNode = post.avatarUrl
+                                    ? `<img class="mfn-ac-avatar-img" src="${escapeHtml(post.avatarUrl)}" alt="${escapeHtml(post.authorName)}" width="28" height="28" loading="lazy">`
+                                    : `<span class="mfn-ac-avatar-initial" style="background-color:#${getColorFromNickname(post.authorName, post.authorId)}">${escapeHtml((post.authorName || '?').charAt(0).toUpperCase())}</span>`;
+                                link.innerHTML =
+                                    '<span class="mfn-ac-avatar-wrap">' + avatarNode + '</span>' +
+                                    '<span class="mfn-ac-post-body">' +
+                                        '<span class="mfn-ac-topic-title">' +
+                                            (post.date ? '<span class="mfn-ac-date">[' + escapeHtml(post.date) + ']</span> ' : '') +
+                                            escapeHtml(post.topicTitle) +
+                                        '</span>' +
+                                        (post.authorName ? '<span class="mfn-ac-topic-section">by ' + escapeHtml(post.authorName) + '</span>' : '') +
+                                    '</span>';
+                                autocompletePanel.appendChild(link);
                             });
-                            link.innerHTML =
-                                '<span class="mfn-ac-topic-title">' + escapeHtml(post.topicTitle) + '</span>' +
-                                '<span class="mfn-ac-topic-section">' + escapeHtml([post.authorName, post.date].filter(Boolean).join(' · ')) + '</span>';
-                            autocompletePanel.appendChild(link);
-                        });
-                    } else if (acPostSearched && !acResults.length) {
+                        }
+
+                        autocompletePanel.classList.add('is-active');
+                        return;
+                    }
+
+                    if (!acResults.length) {
                         autocompletePanel.appendChild(
-                            h('div', { className: 'mfn-ac-empty', textContent: 'No matching posts found.' })
+                            h('div', { className: 'mfn-ac-empty', textContent: 'No matching hashtags.' })
                         );
+                    } else {
+                        autocompletePanel.appendChild(
+                            h('div', { className: 'mfn-ac-header', textContent: 'Hashtag list' })
+                        );
+                        acResults.forEach((tag, i) => {
+                            const item = h('button', {
+                                type: 'button',
+                                className: 'mfn-ac-item',
+                                'data-index': String(i)
+                            });
+                            item.innerHTML =
+                                '<span class="mfn-ac-icon"><i class="fa-regular fa-hashtag" aria-hidden="true"></i></span>' +
+                                '<span class="mfn-ac-name">' + escapeHtml(tag.entity) + '</span>' +
+                                '<span class="mfn-ac-meta">' + (tag.count || 0) + '</span>';
+                            item.addEventListener('mousedown', (e) => {
+                                e.preventDefault();
+                                searchInput.value = tag.entity;
+                                selectHashtagAndLoadPosts(tag.entity);
+                            });
+                            autocompletePanel.appendChild(item);
+                        });
                     }
 
                     const browse = h('button', {
@@ -1131,9 +1168,9 @@ const ForumTopMenuModule = (function () {
                     browse.innerHTML =
                         '<span class="mfn-ac-icon"><i class="fa-regular fa-list" aria-hidden="true"></i></span>' +
                         '<span class="mfn-ac-name">Browse all hashtags…</span>';
-                    browse.addEventListener('click', () => {
-                        closeAutocomplete();
-                        openHashtagModal();
+                    browse.addEventListener('mousedown', (e) => {
+                        e.preventDefault();
+                        browseAllHashtags();
                     });
                     autocompletePanel.appendChild(browse);
 
@@ -1219,17 +1256,18 @@ const ForumTopMenuModule = (function () {
                 }
 
                 if (currentScope === 'hashtag') {
+                    acViewMode = 'tags';
                     acPostResults = [];
-                    acPostSearched = false;
-                    if (query.length < 1) {
+                    acSelectedTag = '';
+                    if (!query) {
                         acResults = [];
-                        renderAutocomplete();
+                        closeAutocomplete();
                         return;
                     }
                     searchTimeout = setTimeout(async () => {
                         acResults = await listHashtags(query);
                         renderAutocomplete();
-                    }, 220);
+                    }, 180);
                     return;
                 }
 
@@ -1288,7 +1326,8 @@ const ForumTopMenuModule = (function () {
                 currentScope = scope;
                 acResults = [];
                 acPostResults = [];
-                acPostSearched = false;
+                acSelectedTag = '';
+                acViewMode = 'tags';
                 searchInput.value = '';
                 closeAutocomplete();
 
@@ -1326,7 +1365,7 @@ const ForumTopMenuModule = (function () {
                     form.action = 'javascript:void(0)';
                     form.method = 'get';
                     searchInput.name = 'dummy';
-                    searchInput.placeholder = 'Search hashtags…  (e.g. adventure)';
+                    searchInput.placeholder = 'Search hashtags…  (e.g. #adventure)';
                 }
 
                 searchInput.focus();
