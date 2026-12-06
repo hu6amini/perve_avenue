@@ -1613,7 +1613,7 @@ const ForumTopMenuModule = (function () {
                     form.action = 'javascript:void(0)';
                     form.method = 'get';
                     searchInput.name = 'dummy';
-                    searchInput.placeholder = 'Search hashtags…  (e.g. #adventure)';
+                    searchInput.placeholder = 'Search hashtags…';
                 }
 
                 searchInput.focus();
