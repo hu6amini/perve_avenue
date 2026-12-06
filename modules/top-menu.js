@@ -64,26 +64,112 @@ const ForumTopMenuModule = (function () {
         return '<i class="fa-' + (style || 'regular') + ' ' + name + '" aria-hidden="true"></i>';
     }
 
+    // ── Hashtag GraphQL helpers ───────────────────────────────
+    const HASHTAG_GQL = 'https://script.forumfree.it:8443/i/graphql-http';
+
+    async function getInnovationToken() {
+        const cache = window.innovationTokenCache;
+        if (cache && cache.value) return cache.value;
+        if (cache && cache.pendingRequest) return cache.pendingRequest;
+
+        const authSession = window.Commons && window.Commons.utilities &&
+            typeof window.Commons.utilities.getCookie === 'function'
+                ? window.Commons.utilities.getCookie('auth_session')
+                : null;
+        if (!authSession || (window.Commons && window.Commons.user && window.Commons.user.isGuest)) {
+            return null;
+        }
+
+        try {
+            const domain = (window.Commons && window.Commons.forum && window.Commons.forum.domain)
+                ? window.Commons.forum.domain
+                : 'forumcommunity.net';
+            const res = await fetch(
+                'https://script.' + domain + ':8443/i/jwt-forum-token',
+                {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-forumfree-token': authSession
+                    },
+                    credentials: 'include',
+                    body: '{}'
+                }
+            );
+            const data = await res.json();
+            if (data && data.token) {
+                window.innovationTokenCache = window.innovationTokenCache || {};
+                window.innovationTokenCache.value = data.token;
+                return data.token;
+            }
+        } catch (e) {
+            console.warn('[TopMenu] Hashtag token error', e);
+        }
+        return null;
+    }
+
+    async function listHashtags(startsWith) {
+        startsWith = (startsWith || '').replace(/^#/, '');
+        const communityId = window.Commons && window.Commons.forum && window.Commons.forum.cid;
+        if (!communityId) return [];
+
+        const token = await getInnovationToken();
+        const query =
+            'query ListHashtags($communityId: String!, $startsWith: String) {' +
+            '  listHashtags(communityId: $communityId, startsWith: $startsWith) {' +
+            '    entity' +
+            '    count' +
+            '  }' +
+            '}';
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) headers.Authorization = 'Bearer ' + token;
+
+        try {
+            const res = await fetch(HASHTAG_GQL, {
+                method: 'POST',
+                headers: headers,
+                credentials: 'include',
+                body: JSON.stringify({
+                    query: query,
+                    variables: { communityId: communityId, startsWith: startsWith }
+                })
+            });
+            const json = await res.json();
+            return (json && json.data && json.data.listHashtags) || [];
+        } catch (e) {
+            console.warn('[TopMenu] listHashtags failed', e);
+            return [];
+        }
+    }
+
+    function openHashtagModal() {
+        const trigger = document.createElement('button');
+        trigger.className = 'ffb_hashtag_list';
+        trigger.style.display = 'none';
+        document.body.appendChild(trigger);
+        trigger.click();
+        trigger.remove();
+    }
+
     // ── Tippy Polling Loader ──────────────────────────────────
     function initHeaderTippys() {
-        // If tippy isn't loaded yet, wait 100ms and try again
         if (typeof window.tippy !== 'function') {
             setTimeout(initHeaderTippys, 100);
             return;
         }
 
-        // Attach tippy to all elements with data-tippy-content in the nav
         document.querySelectorAll('#modern-forum-nav [data-tippy-content]').forEach(el => {
-            if (el._tippy) return; // Prevent double initialization
-            
+            if (el._tippy) return;
+
             window.tippy(el, {
-                theme: 'emerald',      // Matches your custom tooltip theme
+                theme: 'emerald',
                 placement: 'bottom',
-                delay: [400, 0],       // Show after 400ms, hide instantly
+                delay: [400, 0],
                 animation: 'fade',
-                touch: false,          // Don't trigger on mobile taps
+                touch: false,
                 allowHTML: true,
-                appendTo: () => document.body // Prevents z-index clipping
+                appendTo: () => document.body
             });
         });
     }
@@ -118,11 +204,6 @@ const ForumTopMenuModule = (function () {
         return `https://images.weserv.nl/?url=${encodeURIComponent(finalUrl)}&output=webp&maxage=1y&q=85&w=${width}&h=${height}&fit=cover&a=attention&il`;
     }
 
-    // The user's own entry in the legacy menu. Desktop state: an <a> with
-    // href="...act=Profile&MID=…". Responsive state: the same <a> has NO href
-    // (it only wraps .avatar + .nick), so an href-based lookup finds nothing —
-    // which made the user's submenu fall through to the generic actions (the
-    // stray "O" button) and left the real user dropdown empty.
     function findUserAnchor(menuWrap) {
         const root = menuWrap || document.querySelector(CONFIG.LEGACY_MENU_SELECTOR);
         if (!root) return null;
@@ -165,16 +246,16 @@ const ForumTopMenuModule = (function () {
         return null;
     }
 
-function sanitizeGroupName(n) {
-    if (!n) return 'member';
-    return n.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-}
+    function sanitizeGroupName(n) {
+        if (!n) return 'member';
+        return n.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    }
 
-function getGroupClass(user) {
-    if (!user || !user.group || !user.group.name) return 'group-member';
-    if ((user.group.class || '').includes('founder')) return 'group-founder';
-    return 'group-' + sanitizeGroupName(user.group.name);
-}
+    function getGroupClass(user) {
+        if (!user || !user.group || !user.group.name) return 'group-member';
+        if ((user.group.class || '').includes('founder')) return 'group-founder';
+        return 'group-' + sanitizeGroupName(user.group.name);
+    }
 
     function generateAvatarHtml(user, username, userId, size) {
         const groupClass = getGroupClass(user);
@@ -191,8 +272,6 @@ function getGroupClass(user) {
     }
 
     // ─── Viewer / user lookups via the shared ForumApiCache ───
-    // Same endpoint string as boards.js / posts.js so one request serves all
-    // modules (3 min TTL, sessionStorage-backed, in-flight deduped).
     const API_TIMEOUT_MS = 3000;
 
     function userEndpoint(mid) {
@@ -205,7 +284,6 @@ function getGroupClass(user) {
         return user && user.id ? user : null;
     }
 
-    // Synchronous: returns the cached user or null. Never touches the network.
     function peekUserData(mid) {
         const cache = globalThis.ForumApiCache;
         if (!cache || mid == null) return null;
@@ -313,8 +391,6 @@ function getGroupClass(user) {
             if (nick) username = nick.textContent.trim();
             const img = link.querySelector('.avatar img');
             if (img) avatarSrc = img.getAttribute('data-original') || img.getAttribute('src') || '';
-            // Only trust the href when this really is the user's own entry
-            // (the last-resort MID= match can be a "My topics" style link).
             if (nick || img) profileUrl = link.getAttribute('href') || profileUrl;
         } else {
             const img = document.querySelector('.menuwrap .avatar img');
@@ -333,12 +409,10 @@ function getGroupClass(user) {
             if (!a) continue;
 
             const submenu = li.querySelector(':scope > ul');
-            
-            // ── FIX: ONLY DECLARE em ONCE ──
-            const em = a.querySelector('em'); 
+            const em = a.querySelector('em');
             let badge = null;
             let rawLabel = a.textContent.replace(/\s+/g, ' ').trim();
-            
+
             if (em && /^\d+$/.test(em.textContent.trim())) {
                 badge = em.textContent.trim();
                 rawLabel = rawLabel.replace(badge, '').trim();
@@ -383,11 +457,6 @@ function getGroupClass(user) {
     }
 
     // ─── Labels that never depend on the forum language ──────────────────
-    // The legacy menu text is translated (Italian, Spanish, Portuguese…). The
-    // icon lookup and the badge sync both key off the English label, so a
-    // translated entry fell through to the generic circle icon. These rules
-    // identify an entry by what it IS — its onclick, id, class, URL or what it
-    // contains — and return the English label.
     const MOD_CODE_LABELS = {
         '00': 'Close this topic', '05': 'Edit this Topic', '16': 'Pin / unpin topic',
         '18': 'Announcement', '02': 'Move this topic', '03': 'Delete this topic',
@@ -413,7 +482,6 @@ function getGroupClass(user) {
         if (/^n\d+$/.test(id)) return 'Notifications';
         if (isTopLevel && /^i\d+$/.test(id)) return 'Messenger';
 
-        // entries identified by what they contain
         const sub = li && li.querySelector ? li.querySelector(':scope > ul') : null;
         if (sub) {
             const links = Array.prototype.slice.call(sub.querySelectorAll('a'));
@@ -441,13 +509,11 @@ function getGroupClass(user) {
         if (structural) return structural;
         const lower = originalLabel.toLowerCase();
 
-        // 1. FIX: Top-level items that share URLs with their submenus
         if (isTopLevel) {
             if (href.includes('act=Msg&CODE=01')) return 'Messenger';
             if (href.includes('act=UserCP&CODE=26')) return 'Topics';
         }
 
-        // 2. Dictionary for submenus (Italian -> English)
         const itToEn = {
             'profilo': 'Profile', 'messaggi': 'Messenger', 'argomenti': 'Topics',
             'reazioni': 'Reactions', 'notifiche': 'Notifications', 'amministrazione': 'Administration',
@@ -474,7 +540,6 @@ function getGroupClass(user) {
             if (lower === it || lower.includes(it)) return en;
         }
 
-        // 3. URL Fallbacks
         if (href.includes('act=Profile')) return 'Profile';
         if (href.includes('act=Msg&CODE=04')) return 'Send New PM';
         if (href.includes('act=Msg&CODE=01')) return 'Go to Inbox';
@@ -541,12 +606,10 @@ function getGroupClass(user) {
             if (!a || a === userLink) continue;
 
             const submenu = li.querySelector(':scope > ul');
-            
-            // ── FIX: ONLY DECLARE em ONCE ──
             const em = a.querySelector('em');
             let badge = null;
             let rawLabel = a.textContent.replace(/\s+/g, ' ').trim();
-            
+
             if (em && /^\d+$/.test(em.textContent.trim())) {
                 badge = em.textContent.trim();
                 rawLabel = rawLabel.replace(badge, '').trim();
@@ -618,18 +681,16 @@ function getGroupClass(user) {
             }
             if (item.type === 'submenu') {
                 const det = h('details', { className: 'mfn-submenu' });
-                
-                // FIXED SYNTAX ERROR HERE
-                const summary = h('summary', { 
+                const summary = h('summary', {
                     className: 'mfn-submenu-summary',
-                    'data-menu-label': item.label 
+                    'data-menu-label': item.label
                 });
-                
-                summary.innerHTML = 
+
+                summary.innerHTML =
                     '<span class="mfn-submenu-left">' + icon(item.icon) + ' ' + escapeHtml(item.label) + '</span>' +
                     (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '') +
                     '<i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>';
-                
+
                 det.appendChild(summary);
                 const body = h('div', { className: 'mfn-submenu-body' });
                 body.appendChild(buildDropdownBody(item.items));
@@ -637,8 +698,6 @@ function getGroupClass(user) {
                 frag.appendChild(det);
                 return;
             }
-            // Actions with no real destination (javascript: / empty / "#") are buttons:
-            // an <a> without a crawlable href is flagged and is the wrong semantics.
             const isAction = !item.href || item.href === '#' || /^javascript:/i.test(item.href);
             const a = h(isAction ? 'button' : 'a', {
                 type: isAction ? 'button' : undefined,
@@ -647,7 +706,6 @@ function getGroupClass(user) {
                 role: item.role || undefined, tabindex: item.tabindex || undefined
             });
             if (item.dataToggle) a.setAttribute('data-toggle', item.dataToggle);
-            // ── LEGACY BRIDGE ──
             if (item.dataToggle) {
                 a.setAttribute('data-legacy-selector', `.menuwrap [data-toggle="${item.dataToggle}"]`);
             } else if (item.className && item.className.includes('sn-open-modal')) {
@@ -655,7 +713,6 @@ function getGroupClass(user) {
             } else if (item.label === 'Posts reported' || (item.liClass && item.liClass.includes('report_menu'))) {
                 a.setAttribute('data-legacy-selector', '.menuwrap .report_menu a');
             }
-            // ───────────────────
             a.innerHTML =
                 '<span class="mfn-dd-link-left">' + icon(item.icon) + ' ' + escapeHtml(item.label) + '</span>' +
                 (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '');
@@ -668,13 +725,13 @@ function getGroupClass(user) {
         if (item.type === 'submenu') {
             const wrap = h('div', { className: 'mfn-dropdown' });
             const trigger = h('button', {
-                type: 'button', 
+                type: 'button',
                 className: 'mfn-action mfn-action--has-menu',
-                'aria-haspopup': 'true', 
+                'aria-haspopup': 'true',
                 'aria-expanded': 'false',
                 'aria-label': item.label,
-                'data-menu-label': item.label, 
-                'data-tippy-content': item.label, // <── CHANGED
+                'data-menu-label': item.label,
+                'data-tippy-content': item.label,
                 innerHTML: icon(item.icon) + '<span class="mfn-action-label">' + escapeHtml(item.label) + '</span>' +
                     (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '') +
                     '<i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>'
@@ -693,27 +750,24 @@ function getGroupClass(user) {
             role: item.role || undefined, tabindex: item.tabindex || undefined,
             href: tag === 'a' ? (item.href || '#') : undefined,
             onclick: item.onclick || undefined, 'data-toggle': item.dataToggle || undefined,
-            'data-menu-label': item.label, // <── ADD THIS LINE
+            'data-menu-label': item.label,
             'aria-label': item.label,
             'data-tippy-content': item.label,
             innerHTML: icon(item.icon) + '<span class="mfn-action-label">' + escapeHtml(item.label) + '</span>' +
                 (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '')
         };
-        // ── LEGACY BRIDGE ──
         if (item.id && item.id.startsWith('n')) {
             attrs['data-legacy-selector'] = '#' + item.id;
         } else if (item.label === 'Notifications') {
             attrs['data-legacy-selector'] = '.menuwrap a[id^="n"]';
         } else if (item.dataToggle) {
-            // Covers Reactions (data-toggle="emoji-notice-modal") and others
             attrs['data-legacy-selector'] = `.menuwrap [data-toggle="${item.dataToggle}"]`;
         } else if (item.liClass && item.liClass.includes('st-emoji-notice')) {
             attrs['data-legacy-selector'] = '.menuwrap .st-emoji-notice a';
         }
-        // ───────────────────
         return h(tag, attrs);
     }
-   
+
     function buildUserDropdown(user, items, apiUser) {
         const wrap = h('div', { className: 'mfn-dropdown mfn-user-dropdown' });
         const avatarHtml = generateAvatarHtml(apiUser, user.username, user.mid, 32);
@@ -732,7 +786,7 @@ function getGroupClass(user) {
                 '<a class="mfn-user-panel-name" href="' + escapeHtml(user.profileUrl) + '">' + escapeHtml(user.username) + '</a>' +
                 '<span class="mfn-user-panel-sub">Signed in</span>' +
             '</div>';
-            
+
         panel.appendChild(head);
         panel.appendChild(h('hr', { className: 'mfn-sep' }));
         panel.appendChild(buildDropdownBody(items));
@@ -758,7 +812,7 @@ function getGroupClass(user) {
             if (puppet) {
                 puppet.querySelector('input[name="UserName"]').value = u;
                 puppet.querySelector('input[name="PassWord"]').value = p;
-                puppet.querySelector('input[name="UserSafe"]').value = '1'; 
+                puppet.querySelector('input[name="UserSafe"]').value = '1';
                 puppet.querySelector('input[type="submit"]').click();
             } else {
                 window.location.href = CONFIG.LOGIN_URL;
@@ -773,11 +827,11 @@ function getGroupClass(user) {
             const socialWrap = h('div', { className: 'mfn-dropdown' });
             const socialTrigger = h('button', {
                 type: 'button', className: 'mfn-action mfn-action--ghost mfn-social-trigger',
-                'aria-haspopup': 'true', 'aria-expanded': 'false', 
-                'data-tippy-content': 'Alternative login methods', // <── CHANGED
+                'aria-haspopup': 'true', 'aria-expanded': 'false',
+                'data-tippy-content': 'Alternative login methods',
                 innerHTML: icon('fa-fingerprint') + '<span class="mfn-action-label">Social</span>'
             });
-            
+
             const socialPanel = h('div', { className: 'mfn-dropdown-panel mfn-social-panel' });
             const socialRow = h('div', { className: 'mfn-social-row' });
             guest.socials.forEach(s => {
@@ -825,16 +879,17 @@ function getGroupClass(user) {
         if (data.loggedIn) {
             const searchWrap = h('div', { className: 'mfn-search-wrap' });
             const scopeWrap = h('div', { className: 'mfn-dropdown mfn-scope-dropdown' });
-            
+
             const scopeTrigger = h('button', { type: 'button', className: 'mfn-scope-trigger', 'aria-haspopup': 'true', 'aria-expanded': 'false' });
             scopeTrigger.innerHTML = '<span class="mfn-scope-label"><i class="fa-regular fa-folder" aria-hidden="true"></i> Forum</span><i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>';
 
             const scopePanel = h('div', { className: 'mfn-dropdown-panel mfn-scope-panel' });
-            
+
             const scopeOptions = [
-                { value: 'forum', label: 'Forum', icon: 'fa-regular fa-folder' },
-                { value: 'user', label: 'Users', icon: 'fa-regular fa-user' },
-                { value: 'section', label: 'Sections', icon: 'fa-regular fa-layer-group' }
+                { value: 'forum',   label: 'Forum',    icon: 'fa-regular fa-folder' },
+                { value: 'user',    label: 'Users',    icon: 'fa-regular fa-user' },
+                { value: 'section', label: 'Sections', icon: 'fa-regular fa-layer-group' },
+                { value: 'hashtag', label: 'Hashtags', icon: 'fa-regular fa-hashtag' }
             ];
 
             scopeOptions.forEach(opt => {
@@ -847,15 +902,14 @@ function getGroupClass(user) {
             scopeWrap.appendChild(scopePanel);
             searchWrap.appendChild(scopeWrap);
 
-            // ── FIXED FORM SETUP ──
             const form = h('form', {
                 className: 'mfn-search',
-                action: window.location.origin + '/', // Always submit to current domain
+                action: window.location.origin + '/',
                 method: 'post',
                 role: 'search'
             });
-            searchForm = form; 
-            
+            searchForm = form;
+
             form.innerHTML =
                 '<label class="mfn-search-label" for="mfn-search-input">Search</label>' +
                 '<i class="fa-regular fa-magnifying-glass mfn-search-icon" aria-hidden="true"></i>' +
@@ -864,7 +918,7 @@ function getGroupClass(user) {
                 '<input type="hidden" name="act" value="Search">' +
                 '<input type="hidden" name="CODE" value="01">' +
                 (data.sToken ? `<input type="hidden" name="s" value="${escapeHtml(data.sToken)}">` : '');
-                
+
             searchWrap.appendChild(form);
 
             const autocompletePanel = h('div', { className: 'mfn-search-autocomplete' });
@@ -878,12 +932,15 @@ function getGroupClass(user) {
 
             const searchInput = form.querySelector('#mfn-search-input');
 
-            // Prevent native form submit when filtering sections
+            // Prevent native form submit for non-forum scopes that handle themselves
             form.addEventListener('submit', (e) => {
                 if (currentScope === 'section') {
                     e.preventDefault();
                     const first = autocompletePanel.querySelector('.mfn-ac-item');
                     if (first) first.click();
+                } else if (currentScope === 'hashtag') {
+                    e.preventDefault();
+                    openHashtagModal();
                 }
             });
 
@@ -893,12 +950,48 @@ function getGroupClass(user) {
             }
 
             function renderAutocomplete() {
-                if (!acResults.length && currentScope !== 'section') {
+                if (!acResults.length && currentScope !== 'section' && currentScope !== 'hashtag') {
                     closeAutocomplete();
                     return;
                 }
                 autocompletePanel.innerHTML = '';
                 acFocusIndex = -1;
+
+                if (currentScope === 'hashtag') {
+                    acResults.forEach((tag, i) => {
+                        const item = h('button', {
+                            type: 'button',
+                            className: 'mfn-ac-item',
+                            'data-index': String(i)
+                        });
+                        item.innerHTML =
+                            '<span class="mfn-ac-icon"><i class="fa-regular fa-hashtag" aria-hidden="true"></i></span>' +
+                            '<span class="mfn-ac-name">' + escapeHtml(tag.entity) + '</span>' +
+                            '<span class="mfn-ac-meta">' + (tag.count || 0) + '</span>';
+                        item.addEventListener('click', () => {
+                            searchInput.value = tag.entity;
+                            closeAutocomplete();
+                            openHashtagModal();
+                        });
+                        autocompletePanel.appendChild(item);
+                    });
+
+                    const browse = h('button', {
+                        type: 'button',
+                        className: 'mfn-ac-item mfn-ac-browse-all'
+                    });
+                    browse.innerHTML =
+                        '<span class="mfn-ac-icon"><i class="fa-regular fa-list" aria-hidden="true"></i></span>' +
+                        '<span class="mfn-ac-name">Browse all hashtags…</span>';
+                    browse.addEventListener('click', () => {
+                        closeAutocomplete();
+                        openHashtagModal();
+                    });
+                    autocompletePanel.appendChild(browse);
+
+                    autocompletePanel.classList.add('is-active');
+                    return;
+                }
 
                 if (currentScope === 'section') {
                     cachedSections.filter(s => s.name.toLowerCase().includes(searchInput.value.trim().toLowerCase())).forEach((sec, i) => {
@@ -921,9 +1014,9 @@ function getGroupClass(user) {
                                 <i class="fa-regular fa-list" aria-hidden="true"></i>
                             </button>
                         `;
-                        
+
                         item.querySelector('.mfn-ac-name').addEventListener('click', () => { window.location.href = profileUrl; });
-                        
+
                         item.querySelector('.mfn-ac-topics-btn').addEventListener('click', async (e) => {
                             e.preventDefault(); e.stopPropagation();
                             autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading topics...</div>';
@@ -969,9 +1062,24 @@ function getGroupClass(user) {
                 const query = e.target.value.trim();
                 clearTimeout(searchTimeout);
                 if (searchAbort) searchAbort.abort();
-                
+
                 if (currentScope === 'section') {
-                    renderAutocomplete(); 
+                    renderAutocomplete();
+                    if (autocompletePanel.children.length) autocompletePanel.classList.add('is-active');
+                    else closeAutocomplete();
+                    return;
+                }
+
+                if (currentScope === 'hashtag') {
+                    if (query.length < 1) {
+                        acResults = [];
+                        renderAutocomplete();
+                        return;
+                    }
+                    searchTimeout = setTimeout(async () => {
+                        acResults = await listHashtags(query);
+                        renderAutocomplete();
+                    }, 280);
                     return;
                 }
 
@@ -1014,12 +1122,12 @@ function getGroupClass(user) {
             scopePanel.addEventListener('click', async (e) => {
                 const btn = e.target.closest('.mfn-scope-option');
                 if (!btn) return;
-                
+
                 e.preventDefault();
                 const scope = btn.dataset.value;
                 const label = btn.textContent.trim();
                 const iconHTML = btn.querySelector('i') ? btn.querySelector('i').outerHTML : '';
-                
+
                 scopeTrigger.querySelector('.mfn-scope-label').innerHTML = iconHTML + ' ' + label;
                 scopeWrap.classList.remove(CONFIG.OPEN_CLASS);
                 scopeTrigger.setAttribute('aria-expanded', 'false');
@@ -1028,7 +1136,6 @@ function getGroupClass(user) {
                 searchInput.value = '';
                 closeAutocomplete();
 
-                // Reset hidden inputs
                 form.querySelectorAll('input[type="hidden"]').forEach(el => el.remove());
 
                 if (scope === 'forum') {
@@ -1048,7 +1155,7 @@ function getGroupClass(user) {
                     form.method = 'get';
                     searchInput.name = 'dummy';
                     searchInput.placeholder = 'Filter sections...';
-                    
+
                     if (!cachedSections) {
                         searchInput.placeholder = 'Loading sections...';
                         try {
@@ -1059,13 +1166,18 @@ function getGroupClass(user) {
                         } catch (err) { cachedSections = []; }
                     }
                     searchInput.placeholder = 'Filter sections...';
+                } else if (scope === 'hashtag') {
+                    form.action = 'javascript:void(0)';
+                    form.method = 'get';
+                    searchInput.name = 'dummy';
+                    searchInput.placeholder = 'Search hashtags…  (e.g. adventure)';
                 }
-                
+
                 searchInput.focus();
             });
 
             inner.appendChild(searchWrap);
-            
+
         } else {
             inner.appendChild(buildGuestLoginBar(data.guest));
         }
@@ -1080,8 +1192,7 @@ function getGroupClass(user) {
 
         if (data.loggedIn) {
             data.actions.forEach(item => actions.appendChild(buildTopAction(item)));
-            actions.appendChild(buildUserDropdown(data.user, data.userDropdown, data.apiUser)); 
-            // Mobile: everything above except theme/search collapses into this.
+            actions.appendChild(buildUserDropdown(data.user, data.userDropdown, data.apiUser));
             actions.appendChild(h('button', {
                 type: 'button', className: 'mfn-action mfn-menu-toggle',
                 'aria-label': 'Open menu', 'aria-expanded': 'false', 'aria-controls': 'mfn-drawer',
@@ -1187,7 +1298,6 @@ function getGroupClass(user) {
             clearTimeout(closeTimer);
             drawerEl.hidden = false;
             scrimEl.hidden = false;
-            // next frame so the slide-in transition runs
             requestAnimationFrame(() => {
                 drawerEl.classList.add('is-open');
                 scrimEl.classList.add('is-open');
@@ -1218,7 +1328,6 @@ function getGroupClass(user) {
         drawerEl.addEventListener('click', (e) => {
             if (e.target.closest('.mfn-drawer-close')) { closeDrawer(); return; }
 
-            // Same legacy click bridge the desktop dropdowns use
             const bridge = e.target.closest('[data-legacy-selector]');
             if (bridge) {
                 e.preventDefault();
@@ -1230,8 +1339,6 @@ function getGroupClass(user) {
                 return;
             }
 
-            // Any real navigation / action link closes the drawer; <summary>
-            // accordions stay open-able.
             const link = e.target.closest('a');
             if (link && !link.closest('summary')) closeDrawer(false);
         });
@@ -1247,7 +1354,6 @@ function getGroupClass(user) {
             else if (!e.shiftKey && document.activeElement === lastEl) { e.preventDefault(); firstEl.focus(); }
         });
 
-        // Rotating / resizing to desktop width: don't leave the page scroll-locked.
         if (mq) {
             const onChange = (ev) => { if (!ev.matches) closeDrawer(false); };
             if (mq.addEventListener) mq.addEventListener('change', onChange);
@@ -1256,11 +1362,6 @@ function getGroupClass(user) {
     }
 
     // ─── Legacy links that Lighthouse reports as "not crawlable" ───────────
-    // The legacy menu, the hidden legacy posts and the moderation list are full of
-    // <a href="javascript:void(0)" onclick="…"> and <a onclick="…"> with no href.
-    // They only exist so our modern UI can click them, so give them a harmless
-    // "#" href and cancel the navigation in the capture phase (inline onclick /
-    // jQuery handlers still run). Only anchors touched here are cancelled.
     function sanitizeLegacyAnchors(root) {
         (root || document).querySelectorAll('a').forEach(function (a) {
             if (a.hasAttribute('data-ff-neutral')) return;
@@ -1268,7 +1369,6 @@ function getGroupClass(user) {
             const href = a.getAttribute('href');
             const noHref = href === null;
             if (!noHref && !/^javascript:/i.test(href)) return;
-            // plain named anchors (id / name only) are not links
             if (noHref && !a.hasAttribute('onclick') && !a.hasAttribute('target') &&
                 !a.textContent.trim() && !a.querySelector('img, i, span')) return;
             a.setAttribute('href', '#');
@@ -1284,7 +1384,6 @@ function getGroupClass(user) {
         const run = function () { sanitizeLegacyAnchors(document); };
         if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 2500 });
         else setTimeout(run, 1500);
-        // the legacy scroll-to-top arrow has no text at all
         const up = document.getElementById('f_up');
         if (up && !up.getAttribute('aria-label')) up.setAttribute('aria-label', 'Back to top');
     }
@@ -1326,23 +1425,21 @@ function getGroupClass(user) {
 
     function attachEventDelegation() {
         navEl.addEventListener('click', (e) => {
-            // ── LEGACY CLICK BRIDGE ──
             const bridge = e.target.closest('[data-legacy-selector]');
             if (bridge) {
                 e.preventDefault();
                 e.stopPropagation();
-                closeAllDropdowns(); // Close our modern dropdown
-                
+                closeAllDropdowns();
+
                 const legacySelector = bridge.getAttribute('data-legacy-selector');
                 const legacyEl = document.querySelector(legacySelector);
                 if (legacyEl) {
-                    legacyEl.click(); // Trigger the original forum script
+                    legacyEl.click();
                 } else {
                     console.warn('[TopMenu] Legacy target not found:', legacySelector);
                 }
                 return;
             }
-            // ─────────────────────────
 
             const trigger = e.target.closest('.mfn-user-trigger, .mfn-action--has-menu, .mfn-action--primary, .mfn-scope-trigger, .mfn-social-trigger');
             if (trigger && navEl.contains(trigger)) {
@@ -1391,10 +1488,7 @@ function getGroupClass(user) {
 
         const loggedIn = isLoggedIn();
         const user = loggedIn ? extractUser() : null;
-        
-        // Never block the header on the network: use the cached profile if
-        // there is one, otherwise render from the legacy menu data and
-        // upgrade avatar / group colour in place when the API answers.
+
         let apiUser = null;
         let apiUserPending = null;
         if (user && user.mid) {
@@ -1408,18 +1502,14 @@ function getGroupClass(user) {
         }
 
         const userLink = findUserAnchor(menuWrap);
-        
-        // ── EXTRACT THE SECURITY TOKEN ──
-        // ForumFree puts this token in the legacy menu to prevent CSRF attacks.
-        // We need it to make the native search work.
         const sToken = menuWrap.querySelector('input[name="s"]')?.value || '';
-        
+
         const data = {
-            loggedIn, 
-            search: extractSearch(menuWrap), 
-            user, 
+            loggedIn,
+            search: extractSearch(menuWrap),
+            user,
             apiUser,
-            sToken, // Pass it to buildNav
+            sToken,
             userDropdown: loggedIn && userLink && userLink.nextElementSibling ? extractItems(userLink.nextElementSibling) : [],
             actions: loggedIn ? extractTopActions(menuWrap, userLink) : [],
             guest: !loggedIn ? extractGuest(menuWrap) : null
@@ -1465,8 +1555,7 @@ function getGroupClass(user) {
             });
         }
 
-        // ── FIX: Start polling for Tippy ──
-        initHeaderTippys(); 
+        initHeaderTippys();
         attachEventDelegation();
         window.addEventListener('scroll', requestScroll, { passive: true });
 
@@ -1475,12 +1564,11 @@ function getGroupClass(user) {
                 let rawLabel = a.textContent.replace(/\s+/g, ' ').trim();
                 const em = a.querySelector('em');
                 let badge = null;
-                
+
                 if (em && /^\d+$/.test(em.textContent.trim())) {
                     badge = em.textContent.trim();
                     rawLabel = rawLabel.replace(badge, '').trim();
                 } else {
-                    // Check for trailing numbers (Reactions plugin)
                     const match = rawLabel.match(/\s+(\d+)$/);
                     if (match) {
                         badge = match[1];
@@ -1491,22 +1579,21 @@ function getGroupClass(user) {
                 const href = a.getAttribute('href') || '';
                 const label = getEnglishLabel(rawLabel, href, true, a);
                 const modernEl = navEl.querySelector(`.mfn-action[data-menu-label="${label}"]`);
-                
+
                 if (modernEl) {
                     let badgeEl = modernEl.querySelector('.mfn-badge');
                     if (badge) {
-                        if (!badgeEl) { 
-                            badgeEl = document.createElement('span'); 
-                            badgeEl.className = 'mfn-badge'; 
-                            modernEl.appendChild(badgeEl); 
+                        if (!badgeEl) {
+                            badgeEl = document.createElement('span');
+                            badgeEl.className = 'mfn-badge';
+                            modernEl.appendChild(badgeEl);
                         }
                         badgeEl.textContent = badge;
-                    } else if (badgeEl) { 
-                        badgeEl.remove(); 
+                    } else if (badgeEl) {
+                        badgeEl.remove();
                     }
                 }
 
-                // Same badge in the mobile drawer (top-level link or accordion summary)
                 const drawerEls = drawerEl ? drawerEl.querySelectorAll(
                     `.mfn-dr-link[data-menu-label="${label}"], .mfn-submenu-summary[data-menu-label="${label}"]`) : [];
                 drawerEls.forEach(dEl => {
@@ -1525,7 +1612,6 @@ function getGroupClass(user) {
                 });
             });
 
-            // Dot on the hamburger when any top-level action has a badge
             const dotHost = navEl.querySelector('.mfn-menu-toggle');
             if (dotHost) {
                 dotHost.classList.toggle('has-badge', !!navEl.querySelector('.mfn-actions > .mfn-action .mfn-badge, .mfn-actions > .mfn-dropdown > .mfn-action .mfn-badge'));
@@ -1556,19 +1642,17 @@ function getGroupClass(user) {
             });
         }
 
-        // ── 1. Initial Badge Sync ──
         syncBadges();
 
-        // ── 2. Submenu Rebuilder (Fixes late plugin injections) ──
         function rebuildSubmenus() {
             menuWrap.querySelectorAll('.submenu').forEach(legacySub => {
                 const legacyLink = legacySub.querySelector(':scope > a');
                 if (!legacyLink) return;
-                
+
                 let rawLabel = legacyLink.textContent.replace(/\s+/g, ' ').trim();
                 const em = legacyLink.querySelector('em');
                 if (em) rawLabel = rawLabel.replace(em.textContent.trim(), '').trim();
-                
+
                 const label = getEnglishLabel(rawLabel, legacyLink.getAttribute('href') || '', false, legacyLink);
                 const legacyUl = legacySub.querySelector(':scope > ul');
                 if (!legacyUl) return;
@@ -1585,12 +1669,10 @@ function getGroupClass(user) {
             });
         }
 
-        // ── 3. The Observer ──
         const badgeObserver = new MutationObserver((mutations) => {
             let needsRebuild = false;
-            
+
             for (const m of mutations) {
-                // Check if a plugin just injected a new <li> into the legacy menu
                 if (m.type === 'childList' && m.addedNodes.length > 0) {
                     const addedLi = Array.from(m.addedNodes).find(n => n.nodeType === 1 && n.tagName === 'LI');
                     if (addedLi && m.target.tagName === 'UL') {
@@ -1604,7 +1686,7 @@ function getGroupClass(user) {
             clearTimeout(badgeObserver._timer);
             badgeObserver._timer = setTimeout(syncBadges, 100);
         });
-        
+
         badgeObserver.observe(menuWrap, { childList: true, subtree: true, characterData: true });
 
         console.log('[TopMenu] Modern nav built (' + (loggedIn ? 'member' : 'guest') + ')');
@@ -1618,3 +1700,4 @@ function getGroupClass(user) {
 
     return { init };
 })();
+```[cite: 5, 6]
