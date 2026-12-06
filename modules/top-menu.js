@@ -1,49 +1,77 @@
-/**
- * top-menu.js
- * Builds a clean, accessible modern navigation bar from ForumFree / ForumCommunity
- * legacy #menu structures, with desktop dropdowns, mobile drawer, search scope
- * selector, badge syncing, and separator normalization.
- */
-(function () {
-    'use strict';
+/* =============================================
+   Forum Top Menu Modernizer
+   Emerald Theme — modern sticky top nav
+   ============================================= */
+'use strict';
 
-    const ROOT_ID = 'mfn-top-menu';
-    const DRAWER_ID = 'mfn-mobile-drawer';
-    const BACKDROP_ID = 'mfn-drawer-backdrop';
-    const HIDE_STYLE_ID = 'mfn-hide-legacy-menu';
-    const MOBILE_BREAKPOINT = 1024;
-    const USER_NAME_BREAKPOINT = 860;
+const ForumTopMenuModule = (function () {
+    console.log('🧭 ForumTopMenuModule loaded');
 
-    let initScheduled = false;
-    let listenersBound = false;
-    let lastSnapshot = null;
+    const CONFIG = Object.freeze({
+        LEGACY_MENU_SELECTOR: '.menuwrap',
+        NAV_ID: 'modern-forum-nav',
+        HIDDEN_CLASS: 'mfn--hidden',
+        SCROLLED_CLASS: 'mfn--scrolled',
+        OPEN_CLASS: 'mfn--open',
+        SCROLL_THRESHOLD: 80,       // px before hide-on-scroll kicks in
+        SCROLL_DELTA: 8,            // px of movement to flip state
+        SITE_FILTER: 'patestt.forumcommunity.net',
+        LOGIN_URL: 'https://accounts.forumcommunity.net/?act=Login&cid=660892',
+        REGISTER_URL: 'https://accounts.forumcommunity.net/?act=Reg&cid=660892',
+        DATE_SELECTOR: '.mfn-ac-date',
+        HASHTAG_SELECTORS: '.mfn-ac-hashtag, .mfn-ac-hashtags a, .topic-tag, mark.ht-entity',
+        TICK_INTERVAL_MS: 60 * 1000
+    });
 
-    /* -------------------------------------------------------------------------
-     * 1. Exclusion & Normalization Helpers
-     * ---------------------------------------------------------------------- */
+    const LOGO_SVG =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 227 60.08" aria-hidden="true" focusable="false">' +
+        '<path fill="currentColor" d="M9.39 41.3V60.08H0V0H16.9A19.93 19.93 0 0 1 31.51 6a19.82 19.82 0 0 1 6 14.61 19.88 19.88 0 0 1-6 14.6 19.9 19.9 0 0 1-14.6 6ZM16.9 9.39H9.39V31.91H16.9a10.86 10.86 0 0 0 8-3.3 10.83 10.83 0 0 0 3.3-8 10.84 10.84 0 0 0-3.3-8 10.86 10.86 0 0 0-8-3.3ZM57 60.07H47.68V0H85.24V9.39H57V22.53H70.36v9.38H57V50.69H85.38v9.39H57ZM112.56 0a19.9 19.9 0 0 1 14.61 6 19.9 19.9 0 0 1 6 14.61 20.5 20.5 0 0 1-2.52 9.28 20.33 20.33 0 0 1-6 7.47 19.71 19.71 0 0 1 4.73 7 20.54 20.54 0 0 1 1.94 8.22v7.51H122V52.56A11.29 11.29 0 0 0 110.68 41.3h-5.63V60.08H95.67V0Zm-7.51 31.91h7.51a10.83 10.83 0 0 0 8-3.3 10.87 10.87 0 0 0 3.31-8 10.89 10.89 0 0 0-3.31-8 10.83 10.83 0 0 0-8-3.3h-7.51Zm60 28.16h-9.31l-7.06-30L141.62 0h9.61l1.13 4.66 1.13 4.73 3.45 14.79L160.39 39l3.46-14.79L167.3 9.39l1.13-4.73L169.56 0h9.61l-7.06 30-7.06 30Zm33.57 0H189.3V0h37.56V9.39H198.62V22.53H212v9.38H198.62V50.69H227v9.39H198.62Z"/>' +
+        '</svg>';
 
-    function normalizeText(str) {
-        return String(str || '')
-            .replace(/\s+/g, ' ')
-            .trim();
+    let navEl = null;
+    let lastY = 0;
+    let ticking = false;
+    let openDropdownTrigger = null;
+    let cachedSections = null; // Cache for the Sections API
+    let drawerEl = null;       // mobile off-canvas menu
+    let scrimEl = null;
+    let relativeTimeTicker = null;
+    let formatObserver = null;
+    let scheduledFormatFrame = null;
+    const MOBILE_MQ = '(max-width: 900px)'; // keep in sync with top-menu-mobile.css
+
+    // ─── Helpers ──────────────────────────────────────────────
+    const escapeHtml = (str) => {
+        if (str == null) return '';
+        return String(str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+    };
+
+    function h(tag, attrs, children) {
+        const node = document.createElement(tag);
+        if (attrs) {
+            for (const k in attrs) {
+                const v = attrs[k];
+                if (v == null || v === false) continue;
+                if (k === 'className') node.className = v;
+                else if (k === 'textContent') node.textContent = v;
+                else if (k === 'innerHTML') node.innerHTML = v;
+                else if (v === true) node.setAttribute(k, '');
+                else node.setAttribute(k, v);
+            }
+        }
+        (Array.isArray(children) ? children : [children]).forEach(c => {
+            if (c == null) return;
+            node.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+        });
+        return node;
     }
 
-    function escapeHtml(str) {
-        return String(str || '')
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-    }
-
-    function escapeAttr(str) {
-        return escapeHtml(str).replace(/`/g, '&#96;');
+    function icon(name, style) {
+        return '<i class="fa-' + (style || 'regular') + ' ' + name + '" aria-hidden="true"></i>';
     }
 
     /**
-     * Checks whether a legacy menu link should be removed from the modern menu.
-     * Targets:
+     * Excludes:
      *  - Edit Folders (act=Msg&CODE=07)
      *  - Archive Messages (act=Msg&CODE=14)
      *  - Notepad (act=UserCP&CODE=00)
@@ -69,1089 +97,2108 @@
         return false;
     }
 
-    /**
-     * Collapses leading, trailing, and duplicate consecutive separator items
-     * so removing items never leaves awkward dividers.
-     */
     function cleanSeparators(items) {
         if (!Array.isArray(items) || items.length === 0) return [];
-        const result = [];
-
-        for (let i = 0; i < items.length; i++) {
-            const item = items[i];
+        const out = [];
+        for (const item of items) {
             if (!item) continue;
-
             if (item.type === 'separator') {
-                if (result.length === 0) continue;
-                if (result[result.length - 1].type === 'separator') continue;
-                result.push(item);
+                if (out.length === 0 || out[out.length - 1].type === 'separator') continue;
+                out.push(item);
             } else {
-                result.push(item);
+                out.push(item);
+            }
+        }
+        while (out.length > 0 && out[out.length - 1].type === 'separator') {
+            out.pop();
+        }
+        return out;
+    }
+
+    // ── Friendly Relative Dates & Hashtag Space Formatting ──
+    function getRelativeTimeString(date) {
+        if (!date || isNaN(date.getTime())) return '';
+        const now = new Date();
+        const diff = date - now;
+        const absDiff = Math.abs(diff) / 1000;
+        const lang = document.documentElement.lang || 'en';
+        const rtf = new Intl.RelativeTimeFormat(lang, { numeric: 'auto' });
+
+        if (absDiff < 60)       return rtf.format(Math.trunc(diff / 1000), 'second');
+        if (absDiff < 3600)     return rtf.format(Math.trunc(diff / 60000), 'minute');
+        if (absDiff < 86400)    return rtf.format(Math.trunc(diff / 3600000), 'hour');
+        if (absDiff < 2592000)  return rtf.format(Math.trunc(diff / 86400000), 'day');
+        if (absDiff < 31536000) return rtf.format(Math.trunc(diff / 2592000000), 'month');
+        return rtf.format(Math.trunc(diff / 31536000000), 'year');
+    }
+
+    function parseIsoOrDate(raw) {
+        if (!raw) return null;
+        const cleaned = String(raw).trim().replace(/^\[|\]$/g, '');
+        if (!cleaned) return null;
+        const parsed = new Date(cleaned);
+        return isNaN(parsed.getTime()) ? null : parsed;
+    }
+
+    function formatDateElement(el) {
+        if (!el || !(el instanceof Element)) return;
+
+        let isoSource = el.getAttribute('data-iso-date');
+        if (!isoSource) {
+            const rawText = (el.textContent || '').trim();
+            const parsedFromText = parseIsoOrDate(rawText);
+            if (!parsedFromText) return;
+            isoSource = parsedFromText.toISOString();
+            el.setAttribute('data-iso-date', isoSource);
+            el.setAttribute('datetime', isoSource);
+            if (!el.hasAttribute('title')) {
+                el.setAttribute('title', parsedFromText.toLocaleString(undefined, {
+                    weekday: 'long',
+                    year: 'numeric',
+                    month: 'long',
+                    day: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit'
+                }));
             }
         }
 
-        while (result.length > 0 && result[result.length - 1].type === 'separator') {
-            result.pop();
-        }
+        const dateObj = new Date(isoSource);
+        if (isNaN(dateObj.getTime())) return;
 
-        return result;
+        const friendlyText = getRelativeTimeString(dateObj);
+        if (friendlyText && el.textContent !== friendlyText) {
+            el.textContent = friendlyText;
+        }
+        el.classList.add('mfn-ac-date--updated');
     }
 
-    /**
-     * Translates / standardizes known legacy forum labels into clean English.
-     */
-    function getEnglishLabel(rawLabel, href, isTopLevel, anchorEl) {
-        const clean = normalizeText(rawLabel);
-        const u = String(href || '');
-
-        const exactMap = {
-            'Home': 'Home',
-            'Forum': 'Forum',
-            'Portale': 'Portal',
-            'Portal': 'Portal',
-            'Blog': 'Blog',
-            'Wiki': 'Wiki',
-            'Chat': 'Chat',
-            'Aiuto': 'Help',
-            'Help': 'Help',
-            'FAQ': 'FAQ',
-            'Cerca': 'Search',
-            'Search': 'Search',
-            'Utenti': 'Members',
-            'Members': 'Members',
-            'Iscritti': 'Members',
-            'Staff': 'Staff',
-            'Gruppi': 'Groups',
-            'Groups': 'Groups',
-            'Calendario': 'Calendar',
-            'Calendar': 'Calendar',
-            'Messaggi': 'Messages',
-            'Messages': 'Messages',
-            'PM': 'Messages',
-            'Nuovo messaggio': 'New Message',
-            'Invia messaggio': 'New Message',
-            'Cartelle': 'Folders',
-            'Modifica cartelle': 'Edit Folders',
-            'Edit Folders': 'Edit Folders',
-            'Archivia messaggi': 'Archive Messages',
-            'Archive Messages': 'Archive Messages',
-            'Blocco note': 'Notepad',
-            'Notepad': 'Notepad',
-            'Invia newsletter': 'Send newsletter',
-            'Send newsletter': 'Send newsletter',
-            'Notifiche': 'Notifications',
-            'Notifications': 'Notifications',
-            'Notifiche dagli script': 'Notifications from scripts',
-            'Notifications from scripts': 'Notifications from scripts',
-            'Profilo': 'Profile',
-            'Profile': 'Profile',
-            'Il mio profilo': 'My Profile',
-            'My Profile': 'My Profile',
-            'Pannello di controllo': 'Control Panel',
-            'Control Panel': 'Control Panel',
-            'User CP': 'Control Panel',
-            'Opzioni': 'Settings',
-            'Settings': 'Settings',
-            'Amministrazione': 'Admin CP',
-            'Admin CP': 'Admin CP',
-            'Admin': 'Admin CP',
-            'Moderazione': 'Mod CP',
-            'Mod CP': 'Mod CP',
-            'Esci': 'Log Out',
-            'Log Out': 'Log Out',
-            'Logout': 'Log Out',
-            'Entra': 'Log In',
-            'Log In': 'Log In',
-            'Login': 'Log In',
-            'Registrati': 'Register',
-            'Register': 'Register',
-            'Segna forum come letti': 'Mark All Read',
-            'Mark All Read': 'Mark All Read',
-            'Nuovi messaggi': 'New Posts',
-            'New Posts': 'New Posts',
-            'Argomenti attivi': 'Active Topics',
-            'Active Topics': 'Active Topics',
-            'Oggi': "Today's Posts",
-            "Today's Posts": "Today's Posts"
-        };
-
-        if (exactMap[clean]) {
-            return exactMap[clean];
+    function formatAllDates(root) {
+        const scope = root && root.querySelectorAll ? root : document;
+        if (scope instanceof Element && scope.matches(CONFIG.DATE_SELECTOR)) {
+            formatDateElement(scope);
         }
-
-        if (u.includes('act=Msg&CODE=04')) return 'New Message';
-        if (u.includes('act=Msg&CODE=01')) return 'Inbox';
-        if (u.includes('act=Msg&CODE=02')) return 'Sent Items';
-        if (u.includes('act=Msg')) return 'Messages';
-        if (u.includes('act=UserCP&CODE=01')) return 'Edit Profile';
-        if (u.includes('act=UserCP')) return 'Control Panel';
-        if (u.includes('act=Members')) return 'Members';
-        if (u.includes('act=Search')) return 'Search';
-        if (u.includes('act=Help')) return 'Help';
-        if (u.includes('act=Calendar')) return 'Calendar';
-        if (u.includes('act=Chat')) return 'Chat';
-        if (u.includes('act=Stats')) return 'Statistics';
-        if (u.includes('act=Login&CODE=03')) return 'Log Out';
-        if (u.includes('act=Login')) return 'Log In';
-        if (u.includes('act=Reg')) return 'Register';
-        if (u.includes('admin.php') || u.includes('act=Admin')) return 'Admin CP';
-        if (u.includes('act=Mod')) return 'Mod CP';
-
-        if (clean) return clean;
-
-        if (anchorEl) {
-            const titleAttr = anchorEl.getAttribute('title') || anchorEl.getAttribute('aria-label') || '';
-            if (normalizeText(titleAttr)) return normalizeText(titleAttr);
-        }
-
-        return isTopLevel ? 'Menu' : 'Link';
+        scope.querySelectorAll(CONFIG.DATE_SELECTOR).forEach(formatDateElement);
     }
 
-    /**
-     * Maps menu items or URLs to Font Awesome icon classes.
-     */
-    function resolveIconClass(label, href, explicitClass) {
-        if (explicitClass && /\bfa-[a-z0-9-]+\b/i.test(explicitClass)) {
-            const match = explicitClass.match(/\bfa-[a-z0-9-]+\b/i);
-            if (match && !/^fa-(regular|solid|light|thin|duotone|brands)$/i.test(match[0])) {
-                return 'fa-regular ' + match[0];
-            }
-        }
-
-        const l = String(label || '').toLowerCase();
-        const u = String(href || '').toLowerCase();
-
-        if (l.includes('home') || u === '/' || u.includes('index.php')) return 'fa-regular fa-house';
-        if (l.includes('forum') || u.includes('act=idx') || u.includes('?f=')) return 'fa-regular fa-comments';
-        if (l.includes('portal') || u.includes('act=portal')) return 'fa-regular fa-grid-2';
-        if (l.includes('blog') || u.includes('act=blog')) return 'fa-regular fa-newspaper';
-        if (l.includes('wiki') || u.includes('act=wiki')) return 'fa-regular fa-book-open';
-        if (l.includes('chat') || u.includes('act=chat')) return 'fa-regular fa-message-dots';
-        if (l.includes('search') || u.includes('act=search')) return 'fa-regular fa-magnifying-glass';
-        if (l.includes('member') || l.includes('user') || u.includes('act=members')) return 'fa-regular fa-users';
-        if (l.includes('staff') || l.includes('group')) return 'fa-regular fa-user-shield';
-        if (l.includes('calendar') || u.includes('act=calendar')) return 'fa-regular fa-calendar';
-        if (l.includes('message') || l.includes('inbox') || l.includes('sent') || u.includes('act=msg')) {
-            return 'fa-regular fa-envelope';
-        }
-        if (l.includes('notification') || u.includes('act=notify')) return 'fa-regular fa-bell';
-        if (l.includes('profile') || u.includes('showuser=') || u.includes('act=profile')) {
-            return 'fa-regular fa-user';
-        }
-        if (l.includes('control panel') || l.includes('setting') || u.includes('act=usercp')) {
-            return 'fa-regular fa-sliders';
-        }
-        if (l.includes('admin') || l.includes('mod') || u.includes('admin.php')) {
-            return 'fa-regular fa-shield-halved';
-        }
-        if (l.includes('help') || l.includes('faq') || u.includes('act=help')) {
-            return 'fa-regular fa-circle-question';
-        }
-        if (l.includes('log out') || l.includes('logout') || u.includes('code=03')) {
-            return 'fa-regular fa-arrow-right-from-bracket';
-        }
-        if (l.includes('log in') || l.includes('login') || u.includes('act=login')) {
-            return 'fa-regular fa-arrow-right-to-bracket';
-        }
-        if (l.includes('register') || u.includes('act=reg')) return 'fa-regular fa-user-plus';
-
-        return 'fa-regular fa-circle-dot';
-    }
-
-    function iconHtml(iconClass, extraClass) {
-        const cls = ['mfn-icon', iconClass || 'fa-regular fa-circle-dot', extraClass || '']
-            .join(' ')
+    function formatHashtagLabel(text) {
+        if (!text || typeof text !== 'string') return text;
+        return text
+            .replace(/_+/g, ' ')
+            .replace(/[ \t]{2,}/g, ' ')
             .trim();
-        return '<i class="' + escapeAttr(cls) + '" aria-hidden="true"></i>';
     }
 
-    /* -------------------------------------------------------------------------
-     * 2. Legacy DOM Extraction & Snapshot
-     * ---------------------------------------------------------------------- */
-
-    function findLegacyMenuContainer() {
-        return (
-            document.querySelector('#menu') ||
-            document.querySelector('.menu_forum') ||
-            document.querySelector('#topmenu') ||
-            document.querySelector('nav.main-menu') ||
-            null
-        );
-    }
-
-    function extractBadgeFromElement(el) {
-        if (!el) return '';
-        const badgeEl = el.querySelector('.badge, .mfn-badge, .new, .count, [class*="notif"], [class*="count"]');
-        if (badgeEl) {
-            const txt = normalizeText(badgeEl.textContent);
-            if (txt && /^\d+\+?$/.test(txt)) return txt;
-        }
-
-        const text = normalizeText(el.textContent);
-        const parenMatch = text.match(/\((\d+\+?)\)\s*$/);
-        if (parenMatch) return parenMatch[1];
-
-        return '';
-    }
-
-    function cleanLabelText(rawText, badge) {
-        let t = normalizeText(rawText);
-        if (badge) {
-            t = t.replace(new RegExp('\\s*\\(?\\s*' + badge.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\)?\\s*$'), '');
-        }
-        return normalizeText(t);
-    }
-
-    /**
-     * Recursively extracts menu items from a legacy <ul> / <li> structure,
-     * applying exclusions and normalizing separators.
-     */
-    function extractItems(listEl, depth) {
-        const currentDepth = depth || 0;
-        if (!listEl) return [];
-
-        const rawItems = [];
-        const children = Array.from(listEl.children || []);
-
-        for (let i = 0; i < children.length; i++) {
-            const li = children[i];
-            if (!li || li.tagName !== 'LI') continue;
-
-            const liClass = li.getAttribute('class') || '';
-            if (/\b(sep|separator|divider|hr)\b/i.test(liClass) && !li.querySelector('a')) {
-                rawItems.push({ type: 'separator' });
-                continue;
-            }
-
-            if (li.querySelector('hr')) {
-                const onlyHr = !li.querySelector('a') && normalizeText(li.textContent) === '';
-                if (onlyHr) {
-                    rawItems.push({ type: 'separator' });
-                    continue;
+    function normalizeHashtagElement(el) {
+        if (!el || !(el instanceof Element)) return;
+        const labelTarget = el.querySelector('.mfn-ac-hashtag-label, .tag-label') || el;
+        if (labelTarget.children.length > 0) {
+            Array.from(labelTarget.childNodes).forEach(node => {
+                if (node.nodeType === Node.TEXT_NODE && node.nodeValue.indexOf('_') !== -1) {
+                    const formatted = formatHashtagLabel(node.nodeValue);
+                    if (node.nodeValue !== formatted) node.nodeValue = formatted;
                 }
+            });
+            return;
+        }
+
+        const current = labelTarget.textContent || '';
+        if (current.indexOf('_') === -1) return;
+        const formatted = formatHashtagLabel(current);
+        if (formatted && current !== formatted) {
+            labelTarget.textContent = formatted;
+        }
+    }
+
+    function normalizeHashtagsInTextNodes(container) {
+        if (!container || !(container instanceof Element)) return;
+        const skipSelector = 'a, code, pre, script, style, textarea, input, .mfn-ac-date';
+        const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+        const textNodes = [];
+        let node;
+        while ((node = walker.nextNode())) {
+            textNodes.push(node);
+        }
+
+        textNodes.forEach(tn => {
+            if (!tn.nodeValue || tn.nodeValue.indexOf('#') === -1 || tn.nodeValue.indexOf('_') === -1) {
+                return;
             }
+            const host = tn.parentElement;
+            if (host && host.closest(skipSelector)) return;
 
-            const a = Array.from(li.children || []).find((el) => el.tagName === 'A') || li.querySelector('a');
-            const subUl =
-                Array.from(li.children || []).find((el) => el.tagName === 'UL') ||
-                li.querySelector(':scope > div > ul') ||
-                li.querySelector('ul');
+            const updated = tn.nodeValue.replace(
+                /(^|[\s(\[{>,;:!?"'«])#([\p{L}\p{N}_]+(?:_+[\p{L}\p{N}_]+)+)/gu,
+                (match, prefix, body) => prefix + '#' + formatHashtagLabel(body)
+            );
+            if (updated !== tn.nodeValue) {
+                tn.nodeValue = updated;
+            }
+        });
+    }
 
+    function formatAllHashtags(root) {
+        const scope = root && root.querySelectorAll ? root : document;
+        if (scope instanceof Element && scope.matches(CONFIG.HASHTAG_SELECTORS)) {
+            normalizeHashtagElement(scope);
+        }
+        scope.querySelectorAll(CONFIG.HASHTAG_SELECTORS).forEach(normalizeHashtagElement);
+
+        const menuRoots = scope.querySelectorAll
+            ? scope.querySelectorAll('.mfn-wrapper, .mfn-menu, .mfn-ac-list, .mfn-ac-hashtags, .topic-tags, .mfn-search-autocomplete')
+            : [];
+        menuRoots.forEach(normalizeHashtagsInTextNodes);
+        if (scope instanceof Element && scope.matches('.mfn-wrapper, .mfn-menu, .mfn-ac-list, .mfn-ac-hashtags, .topic-tags, .mfn-search-autocomplete')) {
+            normalizeHashtagsInTextNodes(scope);
+        }
+    }
+
+    function runFormattingPass(target) {
+        const root = target || document;
+        formatAllDates(root);
+        formatAllHashtags(root);
+    }
+
+    function queueFormattingPass(target) {
+        if (scheduledFormatFrame) return;
+        scheduledFormatFrame = requestAnimationFrame(() => {
+            scheduledFormatFrame = null;
+            runFormattingPass(target || document);
+        });
+    }
+
+    function initDateAndHashtagFormatting() {
+        runFormattingPass(document);
+
+        if (!formatObserver && document.body) {
+            formatObserver = new MutationObserver(mutations => {
+                for (const mutation of mutations) {
+                    if (mutation.type === 'childList') {
+                        mutation.addedNodes.forEach(node => {
+                            if (node.nodeType === Node.ELEMENT_NODE) {
+                                queueFormattingPass(node);
+                            }
+                        });
+                    } else if (mutation.type === 'characterData') {
+                        const parentEl = mutation.target && mutation.target.parentElement;
+                        if (parentEl && (
+                            parentEl.matches(CONFIG.DATE_SELECTOR) ||
+                            parentEl.closest(CONFIG.DATE_SELECTOR) ||
+                            parentEl.matches(CONFIG.HASHTAG_SELECTORS) ||
+                            parentEl.closest(CONFIG.HASHTAG_SELECTORS)
+                        )) {
+                            queueFormattingPass(parentEl);
+                        }
+                    }
+                }
+            });
+
+            formatObserver.observe(document.body, {
+                childList: true,
+                subtree: true,
+                characterData: true
+            });
+        }
+
+        if (!relativeTimeTicker) {
+            relativeTimeTicker = setInterval(() => {
+                if (document.hidden) return;
+                formatAllDates(document);
+            }, CONFIG.TICK_INTERVAL_MS);
+        }
+    }
+
+    // ── Hashtag GraphQL & Post Lookup Helpers ───────────────
+    const HASHTAG_GQL = window.location.search.indexOf('localEnv') !== -1
+        ? 'http://localhost:8443/graphql-http'
+        : 'https://script.forumfree.it:8443/i/graphql-http';
+
+    let _hashtagEntriesCachePromise = null;
+
+    async function getInnovationToken() {
+        const cache = window.innovationTokenCache;
+        if (cache && cache.value) return cache.value;
+        if (cache && cache.pendingRequest) return cache.pendingRequest;
+
+        const authSession = window.Commons && window.Commons.utilities &&
+            typeof window.Commons.utilities.getCookie === 'function'
+                ? window.Commons.utilities.getCookie('auth_session')
+                : null;
+        if (!authSession || (window.Commons && window.Commons.user && window.Commons.user.isGuest)) {
+            return null;
+        }
+
+        try {
+            const domain = (window.Commons && window.Commons.forum && window.Commons.forum.domain)
+                ? window.Commons.forum.domain
+                : 'forumcommunity.net';
+            const res = await fetch(
+                'https://script.' + domain + ':8443/i/jwt-forum-token',
+                {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-forumfree-token': authSession
+                    },
+                    credentials: 'include',
+                    body: '{}'
+                }
+            );
+            const data = await res.json();
+            if (data && data.token) {
+                window.innovationTokenCache = window.innovationTokenCache || {};
+                window.innovationTokenCache.value = data.token;
+                return data.token;
+            }
+        } catch (e) {
+            console.warn('[TopMenu] Hashtag token error', e);
+        }
+        return null;
+    }
+
+    async function fetchAllHashtagEntries() {
+        if (!_hashtagEntriesCachePromise) {
+            const communityId = window.Commons && window.Commons.forum && window.Commons.forum.cid;
+            if (!communityId) return [];
+
+            const token = await getInnovationToken();
+            const query =
+                'query GetHashtags($communityId: String!) {' +
+                '  getHashtags(communityId: $communityId) {' +
+                '    userId' +
+                '    entities' +
+                '    sectionId' +
+                '    topicId' +
+                '    startPostId' +
+                '    postId' +
+                '    date' +
+                '  }' +
+                '}';
+
+            const headers = {
+                'Content-Type': 'application/json',
+                'X-GQL-Operation': 'query:GetHashtags'
+            };
+            if (token) headers.Authorization = 'Bearer ' + token;
+
+            _hashtagEntriesCachePromise = fetch(HASHTAG_GQL, {
+                method: 'POST',
+                headers: headers,
+                credentials: 'include',
+                body: JSON.stringify({
+                    query: query,
+                    variables: { communityId: communityId },
+                    operationName: 'GetHashtags'
+                })
+            })
+                .then(res => res.json())
+                .then(json => {
+                    if (json && json.errors) {
+                        throw new Error(JSON.stringify(json.errors));
+                    }
+                    return (json && json.data && json.data.getHashtags) || [];
+                })
+                .catch(err => {
+                    _hashtagEntriesCachePromise = null;
+                    console.warn('[TopMenu] getHashtags failed', err);
+                    return [];
+                });
+        }
+
+        return _hashtagEntriesCachePromise;
+    }
+
+    async function listHashtags(startsWith) {
+        const needle = String(startsWith || '').trim().replace(/^#+/, '').replace(/_+/g, ' ').toLowerCase();
+        const entries = await fetchAllHashtagEntries();
+        const counts = new Map();
+
+        entries.forEach(entry => {
+            (entry.entities || []).forEach(rawTag => {
+                const tag = String(rawTag || '').trim();
+                if (!tag) return;
+                const normalized = tag.startsWith('#') ? tag : '#' + tag;
+                const displayTag = formatHashtagLabel(normalized);
+                const plain = displayTag.replace(/^#+/, '').toLowerCase();
+                if (!needle || plain.startsWith(needle) || plain.includes(needle)) {
+                    const key = normalized.toLowerCase();
+                    const prev = counts.get(key);
+                    if (prev) {
+                        prev.count += 1;
+                    } else {
+                        counts.set(key, { entity: normalized, label: displayTag, count: 1 });
+                    }
+                }
+            });
+        });
+
+        return Array.from(counts.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+    }
+
+    function normalizeHashtagQuery(rawQuery) {
+        return String(rawQuery || '')
+            .split(/[,\n]+/)
+            .map(token => token.trim().toLowerCase())
+            .filter(Boolean)
+            .map(token => (token.startsWith('#') ? token : '#' + token));
+    }
+
+    async function searchPostsByHashtags(rawQuery) {
+        const tags = normalizeHashtagQuery(rawQuery);
+        if (!tags.length) return [];
+
+        const entries = await fetchAllHashtagEntries();
+        const matchingPostIds = [
+            ...new Set(
+                entries
+                    .filter(entry => {
+                        const entities = (entry.entities || []).map(e => {
+                            const s = String(e || '').trim().toLowerCase();
+                            return s.startsWith('#') ? s : '#' + s;
+                        });
+                        return tags.every(tag => entities.includes(tag));
+                    })
+                    .map(entry => Number(entry.postId))
+                    .filter(Boolean)
+            )
+        ].sort((a, b) => b - a);
+
+        if (!matchingPostIds.length) return [];
+
+        const apiUrl = `/api.php?p=${encodeURIComponent(matchingPostIds.join(','))}&cookie=1`;
+        const res = await fetch(apiUrl, { credentials: 'include' });
+        if (!res.ok) return [];
+        const payload = await res.json();
+
+        const posts = matchingPostIds
+            .map(pid => {
+                const post = payload && payload['p' + pid];
+                if (!post || !post.info) return null;
+                const authorId = post.user && post.user.id ? post.user.id : null;
+                const authorName = (post.user && (post.user.nickname || post.user.name)) || '';
+                const cachedUser = authorId ? peekUserData(authorId) : null;
+                const resolvedUser = cachedUser || (post.user && post.user.group ? post.user : null);
+                const groupClass = getGroupClass(resolvedUser);
+                const rawAvatar = (cachedUser && cachedUser.avatar) || (post.user && post.user.avatar) || '';
+
+                return {
+                    postId: pid,
+                    topicId: post.info.topic_id,
+                    topicTitle: post.info.topic_title || ('Topic #' + post.info.topic_id),
+                    date: post.info.date || '',
+                    authorId,
+                    authorName,
+                    groupClass,
+                    avatarUrl: rawAvatar ? optimizeImageUrl(rawAvatar, 36, 36) : null,
+                    url: `/?t=${post.info.topic_id}&p=${pid}&ht-redirect=1`
+                };
+            })
+            .filter(Boolean);
+
+        const uniqueAuthorIds = [...new Set(posts.map(p => p.authorId).filter(id => id && !peekUserData(id)))];
+        if (uniqueAuthorIds.length) {
+            Promise.all(uniqueAuthorIds.map(id => fetchUserData(id).then(u => [id, u]))).then(pairs => {
+                pairs.forEach(([id, u]) => {
+                    if (!u) return;
+                    const gClass = getGroupClass(u);
+                    const optAvatar = u.avatar ? optimizeImageUrl(u.avatar, 36, 36) : null;
+                    posts.forEach(p => {
+                        if (String(p.authorId) === String(id)) {
+                            p.groupClass = gClass;
+                            if (optAvatar) p.avatarUrl = optAvatar;
+                        }
+                    });
+                    document.querySelectorAll(`.mfn-ac-avatar-wrap[data-mid="${id}"]`).forEach(wrap => {
+                        wrap.className = `mfn-ac-avatar-wrap ${gClass}`;
+                        wrap.setAttribute('data-mid', String(id));
+                        const pMatch = posts.find(p => String(p.authorId) === String(id));
+                        if (pMatch) {
+                            wrap.innerHTML = buildAcAvatarInnerHtml(pMatch);
+                        }
+                    });
+                });
+            });
+        }
+
+        return posts;
+    }
+
+    function buildAcAvatarInnerHtml(post) {
+        const isDefaultAvatar = post.avatarUrl && post.avatarUrl.includes('default_avatar');
+        if (post.avatarUrl && !isDefaultAvatar) {
+            return `<img class="mfn-ac-avatar-img" src="${escapeHtml(post.avatarUrl)}" alt="${escapeHtml(post.authorName)}" width="28" height="28" loading="lazy">`;
+        }
+        const initial = (post.authorName || '?').charAt(0).toUpperCase();
+        const bgColor = getColorFromNickname(post.authorName, post.authorId);
+        return `<span class="mfn-ac-avatar-initial" style="background-color:#${bgColor}">${escapeHtml(initial)}</span>`;
+    }
+
+    // ── Tippy Polling Loader ──────────────────────────────────
+    function initHeaderTippys() {
+        if (typeof window.tippy !== 'function') {
+            setTimeout(initHeaderTippys, 100);
+            return;
+        }
+
+        document.querySelectorAll('#modern-forum-nav [data-tippy-content]').forEach(el => {
+            if (el._tippy) return;
+
+            window.tippy(el, {
+                theme: 'emerald',
+                placement: 'bottom',
+                delay: [400, 0],
+                animation: 'fade',
+                touch: false,
+                allowHTML: true,
+                appendTo: () => document.body
+            });
+        });
+    }
+
+    // ── Avatar Utilities ──────────────────────────────────────
+    const AVATAR_COLORS = [
+        '059669', '10B981', '34D399', '6EE7B7', 'A7F3D0',
+        '0D9488', '14B8A6', '2DD4BF', '5EEAD4', '99F6E4',
+        '3B82F6', '60A5FA', '93C5FD', '2563EB', '1D4ED8',
+        '6366F1', '818CF8', 'A5B4FC', '4F46E5', '4338CA',
+        '8B5CF6', 'A78BFA', 'C4B5FD', '7C3AED', '6D28D9',
+        'D97706', 'F59E0B', 'FBBF24', 'FCD34D', 'B45309',
+        '64748B', '94A3B8', 'CBD5E1', '475569', '334155'
+    ];
+
+    function getColorFromNickname(nickname, userId) {
+        let hash = 0;
+        const str = nickname || userId || 'user';
+        for (let i = 0; i < str.length; i++) {
+            hash = ((hash << 5) - hash) + str.charCodeAt(i);
+            hash = hash & hash;
+        }
+        return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
+    }
+
+    function optimizeImageUrl(url, width, height) {
+        if (!url || typeof url !== 'string') return null;
+        const trimmed = url.trim();
+        if (!/^(https?:)?\/\//i.test(trimmed)) return null;
+        if (trimmed.indexOf('weserv.nl') !== -1 || trimmed.indexOf('data:') === 0) return trimmed;
+        const finalUrl = trimmed.startsWith('//') ? 'https:' + trimmed : trimmed;
+        return `https://images.weserv.nl/?url=${encodeURIComponent(finalUrl)}&output=webp&maxage=1y&q=85&w=${width}&h=${height}&fit=cover&a=attention&il`;
+    }
+
+    function findUserAnchor(menuWrap) {
+        const root = menuWrap || document.querySelector(CONFIG.LEGACY_MENU_SELECTOR);
+        if (!root) return null;
+        const byProfile = root.querySelector('.left > li.menu > a[href*="act=Profile"]');
+        if (byProfile) return byProfile;
+        const anchors = root.querySelectorAll('.left > li.menu > a');
+        for (const a of anchors) {
+            if (a.querySelector('.avatar, .nick')) return a;
+        }
+        return null;
+    }
+
+    function getCurrentUserId() {
+        const userAnchor = findUserAnchor();
+        if (userAnchor) {
+            const hm = (userAnchor.getAttribute('href') || '').match(/MID=(\d+)/);
+            if (hm) return hm[1];
+            const ai = userAnchor.querySelector('.avatar img');
+            if (ai) {
+                const o = (ai.getAttribute('data-original') || ai.getAttribute('src') || '').match(/\/fc(\d{5,})\//);
+                if (o) return o[1];
+            }
+        }
+        const menuLink = document.querySelector('.menuwrap a[href*="MID="]');
+        if (menuLink) {
+            const m = menuLink.getAttribute('href').match(/MID=(\d+)/);
+            if (m) return m[1];
+        }
+        const avatarImg = document.querySelector('.menuwrap .avatar img');
+        if (avatarImg) {
+            const orig = avatarImg.getAttribute('data-original') || '';
+            const om = orig.match(/\/fc(\d{5,})\//);
+            if (om) return om[1];
+            const src = avatarImg.getAttribute('src') || '';
+            const sm = src.match(/fc(\d{5,})/);
+            if (sm) return sm[1];
+        }
+        const bodyMatch = document.body.className.match(/\ba(\d{5,})\b/);
+        if (bodyMatch) return bodyMatch[1];
+        return null;
+    }
+
+    function sanitizeGroupName(n) {
+        if (!n) return 'member';
+        return n.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    }
+
+    function getGroupClass(user) {
+        if (!user || !user.group || !user.group.name) return 'group-member';
+        if ((user.group.class || '').includes('founder')) return 'group-founder';
+        return 'group-' + sanitizeGroupName(user.group.name);
+    }
+
+    function generateAvatarHtml(user, username, userId, size) {
+        const groupClass = getGroupClass(user);
+        const avatarUrl = user && user.avatar ? optimizeImageUrl(user.avatar, size, size) : null;
+        const isDefaultAvatar = user && user.avatar && user.avatar.includes('default_avatar');
+
+        if (avatarUrl && !isDefaultAvatar) {
+            return `<img class="mfn-avatar-img ${groupClass}" src="${avatarUrl}" alt="${escapeHtml(username)}" width="${size}" height="${size}" loading="lazy">`;
+        } else {
+            const initial = (username || '?').charAt(0).toUpperCase();
+            const bgColor = getColorFromNickname(username, userId);
+            return `<span class="mfn-avatar-initial ${groupClass}" style="background-color:#${bgColor}; width:${size}px; height:${size}px; font-size:${size * 0.618}px; line-height:${size}px;">${escapeHtml(initial)}</span>`;
+        }
+    }
+
+    // ─── Viewer / user lookups via the shared ForumApiCache ───
+    const API_TIMEOUT_MS = 3000;
+
+    function userEndpoint(mid) {
+        return '/api.php?mid=' + encodeURIComponent(String(mid));
+    }
+
+    function pickUser(data, mid) {
+        if (!data || typeof data !== 'object') return null;
+        const user = data['m' + mid] || data.info || null;
+        return user && user.id ? user : null;
+    }
+
+    function peekUserData(mid) {
+        const cache = globalThis.ForumApiCache;
+        if (!cache || mid == null) return null;
+        return pickUser(cache.peek(userEndpoint(mid)), mid);
+    }
+
+    async function fetchUserData(mid) {
+        if (mid == null) return null;
+        const ep = userEndpoint(mid);
+        const cache = globalThis.ForumApiCache;
+        let timer;
+        try {
+            const request = cache
+                ? (cache.getUser
+                    ? cache.getUser(mid).then(u => { if (!u) return null; const o = {}; o['m' + mid] = u; return o; })
+                    : cache.get(ep))
+                : fetch(ep, { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null);
+            const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), API_TIMEOUT_MS); });
+            return pickUser(await Promise.race([request, timeout]), mid);
+        } catch (e) {
+            console.warn('[TopMenu] Failed to fetch user data', e);
+            return null;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    function isLoggedIn() {
+        return getCurrentUserId() !== null;
+    }
+
+    function iconForLabel(label) {
+        const l = (label || '').toLowerCase();
+        const map = {
+            'edit topic title': 'fa-pen-to-square', 'edit this topic': 'fa-pen-to-square',
+            'move selected topics': 'fa-arrows-left-right', 'move selected posts': 'fa-arrows-left-right',
+            'move this topic': 'fa-arrows-left-right', 'delete selected topics': 'fa-trash-can',
+            'delete selected posts': 'fa-trash-can', 'delete this topic': 'fa-trash-can',
+            'close selected topics': 'fa-lock', 'close this topic': 'fa-lock',
+            'open selected topics': 'fa-lock-open', 'unpin selected topics': 'fa-thumbtack',
+            'unpin this topic': 'fa-thumbtack', 'pin selected topics': 'fa-thumbtack',
+            'remove announcement': 'fa-bullhorn', 'create announcement': 'fa-bullhorn',
+            'mass moving/deleting': 'fa-layer-group', 'add': 'fa-plus',
+            'edit profile': 'fa-user-pen', 'edit avatar': 'fa-image-portrait',
+            'edit signature': 'fa-signature', 'my album': 'fa-images',
+            'ffupload': 'fa-cloud-arrow-up', 'forum settings': 'fa-gear',
+            'email settings': 'fa-envelope', 'change password': 'fa-key',
+            'log out': 'fa-right-from-bracket', 'send new pm': 'fa-paper-plane',
+            'go to inbox': 'fa-inbox', 'edit folders': 'fa-folder-tree',
+            'archive messages': 'fa-box-archive', 'contact list': 'fa-address-book',
+            'notepad': 'fa-notebook', 'active topics': 'fa-fire',
+            'popular topics': 'fa-star', 'subscriptions': 'fa-bell',
+            'notification centre': 'fa-bell-on', 'mark all as read': 'fa-check-double',
+            'my topics': 'fa-user-pen', 'my posts': 'fa-message',
+            'subscribe to the forum': 'fa-bell', 'subscribe': 'fa-bell',
+            'site\'s messages': 'fa-shield-halved', 'topics planned': 'fa-calendar-check',
+            'notifications from scripts': 'fa-bell', 'website': 'fa-globe',
+            'users': 'fa-users', 'graphic': 'fa-palette',
+            'additional features': 'fa-plus', 'posts reported': 'fa-flag',
+            'scripts and codes': 'fa-code', 'top forum/blog': 'fa-trophy',
+            'attachments': 'fa-paperclip', 'chat/tagboard': 'fa-comments',
+            'name, categories': 'fa-tag', 'manage sections': 'fa-folder-tree',
+            'custom pages': 'fa-file', 'manage blog': 'fa-newspaper',
+            'logs and data': 'fa-database', 'logs': 'fa-database',
+            'moderation queue': 'fa-list-check', 'stats and options': 'fa-chart-line',
+            'transfer sections': 'fa-arrow-right-arrow-left', 'delete site': 'fa-trash',
+            'send newsletter': 'fa-envelope-open-text', 'groups': 'fa-user-group',
+            'ban': 'fa-ban', 'user approval': 'fa-user-check',
+            'validate user': 'fa-user-shield', 'edit user': 'fa-user-pen',
+            'user ranks': 'fa-ranking-star', 'avatars and signatures': 'fa-image',
+            'mobile/app': 'fa-mobile-screen', 'html code': 'fa-code',
+            'colors and styles': 'fa-palette', 'logo and images': 'fa-image',
+            'site skin': 'fa-shirt', 'emoticons': 'fa-face-smile',
+            'menu': 'fa-bars', 'tabs': 'fa-table-columns',
+            'messenger': 'fa-comment', 'topics': 'fa-list',
+            'reactions': 'fa-face-smile', 'notifications': 'fa-bell',
+            'administration': 'fa-shield-halved', 'moderation': 'fa-gavel',
+            'announcement': 'fa-bullhorn', 'unpin': 'fa-thumbtack',
+            'pin': 'fa-thumbtack', 'move': 'fa-arrows-left-right',
+            'delete': 'fa-trash-can', 'open': 'fa-lock-open',
+            'close': 'fa-lock', 'edit': 'fa-pen-to-square'
+        };
+        for (const k in map) if (l.includes(k)) return map[k];
+        return 'fa-circle';
+    }
+
+    function extractSearch(menuWrap) {
+        const form = menuWrap.querySelector('.right form.search');
+        return {
+            action: form ? (form.getAttribute('action') || 'https://www.google.com/search') : 'https://www.google.com/search',
+            method: form ? (form.getAttribute('method') || 'get') : 'get'
+        };
+    }
+
+    function extractUser() {
+        const mid = getCurrentUserId();
+        if (!mid) return null;
+        const link = findUserAnchor() || document.querySelector('.menuwrap a[href*="MID="]');
+        let username = 'User';
+        let avatarSrc = '';
+        let profileUrl = '/?act=Profile&MID=' + mid;
+
+        if (link) {
+            const nick = link.querySelector('.nick');
+            if (nick) username = nick.textContent.trim();
+            const img = link.querySelector('.avatar img');
+            if (img) avatarSrc = img.getAttribute('data-original') || img.getAttribute('src') || '';
+            if (nick || img) profileUrl = link.getAttribute('href') || profileUrl;
+        } else {
+            const img = document.querySelector('.menuwrap .avatar img');
+            if (img) avatarSrc = img.getAttribute('data-original') || img.getAttribute('src') || '';
+        }
+        return { mid, avatarSrc, username, profileUrl };
+    }
+
+    // ─── Recursive menu-item extractor ────────────────────────
+    function extractItems(ul) {
+        const out = [];
+        for (const li of ul.children) {
+            if (li.tagName !== 'LI') continue;
+            if (li.querySelector(':scope > hr')) { out.push({ type: 'separator' }); continue; }
+            const a = li.querySelector(':scope > a');
             if (!a) continue;
 
-            const href = a.getAttribute('href') || '#';
-            const className = (a.getAttribute('class') || '') + ' ' + liClass;
-            const badge = extractBadgeFromElement(li) || extractBadgeFromElement(a);
-            const rawLabel = cleanLabelText(a.textContent, badge);
-            const label = getEnglishLabel(rawLabel, href, currentDepth === 0, a);
+            const submenu = li.querySelector(':scope > ul');
+            const em = a.querySelector('em');
+            let badge = null;
+            let rawLabel = a.textContent.replace(/\s+/g, ' ').trim();
 
-            const submenu = subUl ? cleanSeparators(extractItems(subUl, currentDepth + 1)) : [];
+            if (em && /^\d+$/.test(em.textContent.trim())) {
+                badge = em.textContent.trim();
+                rawLabel = rawLabel.replace(badge, '').trim();
+            } else {
+                const match = rawLabel.match(/\s+(\d+)$/);
+                if (match) {
+                    badge = match[1];
+                    rawLabel = rawLabel.replace(/\s+\d+$/, '').trim();
+                }
+            }
 
-            // Exclude requested entries (non-submenu items)
-            if (!submenu.length && isExcludedMenuItem(href, className, label)) {
+            const href = a.getAttribute('href') || '';
+            const className = a.className || '';
+            const label = getEnglishLabel(rawLabel, href, false, a);
+
+            if (!submenu && isExcludedMenuItem(href, className, label)) {
                 continue;
             }
 
-            // Also drop if the item itself matches an excluded entry even if a child list was empty
-            if (isExcludedMenuItem(href, className, label) && submenu.length === 0) {
-                continue;
-            }
-
-            const iconClass = resolveIconClass(label, href, className);
-            const target = a.getAttribute('target') || '';
-            const onclick = a.getAttribute('onclick') || '';
-
-            rawItems.push({
-                type: submenu.length > 0 ? 'submenu' : 'link',
-                id: label.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + i,
-                label: label,
-                href: href,
-                target: target,
-                onclick: onclick,
-                className: className.trim(),
-                icon: iconClass,
-                badge: badge,
-                submenu: submenu
-            });
-        }
-
-        return cleanSeparators(rawItems);
-    }
-
-    function extractUserState(legacyMenu) {
-        let isLoggedIn = false;
-        let userName = '';
-        let userHref = '?act=UserCP';
-        let avatarUrl = '';
-
-        const bodyClass = document.body ? document.body.className || '' : '';
-        if (/\b(guest|ospite|logged_out|not_logged_in)\b/i.test(bodyClass)) {
-            isLoggedIn = false;
-        }
-
-        const userLinks = Array.from(document.querySelectorAll('a[href*="showuser="], a[href*="act=UserCP"], a[href*="act=Profile"]'));
-        for (let i = 0; i < userLinks.length; i++) {
-            const link = userLinks[i];
-            if (link.closest('#' + ROOT_ID) || link.closest('#' + DRAWER_ID)) continue;
-            const txt = normalizeText(link.textContent);
-            const href = link.getAttribute('href') || '';
-            if (txt && !/^(profile|profilo|control panel|pannello|my profile|il mio profilo|edit profile)$/i.test(txt)) {
-                isLoggedIn = true;
-                userName = txt;
-                userHref = href;
-                const img = link.querySelector('img');
-                if (img && img.getAttribute('src')) {
-                    avatarUrl = img.getAttribute('src');
-                }
-                break;
+            if (submenu) {
+                const subItems = cleanSeparators(extractItems(submenu));
+                out.push({
+                    type: 'submenu',
+                    label,
+                    icon: iconForLabel(label),
+                    badge,
+                    items: subItems
+                });
+            } else {
+                out.push({
+                    type: 'link',
+                    label,
+                    href: href,
+                    id: a.getAttribute('id') || '',
+                    liClass: li.className || '',
+                    onclick: a.getAttribute('onclick') || '',
+                    role: a.getAttribute('role') || '',
+                    tabindex: a.getAttribute('tabindex') || '',
+                    dataToggle: a.getAttribute('data-toggle') || '',
+                    className: className,
+                    bold: /font-weight:\s*(600|bold)/i.test(a.getAttribute('style') || ''),
+                    badge,
+                    icon: iconForLabel(label)
+                });
             }
         }
-
-        if (!isLoggedIn) {
-            const logoutLink = document.querySelector('a[href*="act=Login&CODE=03"], a[href*="logout"]');
-            if (logoutLink && !logoutLink.closest('#' + ROOT_ID)) {
-                isLoggedIn = true;
-                if (!userName) userName = 'Member';
-            }
-        }
-
-        if (!avatarUrl && isLoggedIn) {
-            const avatarImg = document.querySelector(
-                '.avatar img, .user_avatar img, img[class*="avatar"]'
-            );
-            if (avatarImg && !avatarImg.closest('#' + ROOT_ID) && avatarImg.getAttribute('src')) {
-                avatarUrl = avatarImg.getAttribute('src');
-            }
-        }
-
-        if (!userName && legacyMenu) {
-            const guestCheck = legacyMenu.querySelector('a[href*="act=Login"]');
-            if (!guestCheck) {
-                isLoggedIn = true;
-                userName = 'Member';
-            }
-        }
-
-        return {
-            isLoggedIn: isLoggedIn,
-            userName: userName || (isLoggedIn ? 'Member' : 'Guest'),
-            userHref: userHref,
-            avatarUrl: avatarUrl
-        };
+        return cleanSeparators(out);
     }
 
-    function extractSearchState() {
-        const searchInput =
-            document.querySelector('#search input[name="q"], #search input[type="search"], #search input[type="text"]') ||
-            document.querySelector('form[action*="act=Search"] input[type="text"], form[action*="act=Search"] input[type="search"]') ||
-            document.querySelector('input[name="keywords"], input[name="q"][placeholder*="Search"], input[name="q"][placeholder*="Cerca"]') ||
-            null;
-
-        const searchForm = searchInput ? searchInput.closest('form') : document.querySelector('form[action*="act=Search"]');
-        const action = (searchForm && searchForm.getAttribute('action')) || '?act=Search&CODE=01';
-        const method = ((searchForm && searchForm.getAttribute('method')) || 'get').toLowerCase();
-        const inputName = (searchInput && searchInput.getAttribute('name')) || 'q';
-        const placeholder = (searchInput && searchInput.getAttribute('placeholder')) || 'Search...';
-        const currentValue = searchInput ? searchInput.value || '' : '';
-
-        const hiddenInputs = [];
-        if (searchForm) {
-            const hiddens = Array.from(searchForm.querySelectorAll('input[type="hidden"]'));
-            for (let i = 0; i < hiddens.length; i++) {
-                const h = hiddens[i];
-                const name = h.getAttribute('name');
-                if (name && name !== inputName) {
-                    hiddenInputs.push({
-                        name: name,
-                        value: h.getAttribute('value') || ''
-                    });
-                }
-            }
-        }
-
-        const scopes = [
-            { id: 'all', label: 'Everywhere', paramValue: '' },
-            { id: 'topics', label: 'Topics', paramValue: 'topics' },
-            { id: 'posts', label: 'Posts', paramValue: 'posts' },
-            { id: 'members', label: 'Members', paramValue: 'members' }
-        ];
-
-        return {
-            action: action,
-            method: method === 'post' ? 'post' : 'get',
-            inputName: inputName,
-            placeholder: placeholder,
-            currentValue: currentValue,
-            hiddenInputs: hiddenInputs,
-            scopes: scopes
-        };
-    }
-
-    function buildMenuSnapshot() {
-        const legacyMenu = findLegacyMenuContainer();
-        const rootUl = legacyMenu
-            ? legacyMenu.querySelector(':scope > ul') || legacyMenu.querySelector('ul')
-            : null;
-
-        const items = rootUl ? extractItems(rootUl, 0) : [];
-        const user = extractUserState(legacyMenu);
-        const search = extractSearchState();
-
-        return {
-            items: items,
-            user: user,
-            search: search
-        };
-    }
-
-    /* -------------------------------------------------------------------------
-     * 3. Rendering Desktop & Mobile Menu Structures
-     * ---------------------------------------------------------------------- */
-
-    function renderDropdownItem(item) {
-        if (!item) return '';
-        if (item.type === 'separator') {
-            return '<li class="mfn-sep-item" role="separator"><hr class="mfn-sep"></li>';
-        }
-
-        const badgeHtml = item.badge
-            ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>'
-            : '';
-
-        if (item.type === 'submenu' && item.submenu && item.submenu.length > 0) {
-            const subHtml = item.submenu.map(renderDropdownItem).join('');
-            return (
-                '<li class="mfn-drop-item mfn-has-sub">' +
-                '<details class="mfn-sub-details">' +
-                '<summary class="mfn-sub-summary">' +
-                iconHtml(item.icon, 'mfn-sub-icon') +
-                '<span class="mfn-sub-label">' + escapeHtml(item.label) + '</span>' +
-                badgeHtml +
-                '<i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>' +
-                '</summary>' +
-                '<ul class="mfn-nested-list">' + subHtml + '</ul>' +
-                '</details>' +
-                '</li>'
-            );
-        }
-
-        const targetAttr = item.target ? ' target="' + escapeAttr(item.target) + '" rel="noopener noreferrer"' : '';
-        const onclickAttr = item.onclick ? ' data-legacy-onclick="' + escapeAttr(item.onclick) + '"' : '';
-
-        return (
-            '<li class="mfn-drop-item">' +
-            '<a class="mfn-drop-link" href="' + escapeAttr(item.href) + '"' + targetAttr + onclickAttr + '>' +
-            iconHtml(item.icon, 'mfn-drop-icon') +
-            '<span class="mfn-drop-label">' + escapeHtml(item.label) + '</span>' +
-            badgeHtml +
-            '</a>' +
-            '</li>'
-        );
-    }
-
-    function renderDrawerItem(item) {
-        if (!item) return '';
-        if (item.type === 'separator') {
-            return '<li class="mfn-drawer-sep-item" role="separator"><hr class="mfn-sep"></li>';
-        }
-
-        const badgeHtml = item.badge
-            ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>'
-            : '';
-
-        if (item.type === 'submenu' && item.submenu && item.submenu.length > 0) {
-            const subHtml = item.submenu.map(renderDrawerItem).join('');
-            return (
-                '<li class="mfn-drawer-item mfn-drawer-has-sub">' +
-                '<details class="mfn-drawer-details">' +
-                '<summary class="mfn-drawer-summary mfn-submenu-summary">' +
-                iconHtml(item.icon, 'mfn-drawer-icon') +
-                '<span class="mfn-drawer-label">' + escapeHtml(item.label) + '</span>' +
-                badgeHtml +
-                '<i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>' +
-                '</summary>' +
-                '<ul class="mfn-drawer-sublist">' + subHtml + '</ul>' +
-                '</details>' +
-                '</li>'
-            );
-        }
-
-        const targetAttr = item.target ? ' target="' + escapeAttr(item.target) + '" rel="noopener noreferrer"' : '';
-        const onclickAttr = item.onclick ? ' data-legacy-onclick="' + escapeAttr(item.onclick) + '"' : '';
-
-        return (
-            '<li class="mfn-drawer-item">' +
-            '<a class="mfn-drawer-link" href="' + escapeAttr(item.href) + '"' + targetAttr + onclickAttr + '>' +
-            iconHtml(item.icon, 'mfn-drawer-icon') +
-            '<span class="mfn-drawer-label">' + escapeHtml(item.label) + '</span>' +
-            badgeHtml +
-            '</a>' +
-            '</li>'
-        );
-    }
-
-    /**
-     * Builds a top-bar action element (.mfn-action).
-     * Intentionally omits .mfn-action-label and .mfn-chev on .mfn-action items
-     * since CSS hides them and accessibility labels are provided on the control.
-     */
-    function buildTopAction(item, options) {
-        const opts = options || {};
-        const isSubmenu = Boolean(item.submenu && item.submenu.length > 0);
-        const badgeHtml = item.badge
-            ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>'
-            : '';
-        const tippyAttr = ' data-tippy-content="' + escapeAttr(item.label) + '" aria-label="' + escapeAttr(item.label) + '"';
-
-        if (isSubmenu) {
-            const dropdownHtml = '<ul class="mfn-dropdown" role="menu">' + item.submenu.map(renderDropdownItem).join('') + '</ul>';
-            return (
-                '<div class="mfn-nav-group mfn-has-dropdown">' +
-                '<button type="button" class="mfn-action mfn-action-btn" aria-expanded="false"' + tippyAttr + '>' +
-                iconHtml(item.icon, 'mfn-action-icon') +
-                badgeHtml +
-                '</button>' +
-                dropdownHtml +
-                '</div>'
-            );
-        }
-
-        const extraClass = opts.extraClass ? ' ' + opts.extraClass : '';
-        const targetAttr = item.target ? ' target="' + escapeAttr(item.target) + '" rel="noopener noreferrer"' : '';
-        const onclickAttr = item.onclick ? ' data-legacy-onclick="' + escapeAttr(item.onclick) + '"' : '';
-
-        return (
-            '<div class="mfn-nav-group">' +
-            '<a class="mfn-action mfn-action-link' + extraClass + '" href="' + escapeAttr(item.href) + '"' +
-            targetAttr + onclickAttr + tippyAttr + '>' +
-            iconHtml(item.icon, 'mfn-action-icon') +
-            badgeHtml +
-            '</a>' +
-            '</div>'
-        );
-    }
-
-    function renderUserCluster(user) {
-        if (!user || !user.isLoggedIn) {
-            return (
-                '<div class="mfn-auth-group">' +
-                '<a class="mfn-auth-btn mfn-login-btn" href="?act=Login">' +
-                iconHtml('fa-regular fa-arrow-right-to-bracket', 'mfn-auth-icon') +
-                '<span class="mfn-auth-label">Log In</span>' +
-                '</a>' +
-                '<a class="mfn-auth-btn mfn-register-btn" href="?act=Reg">' +
-                iconHtml('fa-regular fa-user-plus', 'mfn-auth-icon') +
-                '<span class="mfn-auth-label">Register</span>' +
-                '</a>' +
-                '</div>'
-            );
-        }
-
-        const avatarMarkup = user.avatarUrl
-            ? '<img class="mfn-user-avatar" src="' + escapeAttr(user.avatarUrl) + '" alt="" loading="lazy" decoding="async">'
-            : iconHtml('fa-regular fa-user', 'mfn-user-icon');
-
-        const showName = window.innerWidth >= USER_NAME_BREAKPOINT;
-        const nameHtml = showName
-            ? '<span class="mfn-user-name">' + escapeHtml(user.userName) + '</span>'
-            : '';
-
-        return (
-            '<div class="mfn-user-group">' +
-            '<a class="mfn-user-trigger" href="' + escapeAttr(user.userHref) + '" ' +
-            'data-tippy-content="' + escapeAttr(user.userName) + '" ' +
-            'aria-label="' + escapeAttr(user.userName) + '">' +
-            avatarMarkup +
-            nameHtml +
-            '</a>' +
-            '</div>'
-        );
-    }
-
-    function renderSearchBox(search, idPrefix) {
-        const prefix = idPrefix || 'mfn';
-        const defaultScope = search.scopes[0] || { id: 'all', label: 'Everywhere', paramValue: '' };
-        const scopeOptionsHtml = search.scopes
-            .map(function (sc, idx) {
-                const activeCls = idx === 0 ? ' is-selected' : '';
-                return (
-                    '<li class="mfn-scope-item" role="option" aria-selected="' + (idx === 0 ? 'true' : 'false') + '">' +
-                    '<button type="button" class="mfn-scope-option' + activeCls + '" ' +
-                    'data-scope-id="' + escapeAttr(sc.id) + '" ' +
-                    'data-scope-value="' + escapeAttr(sc.paramValue) + '">' +
-                    escapeHtml(sc.label) +
-                    '</button>' +
-                    '</li>'
-                );
-            })
-            .join('');
-
-        const hiddenHtml = search.hiddenInputs
-            .map(function (h) {
-                return '<input type="hidden" name="' + escapeAttr(h.name) + '" value="' + escapeAttr(h.value) + '">';
-            })
-            .join('');
-
-        return (
-            '<form class="mfn-search-form" action="' + escapeAttr(search.action) + '" method="' + escapeAttr(search.method) + '" role="search">' +
-            hiddenHtml +
-            '<input type="hidden" class="mfn-scope-input" name="mfn_scope" value="' + escapeAttr(defaultScope.paramValue) + '">' +
-            '<div class="mfn-search-pill">' +
-            '<button type="button" class="mfn-scope-trigger" aria-expanded="false" aria-label="Search scope">' +
-            '<span class="mfn-scope-label">' + escapeHtml(defaultScope.label) + '</span>' +
-            '<i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>' +
-            '</button>' +
-            '<ul class="mfn-scope-menu" role="listbox" id="' + escapeAttr(prefix) + '-scope-menu">' +
-            scopeOptionsHtml +
-            '</ul>' +
-            '<input type="search" class="mfn-search-input" ' +
-            'name="' + escapeAttr(search.inputName) + '" ' +
-            'value="' + escapeAttr(search.currentValue) + '" ' +
-            'placeholder="' + escapeAttr(search.placeholder) + '" ' +
-            'aria-label="' + escapeAttr(search.placeholder) + '" autocomplete="off">' +
-            '<button type="submit" class="mfn-search-submit" aria-label="Submit search">' +
-            '<i class="fa-regular fa-magnifying-glass" aria-hidden="true"></i>' +
-            '</button>' +
-            '</div>' +
-            '</form>'
-        );
-    }
-
-    function renderTopBarHtml(snapshot) {
-        const primaryItems = snapshot.items.slice(0, 7);
-        const overflowItems = snapshot.items.slice(7);
-
-        const navActionsHtml = primaryItems
-            .map(function (item) {
-                return buildTopAction(item);
-            })
-            .join('');
-
-        let moreHtml = '';
-        if (overflowItems.length > 0) {
-            const moreItem = {
-                label: 'More',
-                icon: 'fa-regular fa-ellipsis',
-                submenu: overflowItems
-            };
-            moreHtml = buildTopAction(moreItem, { extraClass: 'mfn-more-action' });
-        }
-
-        const themeToggleHtml =
-            '<button type="button" class="mfn-action mfn-theme-toggle" ' +
-            'data-tippy-content="Toggle theme" aria-label="Toggle theme">' +
-            '<i class="fa-regular fa-circle-half-stroke mfn-action-icon" aria-hidden="true"></i>' +
-            '</button>';
-
-        const burgerHtml =
-            '<button type="button" class="mfn-burger-btn" ' +
-            'aria-controls="' + DRAWER_ID + '" aria-expanded="false" aria-label="Open navigation menu">' +
-            '<i class="fa-regular fa-bars" aria-hidden="true"></i>' +
-            '</button>';
-
-        return (
-            '<header id="' + ROOT_ID + '" class="mfn-top-menu" role="banner">' +
-            '<div class="mfn-top-inner">' +
-            '<div class="mfn-left-cluster">' +
-            burgerHtml +
-            '<nav class="mfn-primary-nav" aria-label="Primary navigation">' +
-            navActionsHtml +
-            moreHtml +
-            '</nav>' +
-            '</div>' +
-            '<div class="mfn-right-cluster">' +
-            renderSearchBox(snapshot.search, 'mfn-top') +
-            themeToggleHtml +
-            renderUserCluster(snapshot.user) +
-            '</div>' +
-            '</div>' +
-            '</header>'
-        );
-    }
-
-    function renderDrawerHtml(snapshot) {
-        const drawerItemsHtml = snapshot.items.map(renderDrawerItem).join('');
-
-        return (
-            '<div id="' + BACKDROP_ID + '" class="mfn-drawer-backdrop" hidden></div>' +
-            '<aside id="' + DRAWER_ID + '" class="mfn-mobile-drawer" aria-label="Mobile navigation" aria-hidden="true" tabindex="-1">' +
-            '<div class="mfn-drawer-header">' +
-            '<span class="mfn-drawer-title">Navigation</span>' +
-            '<button type="button" class="mfn-drawer-close" aria-label="Close navigation menu">' +
-            '<i class="fa-regular fa-xmark" aria-hidden="true"></i>' +
-            '</button>' +
-            '</div>' +
-            '<div class="mfn-drawer-search">' +
-            renderSearchBox(snapshot.search, 'mfn-drawer') +
-            '</div>' +
-            '<nav class="mfn-drawer-nav" aria-label="Drawer links">' +
-            '<ul class="mfn-drawer-list">' + drawerItemsHtml + '</ul>' +
-            '</nav>' +
-            '<div class="mfn-drawer-footer">' +
-            renderUserCluster(snapshot.user) +
-            '</div>' +
-            '</aside>'
-        );
-    }
-
-    /* -------------------------------------------------------------------------
-     * 4. DOM Mounting, Legacy Hiding & Interactive Behaviors
-     * ---------------------------------------------------------------------- */
-
-    function ensureLegacyHidden() {
-        if (document.getElementById(HIDE_STYLE_ID)) return;
-        const style = document.createElement('style');
-        style.id = HIDE_STYLE_ID;
-        style.textContent =
-            '#menu, .menu_forum, #topmenu, nav.main-menu { display: none !important; }';
-        (document.head || document.documentElement).appendChild(style);
-    }
-
-    function closeAllDropdowns(exceptGroup) {
-        const openGroups = document.querySelectorAll('#' + ROOT_ID + ' .mfn-nav-group.is-open');
-        openGroups.forEach(function (grp) {
-            if (exceptGroup && grp === exceptGroup) return;
-            grp.classList.remove('is-open');
-            const btn = grp.querySelector('.mfn-action-btn');
-            if (btn) btn.setAttribute('aria-expanded', 'false');
-        });
-    }
-
-    function closeAllScopeMenus(exceptSearchForm) {
-        const openForms = document.querySelectorAll('.mfn-search-form.is-scope-open');
-        openForms.forEach(function (form) {
-            if (exceptSearchForm && form === exceptSearchForm) return;
-            form.classList.remove('is-scope-open');
-            const trigger = form.querySelector('.mfn-scope-trigger');
-            if (trigger) trigger.setAttribute('aria-expanded', 'false');
-        });
-    }
-
-    function setDrawerOpen(open) {
-        const drawer = document.getElementById(DRAWER_ID);
-        const backdrop = document.getElementById(BACKDROP_ID);
-        const burger = document.querySelector('#' + ROOT_ID + ' .mfn-burger-btn');
-
-        if (!drawer || !backdrop) return;
-
-        if (open) {
-            backdrop.hidden = false;
-            requestAnimationFrame(function () {
-                backdrop.classList.add('is-open');
-                drawer.classList.add('is-open');
-                drawer.setAttribute('aria-hidden', 'false');
-            });
-            if (burger) burger.setAttribute('aria-expanded', 'true');
-            document.documentElement.classList.add('mfn-drawer-locked');
-        } else {
-            drawer.classList.remove('is-open');
-            backdrop.classList.remove('is-open');
-            drawer.setAttribute('aria-hidden', 'true');
-            if (burger) burger.setAttribute('aria-expanded', 'false');
-            document.documentElement.classList.remove('mfn-drawer-locked');
-
-            window.setTimeout(function () {
-                if (!drawer.classList.contains('is-open')) {
-                    backdrop.hidden = true;
-                }
-            }, 220);
-        }
-    }
-
-    function initTooltips() {
-        if (typeof window.tippy !== 'function') return;
-        const targets = document.querySelectorAll('#' + ROOT_ID + ' [data-tippy-content]');
-        targets.forEach(function (el) {
-            if (el._tippy) return;
-            window.tippy(el, {
-                placement: 'bottom',
-                delay: [250, 0],
-                appendTo: function () {
-                    return document.body;
-                }
-            });
-        });
-    }
-
-    function bindGlobalListeners() {
-        if (listenersBound) return;
-        listenersBound = true;
-
-        document.addEventListener('click', function (event) {
-            const target = event.target;
-            if (!target || !(target instanceof Element)) return;
-
-            // Legacy onclick bridge if an item had one
-            const legacyClickEl = target.closest('[data-legacy-onclick]');
-            if (legacyClickEl) {
-                const code = legacyClickEl.getAttribute('data-legacy-onclick');
-                if (code) {
-                    try {
-                        const fn = new Function(code);
-                        const res = fn.call(legacyClickEl, event);
-                        if (res === false) {
-                            event.preventDefault();
-                            return;
-                        }
-                    } catch (_err) {
-                        // Ignore malformed legacy inline handler
-                    }
-                }
-            }
-
-            // Burger button
-            if (target.closest('#' + ROOT_ID + ' .mfn-burger-btn')) {
-                event.preventDefault();
-                const drawer = document.getElementById(DRAWER_ID);
-                const isOpen = drawer && drawer.classList.contains('is-open');
-                setDrawerOpen(!isOpen);
-                return;
-            }
-
-            // Drawer close / backdrop
-            if (
-                target.closest('#' + DRAWER_ID + ' .mfn-drawer-close') ||
-                target.id === BACKDROP_ID
-            ) {
-                event.preventDefault();
-                setDrawerOpen(false);
-                return;
-            }
-
-            // Theme toggle button (delegates to MFNTheme if present, else toggles attribute)
-            const themeBtn = target.closest('#' + ROOT_ID + ' .mfn-theme-toggle');
-            if (themeBtn) {
-                event.preventDefault();
-                if (window.MFNTheme && typeof window.MFNTheme.toggle === 'function') {
-                    window.MFNTheme.toggle();
-                } else {
-                    const html = document.documentElement;
-                    const current = html.getAttribute('data-theme') || 'dark';
-                    const next = current === 'dark' ? 'emerald-light' : 'dark';
-                    html.setAttribute('data-theme', next);
-                    try {
-                        localStorage.setItem('mfn_theme', next);
-                    } catch (_e) {}
-                }
-                return;
-            }
-
-            // Search scope trigger
-            const scopeTrigger = target.closest('.mfn-scope-trigger');
-            if (scopeTrigger) {
-                event.preventDefault();
-                const form = scopeTrigger.closest('.mfn-search-form');
-                if (form) {
-                    const willOpen = !form.classList.contains('is-scope-open');
-                    closeAllScopeMenus(willOpen ? form : null);
-                    form.classList.toggle('is-scope-open', willOpen);
-                    scopeTrigger.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-                }
-                return;
-            }
-
-            // Search scope option
-            const scopeOption = target.closest('.mfn-scope-option');
-            if (scopeOption) {
-                event.preventDefault();
-                const form = scopeOption.closest('.mfn-search-form');
-                if (form) {
-                    const val = scopeOption.getAttribute('data-scope-value') || '';
-                    const lbl = normalizeText(scopeOption.textContent) || 'Everywhere';
-                    const hiddenScope = form.querySelector('.mfn-scope-input');
-                    const triggerLabel = form.querySelector('.mfn-scope-label');
-                    if (hiddenScope) hiddenScope.value = val;
-                    if (triggerLabel) triggerLabel.textContent = lbl;
-
-                    form.querySelectorAll('.mfn-scope-option').forEach(function (opt) {
-                        const selected = opt === scopeOption;
-                        opt.classList.toggle('is-selected', selected);
-                        const li = opt.closest('[role="option"]');
-                        if (li) li.setAttribute('aria-selected', selected ? 'true' : 'false');
-                    });
-
-                    form.classList.remove('is-scope-open');
-                    const trigger = form.querySelector('.mfn-scope-trigger');
-                    if (trigger) trigger.setAttribute('aria-expanded', 'false');
-                }
-                return;
-            }
-
-            // Top-bar dropdown trigger
-            const actionBtn = target.closest('#' + ROOT_ID + ' .mfn-action-btn');
-            if (actionBtn) {
-                event.preventDefault();
-                const group = actionBtn.closest('.mfn-nav-group.mfn-has-dropdown');
-                if (group) {
-                    const willOpen = !group.classList.contains('is-open');
-                    closeAllDropdowns(willOpen ? group : null);
-                    group.classList.toggle('is-open', willOpen);
-                    actionBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-                }
-                return;
-            }
-
-            // Clicking outside dropdowns / scope menus closes them
-            if (!target.closest('#' + ROOT_ID + ' .mfn-has-dropdown')) {
-                closeAllDropdowns(null);
-            }
-            if (!target.closest('.mfn-search-form')) {
-                closeAllScopeMenus(null);
-            }
-        });
-
-        // Mutual exclusion among <details> submenus within the same parent list
-        document.addEventListener('toggle', function (event) {
-            const details = event.target;
-            if (!(details instanceof HTMLDetailsElement)) return;
-            if (!details.closest('#' + ROOT_ID) && !details.closest('#' + DRAWER_ID)) return;
-            if (!details.open) return;
-
-            const parentList = details.parentElement ? details.parentElement.parentElement : null;
-            if (!parentList) return;
-
-            const siblings = parentList.querySelectorAll(':scope > li > details[open]');
-            siblings.forEach(function (other) {
-                if (other !== details) {
-                    other.open = false;
-                }
-            });
-        }, true);
-
-        document.addEventListener('keydown', function (event) {
-            if (event.key === 'Escape') {
-                closeAllDropdowns(null);
-                closeAllScopeMenus(null);
-                setDrawerOpen(false);
-            }
-        });
-
-        let resizeTimer = null;
-        window.addEventListener('resize', function () {
-            if (resizeTimer) window.clearTimeout(resizeTimer);
-            resizeTimer = window.setTimeout(function () {
-                if (window.innerWidth >= MOBILE_BREAKPOINT) {
-                    setDrawerOpen(false);
-                }
-                if (lastSnapshot) {
-                    const userGroup = document.querySelector('#' + ROOT_ID + ' .mfn-user-group');
-                    const parent = userGroup ? userGroup.parentElement : null;
-                    if (parent && lastSnapshot.user && lastSnapshot.user.isLoggedIn) {
-                        const temp = document.createElement('div');
-                        temp.innerHTML = renderUserCluster(lastSnapshot.user);
-                        const fresh = temp.firstElementChild;
-                        if (fresh) userGroup.replaceWith(fresh);
-                    }
-                }
-            }, 120);
-        });
-    }
-
-    function mountTopMenu() {
-        initScheduled = false;
-        ensureLegacyHidden();
-
-        if (!document.body) return;
-
-        const snapshot = buildMenuSnapshot();
-        lastSnapshot = snapshot;
-
-        let topBar = document.getElementById(ROOT_ID);
-        const topBarHtml = renderTopBarHtml(snapshot);
-
-        if (!topBar) {
-            const wrapper = document.createElement('div');
-            wrapper.innerHTML = topBarHtml;
-            topBar = wrapper.firstElementChild;
-            if (topBar) {
-                document.body.insertBefore(topBar, document.body.firstChild);
-            }
-        } else {
-            const wrapper = document.createElement('div');
-            wrapper.innerHTML = topBarHtml;
-            const nextTopBar = wrapper.firstElementChild;
-            if (nextTopBar) {
-                topBar.replaceWith(nextTopBar);
-            }
-        }
-
-        let drawer = document.getElementById(DRAWER_ID);
-        let backdrop = document.getElementById(BACKDROP_ID);
-        const drawerWrapper = document.createElement('div');
-        drawerWrapper.innerHTML = renderDrawerHtml(snapshot);
-        const nextBackdrop = drawerWrapper.querySelector('#' + BACKDROP_ID);
-        const nextDrawer = drawerWrapper.querySelector('#' + DRAWER_ID);
-
-        if (backdrop) backdrop.replaceWith(nextBackdrop);
-        else if (nextBackdrop) document.body.appendChild(nextBackdrop);
-
-        if (drawer) drawer.replaceWith(nextDrawer);
-        else if (nextDrawer) document.body.appendChild(nextDrawer);
-
-        bindGlobalListeners();
-        initTooltips();
-    }
-
-    function scheduleMount() {
-        if (initScheduled) return;
-        initScheduled = true;
-        if (typeof window.requestAnimationFrame === 'function') {
-            window.requestAnimationFrame(mountTopMenu);
-        } else {
-            window.setTimeout(mountTopMenu, 0);
-        }
-    }
-
-    /**
-     * Updates or clears a numeric badge on a matching top-bar or drawer item.
-     */
-    function syncBadge(matchSubstring, count) {
-        if (!matchSubstring) return;
-        const normalizedCount = Number(count) > 0 ? String(count) : '';
-
-        const links = document.querySelectorAll(
-            '#' + ROOT_ID + ' a[href*="' + CSS.escape(matchSubstring) + '"], ' +
-            '#' + DRAWER_ID + ' a[href*="' + CSS.escape(matchSubstring) + '"]'
-        );
-
-        links.forEach(function (link) {
-            let badge = link.querySelector('.mfn-badge');
-            if (!normalizedCount) {
-                if (badge) badge.remove();
-                return;
-            }
-            if (!badge) {
-                badge = document.createElement('span');
-                badge.className = 'mfn-badge';
-                link.appendChild(badge);
-            }
-            badge.textContent = normalizedCount;
-        });
-    }
-
-    /* -------------------------------------------------------------------------
-     * 5. Public API & Bootstrapping
-     * ---------------------------------------------------------------------- */
-
-    window.MFNTopMenu = {
-        init: mountTopMenu,
-        refresh: scheduleMount,
-        closeAll: function () {
-            closeAllDropdowns(null);
-            closeAllScopeMenus(null);
-            setDrawerOpen(false);
-        },
-        syncBadge: syncBadge
+    // ─── Labels that never depend on the forum language ──────────────────
+    const MOD_CODE_LABELS = {
+        '00': 'Close this topic', '05': 'Edit this Topic', '16': 'Pin / unpin topic',
+        '18': 'Announcement', '02': 'Move this topic', '03': 'Delete this topic',
+        '26': 'Move selected posts', '24': 'Delete selected posts',
+        '41': 'Close', '20': 'Edit', '22': 'Delete'
     };
 
-    window.MFNTopMenuSyncBadge = syncBadge;
+    function structuralLabel(a, isTopLevel) {
+        if (!a) return null;
+        const li = a.parentElement;
+        const onclick = a.getAttribute('onclick') || '';
+        const id = a.getAttribute('id') || '';
+        let m;
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', mountTopMenu, { once: true });
-    } else {
-        mountTopMenu();
+        if (/Logout\.CODE\.value\s*=\s*'05'/.test(onclick)) return 'Mark all as read';
+        if (/^\s*Logout\.submit\(\)\s*;?\s*$/.test(onclick)) return 'Log Out';
+        if ((m = onclick.match(/modform\.CODE\.value\s*=\s*'(\d+)'/)) && MOD_CODE_LABELS[m[1]]) return MOD_CODE_LABELS[m[1]];
+        if (a.classList && a.classList.contains('sn-open-modal')) return 'Notifications from scripts';
+        if (li && li.classList) {
+            if (li.classList.contains('report_menu')) return 'Posts reported';
+            if (li.classList.contains('st-emoji-notice')) return 'Reactions';
+        }
+        if (/^n\d+$/.test(id)) return 'Notifications';
+        if (isTopLevel && /^i\d+$/.test(id)) return 'Messenger';
+
+        const sub = li && li.querySelector ? li.querySelector(':scope > ul') : null;
+        if (sub) {
+            const links = Array.prototype.slice.call(sub.querySelectorAll('a'));
+            const hrefs = links.map(x => x.getAttribute('href') || '').join(' ');
+            const clicks = links.map(x => x.getAttribute('onclick') || '').join(' ');
+            const hasPostsReported = !!(sub.querySelector && sub.querySelector('li.report_menu'));
+            if (isTopLevel) {
+                if (/modform\.CODE/.test(clicks)) return 'Moderation';
+                if (/act=(modforum|modsezioni|newsletter|gruppi|modhtml|mobile)\b/.test(hrefs)) return 'Administration';
+                if (/act=UserCP&CODE=26/.test(hrefs)) return 'Topics';
+                if (/act=Msg&CODE=04/.test(hrefs)) return 'Messenger';
+            } else {
+                if (/act=(modforum|modsezioni|modpages|blog|logs|queue|stats|transfer|delforum)\b/.test(hrefs)) return 'Website';
+                if (/act=(newsletter|gruppi|ban|userapprove|convalida|modnick|modlivelli|avatar)\b/.test(hrefs)) return 'Users';
+                if (/act=(mobile|modhtml|modcss|modimg|modskin|modemo|modmenu|modtabs)\b/.test(hrefs)) return 'Graphic';
+                if (hasPostsReported || /act=(link|top|allegati|addtagboard)\b/.test(hrefs)) return 'Additional features';
+            }
+        }
+        return null;
     }
 
-    window.addEventListener('pjax:complete', scheduleMount);
-    window.addEventListener('mfn:navigation-ready', scheduleMount);
+    function getEnglishLabel(originalLabel, href, isTopLevel = false, anchor = null) {
+        if (!href) href = '';
+        const structural = structuralLabel(anchor, isTopLevel);
+        if (structural) return structural;
+        const lower = originalLabel.toLowerCase();
+
+        if (isTopLevel) {
+            if (href.includes('act=Msg&CODE=01')) return 'Messenger';
+            if (href.includes('act=UserCP&CODE=26')) return 'Topics';
+        }
+
+        const itToEn = {
+            'profilo': 'Profile', 'messaggi': 'Messenger', 'argomenti': 'Topics',
+            'reazioni': 'Reactions', 'notifiche': 'Notifications', 'amministrazione': 'Administration',
+            'moderazione': 'Moderation', 'sito web': 'Website', 'utenti': 'Users',
+            'grafica': 'Graphic', 'funzioni aggiuntive': 'Additional features',
+            'segnalazioni': 'Posts reported', 'nome, categorie e indirizzo': 'Name, categories and address',
+            'gestione sezioni': 'Manage sections', 'pagine personalizzate': 'Custom pages',
+            'gestisci blog': 'Manage Blog', 'log e ripristino dati': 'Logs and data recovery',
+            'coda di moderazione': 'Moderation queue', 'statistiche e opzioni': 'Stats and options',
+            'sposta sezioni': 'Transfer sections', 'elimina sito': 'Delete site',
+            'invia newsletter': 'Send newsletter', 'gruppi': 'Groups', 'ban': 'Ban',
+            'approvazione utenti': 'User approval', 'convalida utente': 'Validate user',
+            'modifica nome utente': "Edit user's name", 'livelli utente': 'User ranks',
+            'avatar e firme': 'Avatars and signatures', 'mobile/app': 'Mobile/App',
+            'codice html': 'HTML code', 'colori e stili': 'Colors and styles',
+            'logo e immagini': 'Logo and images', 'skin del sito': 'Site skin',
+            'emoticon': 'Emoticons', 'menu': 'Menu', 'tabs': 'Tabs',
+            'script e codici': 'Scripts and codes', 'top forum/blog': 'Top Forum/Blog',
+            'allegati': 'Attachments', 'chat/tagboard': 'Chat/TagBoard',
+            'esci': 'Log Out', 'registrati': 'Register', 'accedi': 'Login'
+        };
+
+        for (const [it, en] of Object.entries(itToEn)) {
+            if (lower === it || lower.includes(it)) return en;
+        }
+
+        if (href.includes('act=Profile')) return 'Profile';
+        if (href.includes('act=Msg&CODE=04')) return 'Send New PM';
+        if (href.includes('act=Msg&CODE=01')) return 'Go to Inbox';
+        if (href.includes('act=Msg&CODE=07')) return 'Edit Folders';
+        if (href.includes('act=Msg&CODE=14')) return 'Archive Messages';
+        if (href.includes('act=Msg&CODE=02')) return 'Contact List';
+        if (href.includes('act=Msg&CODE=16')) return 'Notification centre';
+        if (href.includes('act=UserCP&CODE=00')) return 'Notepad';
+        if (href.includes('act=UserCP&CODE=01')) return 'Edit Profile info';
+        if (href.includes('act=UserCP&CODE=24')) return 'Edit Avatar Settings';
+        if (href.includes('act=UserCP&CODE=22')) return 'Edit Signature';
+        if (href.includes('act=UserCP&CODE=04')) return 'Forum Settings';
+        if (href.includes('act=UserCP&CODE=02')) return 'Email Settings and Notifications';
+        if (href.includes('act=UserCP&CODE=28')) return 'Change Password';
+        if (href.includes('act=UserCP&CODE=26')) return 'Subscriptions';
+        if (href.includes('act=Search&CODE=getactive&pop=1')) return 'Popular topics';
+        if (href.includes('act=Search&CODE=getactive')) return 'Active topics';
+        if (href.includes('act=Search&CODE=cron') && /[?&]admin\b/.test(href)) return "Site's messages";
+        if (href.includes('act=Search&CODE=cron')) return 'Topics planned';
+        if (/[?&]act=image(&|$)/.test(href)) return 'My album';
+        if (href.includes('act=newsletter')) return 'Send newsletter';
+        if (href.includes('act=Search&CODE=02')) return 'My topics';
+        if (href.includes('act=Search') && !href.includes('CODE')) return 'My posts';
+        if (href.includes('act=Members&rep=1')) return 'Top Members';
+        if (href.includes('act=Members')) return 'Members';
+        if (href.includes('act=staff')) return 'Staff';
+        if (href.includes('act=modforum')) return 'Name, categories and address';
+        if (href.includes('act=modsezioni')) return 'Manage sections';
+        if (href.includes('act=modpages')) return 'Custom pages';
+        if (href.includes('act=blog')) return 'Manage Blog';
+        if (href.includes('act=logs')) return 'Logs and data recovery';
+        if (href.includes('act=queue')) return 'Moderation queue';
+        if (href.includes('act=stats')) return 'Stats and options';
+        if (href.includes('act=transfer')) return 'Transfer sections';
+        if (href.includes('act=delforum')) return 'Delete site';
+        if (href.includes('act=gruppi')) return 'Groups';
+        if (href.includes('act=ban')) return 'Ban';
+        if (href.includes('act=userapprove')) return 'User approval';
+        if (href.includes('act=convalida')) return 'Validate user';
+        if (href.includes('act=modnick')) return "Edit user's name";
+        if (href.includes('act=modlivelli')) return 'User ranks';
+        if (href.includes('act=avatar')) return 'Avatars and signatures';
+        if (href.includes('act=mobile')) return 'Mobile/App';
+        if (href.includes('act=modhtml')) return 'HTML code';
+        if (href.includes('act=modcss')) return 'Colors and styles';
+        if (href.includes('act=modimg')) return 'Logo and images';
+        if (href.includes('act=modskin')) return 'Site skin';
+        if (href.includes('act=modemo')) return 'Emoticons';
+        if (href.includes('act=modmenu')) return 'Menu';
+        if (href.includes('act=modtabs')) return 'Tabs';
+        if (href.includes('act=link')) return 'Scripts and codes';
+        if (href.includes('act=top')) return 'Top Forum/Blog';
+        if (href.includes('act=allegati')) return 'Attachments';
+        if (href.includes('act=addtagboard')) return 'Chat/TagBoard';
+
+        return originalLabel;
+    }
+
+    // ─── Top-level actions (Messenger / Topics / … / Admin) ──
+    function extractTopActions(menuWrap, userLink) {
+        const out = [];
+        for (const li of menuWrap.querySelectorAll('.left > li.menu')) {
+            const a = li.querySelector(':scope > a');
+            if (!a || a === userLink) continue;
+
+            const submenu = li.querySelector(':scope > ul');
+            const em = a.querySelector('em');
+            let badge = null;
+            let rawLabel = a.textContent.replace(/\s+/g, ' ').trim();
+
+            if (em && /^\d+$/.test(em.textContent.trim())) {
+                badge = em.textContent.trim();
+                rawLabel = rawLabel.replace(badge, '').trim();
+            } else {
+                const match = rawLabel.match(/\s+(\d+)$/);
+                if (match) {
+                    badge = match[1];
+                    rawLabel = rawLabel.replace(/\s+\d+$/, '').trim();
+                }
+            }
+
+            const href = a.getAttribute('href') || '';
+            const className = a.className || '';
+            const label = getEnglishLabel(rawLabel, href, true, a);
+
+            if (!submenu && isExcludedMenuItem(href, className, label)) {
+                continue;
+            }
+
+            if (submenu) {
+                out.push({
+                    type: 'submenu',
+                    label,
+                    icon: iconForLabel(label),
+                    badge,
+                    items: cleanSeparators(extractItems(submenu))
+                });
+            } else {
+                out.push({
+                    type: 'link',
+                    label,
+                    href: href,
+                    id: a.getAttribute('id') || '',
+                    liClass: li.className || '',
+                    onclick: a.getAttribute('onclick') || '',
+                    role: a.getAttribute('role') || '',
+                    tabindex: a.getAttribute('tabindex') || '',
+                    dataToggle: a.getAttribute('data-toggle') || '',
+                    className: className,
+                    badge,
+                    icon: iconForLabel(label)
+                });
+            }
+        }
+        return cleanSeparators(out);
+    }
+
+    function extractGuest(menuWrap) {
+        const socials = [];
+        menuWrap.querySelectorAll('.login_with button[data-url]').forEach(btn => {
+            const service = btn.getAttribute('data-service');
+            const url = btn.getAttribute('data-url');
+            if (service && url) socials.push({ service, url });
+        });
+
+        if (!document.getElementById('legacy-login-puppet')) {
+            const legacyForm = menuWrap.querySelector('#loginForm');
+            if (legacyForm) {
+                const clone = legacyForm.cloneNode(true);
+                clone.id = 'legacy-login-puppet';
+                clone.style.display = 'none';
+                document.body.appendChild(clone);
+            }
+        }
+        return { socials };
+    }
+
+    function buildDropdownBody(items) {
+        const frag = document.createDocumentFragment();
+        cleanSeparators(items).forEach(item => {
+            if (item.type === 'separator') {
+                frag.appendChild(h('hr', { className: 'mfn-sep' }));
+                return;
+            }
+            if (item.type === 'submenu') {
+                const det = h('details', { className: 'mfn-submenu' });
+                const summary = h('summary', {
+                    className: 'mfn-submenu-summary',
+                    'data-menu-label': item.label
+                });
+
+                summary.innerHTML =
+                    '<span class="mfn-submenu-left">' + icon(item.icon) + ' ' + escapeHtml(item.label) + '</span>' +
+                    (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '') +
+                    '<i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>';
+
+                det.appendChild(summary);
+                const body = h('div', { className: 'mfn-submenu-body' });
+                body.appendChild(buildDropdownBody(item.items));
+                det.appendChild(body);
+                frag.appendChild(det);
+                return;
+            }
+            const isAction = !item.href || item.href === '#' || /^javascript:/i.test(item.href);
+            const a = h(isAction ? 'button' : 'a', {
+                type: isAction ? 'button' : undefined,
+                className: 'mfn-dd-link' + (item.bold ? ' mfn-dd-link--bold' : '') + (item.className ? ' ' + item.className : ''),
+                href: isAction ? undefined : item.href, onclick: item.onclick || undefined,
+                role: item.role || undefined, tabindex: item.tabindex || undefined
+            });
+            if (item.dataToggle) a.setAttribute('data-toggle', item.dataToggle);
+            if (item.dataToggle) {
+                a.setAttribute('data-legacy-selector', `.menuwrap [data-toggle="${item.dataToggle}"]`);
+            } else if (item.className && item.className.includes('sn-open-modal')) {
+                a.setAttribute('data-legacy-selector', '.menuwrap .sn-open-modal');
+            } else if (item.label === 'Posts reported' || (item.liClass && item.liClass.includes('report_menu'))) {
+                a.setAttribute('data-legacy-selector', '.menuwrap .report_menu a');
+            }
+            a.innerHTML =
+                '<span class="mfn-dd-link-left">' + icon(item.icon) + ' ' + escapeHtml(item.label) + '</span>' +
+                (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '');
+            frag.appendChild(a);
+        });
+        return frag;
+    }
+
+    function buildTopAction(item) {
+        if (item.type === 'submenu') {
+            const wrap = h('div', { className: 'mfn-dropdown' });
+            const trigger = h('button', {
+                type: 'button',
+                className: 'mfn-action mfn-action--has-menu',
+                'aria-haspopup': 'true',
+                'aria-expanded': 'false',
+                'aria-label': item.label,
+                'data-menu-label': item.label,
+                'data-tippy-content': item.label,
+                innerHTML: icon(item.icon) +
+                    (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '')
+            });
+            const panel = h('div', { className: 'mfn-dropdown-panel' });
+            panel.appendChild(buildDropdownBody(item.items));
+            wrap.appendChild(trigger);
+            wrap.appendChild(panel);
+            return wrap;
+        }
+
+        const tag = (item.dataToggle || item.onclick) ? 'button' : 'a';
+        const attrs = {
+            type: tag === 'button' ? 'button' : undefined,
+            className: 'mfn-action' + (item.className ? ' ' + item.className : ''),
+            role: item.role || undefined, tabindex: item.tabindex || undefined,
+            href: tag === 'a' ? (item.href || '#') : undefined,
+            onclick: item.onclick || undefined, 'data-toggle': item.dataToggle || undefined,
+            'data-menu-label': item.label,
+            'aria-label': item.label,
+            'data-tippy-content': item.label,
+            innerHTML: icon(item.icon) +
+                (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '')
+        };
+        if (item.id && item.id.startsWith('n')) {
+            attrs['data-legacy-selector'] = '#' + item.id;
+        } else if (item.label === 'Notifications') {
+            attrs['data-legacy-selector'] = '.menuwrap a[id^="n"]';
+        } else if (item.dataToggle) {
+            attrs['data-legacy-selector'] = `.menuwrap [data-toggle="${item.dataToggle}"]`;
+        } else if (item.liClass && item.liClass.includes('st-emoji-notice')) {
+            attrs['data-legacy-selector'] = '.menuwrap .st-emoji-notice a';
+        }
+        return h(tag, attrs);
+    }
+
+    function buildUserDropdown(user, items, apiUser) {
+        const wrap = h('div', { className: 'mfn-dropdown mfn-user-dropdown' });
+        const avatarHtml = generateAvatarHtml(apiUser, user.username, user.mid, 32);
+        const groupClass = getGroupClass(apiUser);
+
+        const trigger = h('button', { type: 'button', className: 'mfn-user-trigger', 'aria-haspopup': 'true', 'aria-expanded': 'false' });
+        trigger.innerHTML = `<span class="mfn-avatar ${groupClass}">${avatarHtml}</span>` +
+            '<span class="mfn-user-name">' + escapeHtml(user.username) + '</span>' +
+            '<i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>';
+
+        const panel = h('div', { className: 'mfn-dropdown-panel mfn-user-panel' });
+        const head = h('div', { className: 'mfn-user-panel-head' });
+        const lgAvatarHtml = generateAvatarHtml(apiUser, user.username, user.mid, 44);
+        head.innerHTML = `<span class="mfn-avatar mfn-avatar--lg ${groupClass}">${lgAvatarHtml}</span>` +
+            '<div class="mfn-user-panel-meta">' +
+                '<a class="mfn-user-panel-name" href="' + escapeHtml(user.profileUrl) + '">' + escapeHtml(user.username) + '</a>' +
+                '<span class="mfn-user-panel-sub">Signed in</span>' +
+            '</div>';
+
+        panel.appendChild(head);
+        panel.appendChild(h('hr', { className: 'mfn-sep' }));
+        panel.appendChild(buildDropdownBody(items));
+        wrap.appendChild(trigger);
+        wrap.appendChild(panel);
+        return wrap;
+    }
+
+    function buildGuestLoginBar(guest) {
+        const wrap = h('div', { className: 'mfn-guest-login-bar' });
+        const form = h('form', { className: 'mfn-login-inline' });
+        form.innerHTML = `
+            <input type="text" name="username" placeholder="E-mail or Nickname" autocomplete="username" required>
+            <input type="password" name="password" placeholder="Password" autocomplete="current-password" required>
+            <button type="submit" class="mfn-btn mfn-btn--primary">${icon('fa-right-to-bracket')} Log In</button>
+        `;
+
+        form.addEventListener('submit', (e) => {
+            e.preventDefault();
+            const u = form.querySelector('input[name="username"]').value;
+            const p = form.querySelector('input[name="password"]').value;
+            const puppet = document.getElementById('legacy-login-puppet');
+            if (puppet) {
+                puppet.querySelector('input[name="UserName"]').value = u;
+                puppet.querySelector('input[name="PassWord"]').value = p;
+                puppet.querySelector('input[name="UserSafe"]').value = '1';
+                puppet.querySelector('input[type="submit"]').click();
+            } else {
+                window.location.href = CONFIG.LOGIN_URL;
+            }
+        });
+
+        wrap.appendChild(form);
+
+        wrap.appendChild(h('a', { className: 'mfn-btn mfn-btn--ghost', href: CONFIG.REGISTER_URL, innerHTML: icon('fa-user-plus') + ' Register' }));
+
+        if (guest.socials.length) {
+            const socialWrap = h('div', { className: 'mfn-dropdown' });
+            const socialTrigger = h('button', {
+                type: 'button', className: 'mfn-action mfn-action--ghost mfn-social-trigger',
+                'aria-haspopup': 'true', 'aria-expanded': 'false',
+                'data-tippy-content': 'Alternative login methods',
+                innerHTML: icon('fa-fingerprint')
+            });
+
+            const socialPanel = h('div', { className: 'mfn-dropdown-panel mfn-social-panel' });
+            const socialRow = h('div', { className: 'mfn-social-row' });
+            guest.socials.forEach(s => {
+                const btn = h('button', { type: 'button', className: 'mfn-social-btn', 'data-service': s.service, 'data-url': s.url });
+                let brandIcon = s.service === 'google' ? '<i class="fa-brands fa-google"></i>' :
+                                s.service === 'facebook' ? '<i class="fa-brands fa-facebook-f"></i>' :
+                                s.service === 'telegram' ? '<i class="fa-brands fa-telegram"></i>' : '<i class="fa-regular fa-globe"></i>';
+                btn.innerHTML = brandIcon + '<span>' + escapeHtml(s.service) + '</span>';
+                socialRow.appendChild(btn);
+            });
+            socialPanel.appendChild(socialRow);
+            socialWrap.appendChild(socialTrigger);
+            socialWrap.appendChild(socialPanel);
+            wrap.appendChild(socialWrap);
+        }
+
+        const mobileTrigger = h('button', { type: 'button', className: 'mfn-action mfn-action--primary mfn-mobile-login-trigger', innerHTML: icon('fa-right-to-bracket') });
+        mobileTrigger.addEventListener('click', () => { window.location.href = CONFIG.LOGIN_URL; });
+        wrap.appendChild(mobileTrigger);
+
+        return wrap;
+    }
+
+    function buildMobileSearchToggle(searchForm) {
+        const searchToggle = h('button', {
+            type: 'button', className: 'mfn-action mfn-search-toggle',
+            'aria-label': 'Toggle search', innerHTML: '<i class="fa-regular fa-magnifying-glass" aria-hidden="true"></i>'
+        });
+        searchToggle.style.display = 'none';
+        searchToggle.addEventListener('click', () => {
+            searchForm.classList.toggle('mfn-search--mobile-open');
+        });
+        return searchToggle;
+    }
+
+    // ─── Build: full nav ─────────────────────────────────────
+    function buildNav(data) {
+        const nav = h('nav', { id: CONFIG.NAV_ID, className: 'mfn', 'aria-label': 'Primary' });
+        const inner = h('div', { className: 'mfn-inner' });
+
+        inner.appendChild(h('a', { className: 'mfn-logo', href: '/', 'aria-label': 'Home', innerHTML: LOGO_SVG }));
+
+        let searchForm = null;
+
+        if (data.loggedIn) {
+            const searchWrap = h('div', { className: 'mfn-search-wrap' });
+            const scopeWrap = h('div', { className: 'mfn-dropdown mfn-scope-dropdown' });
+
+            const scopeTrigger = h('button', { type: 'button', className: 'mfn-scope-trigger', 'aria-haspopup': 'true', 'aria-expanded': 'false' });
+            scopeTrigger.innerHTML = '<span class="mfn-scope-label"><i class="fa-regular fa-folder" aria-hidden="true"></i> Forum</span><i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>';
+
+            const scopePanel = h('div', { className: 'mfn-dropdown-panel mfn-scope-panel' });
+
+            const scopeOptions = [
+                { value: 'forum',   label: 'Forum',    icon: 'fa-regular fa-folder' },
+                { value: 'user',    label: 'Users',    icon: 'fa-regular fa-user' },
+                { value: 'section', label: 'Sections', icon: 'fa-regular fa-layer-group' },
+                { value: 'hashtag', label: 'Hashtags', icon: 'fa-regular fa-hashtag' }
+            ];
+
+            scopeOptions.forEach(opt => {
+                const btn = h('button', { type: 'button', className: 'mfn-dd-link mfn-scope-option', 'data-value': opt.value });
+                btn.innerHTML = `<span class="mfn-dd-link-left">${opt.icon ? `<i class="${opt.icon}"></i>` : ''} ${opt.label}</span>`;
+                scopePanel.appendChild(btn);
+            });
+
+            scopeWrap.appendChild(scopeTrigger);
+            scopeWrap.appendChild(scopePanel);
+            searchWrap.appendChild(scopeWrap);
+
+            const form = h('form', {
+                className: 'mfn-search',
+                action: window.location.origin + '/',
+                method: 'post',
+                role: 'search'
+            });
+            searchForm = form;
+
+            form.innerHTML =
+                '<label class="mfn-search-label" for="mfn-search-input">Search</label>' +
+                '<i class="fa-regular fa-magnifying-glass mfn-search-icon" aria-hidden="true"></i>' +
+                '<input id="mfn-search-input" type="search" name="keywords" ' +
+                    'placeholder="Search forum threads..." autocomplete="off" maxlength="150" required>' +
+                '<input type="hidden" name="act" value="Search">' +
+                '<input type="hidden" name="CODE" value="01">' +
+                (data.sToken ? `<input type="hidden" name="s" value="${escapeHtml(data.sToken)}">` : '');
+
+            searchWrap.appendChild(form);
+
+            const autocompletePanel = h('div', { className: 'mfn-search-autocomplete' });
+            searchWrap.appendChild(autocompletePanel);
+
+            let currentScope = 'forum';
+            let searchTimeout = null;
+            let searchAbort = null;
+            let acResults = [];
+            let acPostResults = [];
+            let acSelectedTag = '';
+            let acViewMode = 'tags'; // 'tags' | 'posts'
+            let acFocusIndex = -1;
+
+            const searchInput = form.querySelector('#mfn-search-input');
+
+            async function selectHashtagAndLoadPosts(tagEntity) {
+                acSelectedTag = tagEntity;
+                acViewMode = 'posts';
+                const displayTag = formatHashtagLabel(tagEntity);
+                autocompletePanel.innerHTML =
+                    '<div class="mfn-ac-header">' +
+                        '<span>Posts with ' + escapeHtml(displayTag) + '</span>' +
+                        '<button type="button" class="mfn-ac-back-btn">All tags</button>' +
+                    '</div>' +
+                    '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading posts…</div>';
+                autocompletePanel.classList.add('is-active');
+
+                try {
+                    acPostResults = await searchPostsByHashtags(tagEntity);
+                } catch (err) {
+                    console.warn('[TopMenu] Hashtag post lookup failed:', err);
+                    acPostResults = [];
+                }
+                renderAutocomplete();
+            }
+
+            async function browseAllHashtags() {
+                acSelectedTag = '';
+                acPostResults = [];
+                acViewMode = 'tags';
+                autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading hashtags…</div>';
+                autocompletePanel.classList.add('is-active');
+                acResults = await listHashtags('');
+                renderAutocomplete();
+            }
+
+            form.addEventListener('submit', (e) => {
+                if (currentScope === 'section') {
+                    e.preventDefault();
+                    const first = autocompletePanel.querySelector('.mfn-ac-item');
+                    if (first) first.click();
+                } else if (currentScope === 'hashtag') {
+                    e.preventDefault();
+                    const raw = searchInput.value.trim();
+                    if (!raw) {
+                        browseAllHashtags();
+                        return;
+                    }
+                    const tags = normalizeHashtagQuery(raw);
+                    selectHashtagAndLoadPosts(tags[0] || raw);
+                }
+            });
+
+            function closeAutocomplete() {
+                autocompletePanel.classList.remove('is-active');
+                acFocusIndex = -1;
+            }
+
+            function renderAutocomplete() {
+                if (!acResults.length && !acPostResults.length && currentScope !== 'section' && currentScope !== 'hashtag') {
+                    closeAutocomplete();
+                    return;
+                }
+                autocompletePanel.innerHTML = '';
+                acFocusIndex = -1;
+
+                if (currentScope === 'hashtag') {
+                    if (acViewMode === 'posts') {
+                        const header = h('div', { className: 'mfn-ac-header' });
+                        header.innerHTML =
+                            '<span>' + escapeHtml(formatHashtagLabel(acSelectedTag) || 'Hashtag posts') + ' (' + acPostResults.length + ')</span>' +
+                            '<button type="button" class="mfn-ac-back-btn">← Tags</button>';
+                        header.querySelector('.mfn-ac-back-btn').addEventListener('mousedown', (e) => {
+                            e.preventDefault();
+                            acViewMode = 'tags';
+                            acPostResults = [];
+                            renderAutocomplete();
+                        });
+                        autocompletePanel.appendChild(header);
+
+                        if (!acPostResults.length) {
+                            autocompletePanel.appendChild(
+                                h('div', { className: 'mfn-ac-empty', textContent: 'No posts found for this hashtag.' })
+                            );
+                        } else {
+                            acPostResults.forEach((post, idx) => {
+                                const link = h('a', {
+                                    href: post.url,
+                                    className: 'mfn-ac-item mfn-ac-topic-item',
+                                    'data-index': String(idx)
+                                });
+                                const groupClass = post.groupClass || 'group-member';
+                                const midAttr = post.authorId ? ` data-mid="${escapeHtml(post.authorId)}"` : '';
+                                link.innerHTML =
+                                    `<span class="mfn-ac-avatar-wrap ${groupClass}"${midAttr}>` +
+                                        buildAcAvatarInnerHtml(post) +
+                                    '</span>' +
+                                    '<span class="mfn-ac-post-body">' +
+                                        '<span class="mfn-ac-topic-title">' +
+                                            (post.date ? '<span class="mfn-ac-date">[' + escapeHtml(post.date) + ']</span> ' : '') +
+                                            escapeHtml(post.topicTitle) +
+                                        '</span>' +
+                                        (post.authorName ? '<span class="mfn-ac-topic-section">by ' + escapeHtml(post.authorName) + '</span>' : '') +
+                                    '</span>';
+                                autocompletePanel.appendChild(link);
+                            });
+                        }
+
+                        formatAllDates(autocompletePanel);
+                        autocompletePanel.classList.add('is-active');
+                        return;
+                    }
+
+                    if (!acResults.length) {
+                        autocompletePanel.appendChild(
+                            h('div', { className: 'mfn-ac-empty', textContent: 'No matching hashtags.' })
+                        );
+                    } else {
+                        autocompletePanel.appendChild(
+                            h('div', { className: 'mfn-ac-header', textContent: 'Hashtag list' })
+                        );
+                        acResults.forEach((tag, i) => {
+                            const tagDisplay = tag.label || formatHashtagLabel(tag.entity);
+                            const item = h('button', {
+                                type: 'button',
+                                className: 'mfn-ac-item',
+                                'data-index': String(i)
+                            });
+                            item.innerHTML =
+                                '<span class="mfn-ac-icon"><i class="fa-regular fa-hashtag" aria-hidden="true"></i></span>' +
+                                '<span class="mfn-ac-name">' + escapeHtml(tagDisplay) + '</span>' +
+                                '<span class="mfn-ac-meta">' + (tag.count || 0) + '</span>';
+                            item.addEventListener('mousedown', (e) => {
+                                e.preventDefault();
+                                searchInput.value = tagDisplay;
+                                selectHashtagAndLoadPosts(tag.entity);
+                            });
+                            autocompletePanel.appendChild(item);
+                        });
+                    }
+
+                    const browse = h('button', {
+                        type: 'button',
+                        className: 'mfn-ac-item mfn-ac-browse-all'
+                    });
+                    browse.innerHTML =
+                        '<span class="mfn-ac-icon"><i class="fa-regular fa-list" aria-hidden="true"></i></span>' +
+                        '<span class="mfn-ac-name">Browse all hashtags…</span>';
+                    browse.addEventListener('mousedown', (e) => {
+                        e.preventDefault();
+                        browseAllHashtags();
+                    });
+                    autocompletePanel.appendChild(browse);
+
+                    autocompletePanel.classList.add('is-active');
+                    return;
+                }
+
+                if (currentScope === 'section') {
+                    cachedSections.filter(s => s.name.toLowerCase().includes(searchInput.value.trim().toLowerCase())).forEach((sec, i) => {
+                        const item = h('a', { href: `/?f=${sec.id}`, className: 'mfn-ac-item', 'data-index': i });
+                        item.innerHTML = `<span class="mfn-ac-icon"><i class="fa-regular fa-folder"></i></span><span class="mfn-ac-name">${escapeHtml(sec.name)}</span>`;
+                        autocompletePanel.appendChild(item);
+                    });
+                } else if (currentScope === 'user') {
+                    acResults.forEach((user, i) => {
+                        const profileUrl = `/?act=Profile&MID=${user.id}`;
+                        const username = user.name || user.nickname || 'User';
+                        const avatarHtml = generateAvatarHtml(user, username, user.id, 26);
+                        const groupClass = getGroupClass(user);
+
+                        const item = h('div', { className: 'mfn-ac-item', 'data-index': i });
+                        item.innerHTML = `
+                            <span class="mfn-ac-avatar-wrap ${groupClass}">${avatarHtml}</span>
+                            <span class="mfn-ac-name">${escapeHtml(username)}</span>
+                            <button type="button" class="mfn-ac-topics-btn" title="View topics by ${escapeHtml(username)}" data-mid="${user.id}">
+                                <i class="fa-regular fa-list" aria-hidden="true"></i>
+                            </button>
+                        `;
+
+                        item.querySelector('.mfn-ac-name').addEventListener('click', () => { window.location.href = profileUrl; });
+
+                        item.querySelector('.mfn-ac-topics-btn').addEventListener('click', async (e) => {
+                            e.preventDefault(); e.stopPropagation();
+                            autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading topics...</div>';
+                            try {
+                                const res = await fetch(`/api.php?starter=${user.id}&threads=1`, { credentials: 'same-origin' });
+                                const data = await res.json();
+                                if (data && data.threads && data.threads.length > 0) {
+                                    autocompletePanel.innerHTML = `<div class="mfn-ac-header">Topics by ${escapeHtml(username)}</div>`;
+                                    data.threads.forEach(t => {
+                                        const tItem = h('a', { href: `/?t=${t.id}`, className: 'mfn-ac-topic-item' });
+                                        tItem.innerHTML = `<span class="mfn-ac-topic-title">${escapeHtml(t.title)}</span><span class="mfn-ac-topic-section">${escapeHtml(t.section_name)}</span>`;
+                                        autocompletePanel.appendChild(tItem);
+                                    });
+                                    const total = parseInt(data.count, 10);
+                                    if (total > data.threads.length) {
+                                        const more = document.createElement('div');
+                                        more.className = 'mfn-ac-empty';
+                                        more.textContent = 'Showing ' + data.threads.length + ' of ' + total + ' topics';
+                                        autocompletePanel.appendChild(more);
+                                    }
+                                } else {
+                                    autocompletePanel.innerHTML = '<div class="mfn-ac-empty">No topics found.</div>';
+                                }
+                            } catch (err) { autocompletePanel.innerHTML = '<div class="mfn-ac-empty">Failed to load topics.</div>'; }
+                        });
+                        autocompletePanel.appendChild(item);
+                    });
+                }
+
+                if (autocompletePanel.children.length > 0) {
+                    autocompletePanel.classList.add('is-active');
+                } else {
+                    closeAutocomplete();
+                }
+            }
+
+            function updateAcFocus(items) {
+                items.forEach((item, i) => { item.classList.toggle('is-focused', i === acFocusIndex); });
+                if (items[acFocusIndex]) items[acFocusIndex].scrollIntoView({ block: 'nearest' });
+            }
+
+            searchInput.addEventListener('input', (e) => {
+                const query = e.target.value.trim();
+                clearTimeout(searchTimeout);
+                if (searchAbort) searchAbort.abort();
+
+                if (currentScope === 'section') {
+                    renderAutocomplete();
+                    if (autocompletePanel.children.length) autocompletePanel.classList.add('is-active');
+                    else closeAutocomplete();
+                    return;
+                }
+
+                if (currentScope === 'hashtag') {
+                    acViewMode = 'tags';
+                    acPostResults = [];
+                    acSelectedTag = '';
+                    if (!query) {
+                        acResults = [];
+                        closeAutocomplete();
+                        return;
+                    }
+                    searchTimeout = setTimeout(async () => {
+                        acResults = await listHashtags(query);
+                        renderAutocomplete();
+                    }, 180);
+                    return;
+                }
+
+                closeAutocomplete();
+                if (query.length < 2) return;
+
+                searchTimeout = setTimeout(async () => {
+                    searchAbort = new AbortController();
+                    try {
+                        const res = await fetch(`/api.php?search&name=${encodeURIComponent(query)}&n=10&cookie=1`, {
+                            credentials: 'include', signal: searchAbort.signal
+                        });
+                        const data = await res.json();
+                        acResults = (data && data.users) ? data.users : [];
+                        renderAutocomplete();
+                    } catch (err) {
+                        if (err.name !== 'AbortError') console.warn('[TopMenu] Search failed:', err);
+                    }
+                }, 300);
+            });
+
+            searchInput.addEventListener('keydown', (e) => {
+                if (!autocompletePanel.classList.contains('is-active')) return;
+                const items = autocompletePanel.querySelectorAll('.mfn-ac-item');
+                if (!items.length) return;
+
+                if (e.key === 'ArrowDown') {
+                    e.preventDefault(); acFocusIndex = (acFocusIndex + 1) % items.length; updateAcFocus(items);
+                } else if (e.key === 'ArrowUp') {
+                    e.preventDefault(); acFocusIndex = (acFocusIndex - 1 + items.length) % items.length; updateAcFocus(items);
+                } else if (e.key === 'Enter' && acFocusIndex >= 0) {
+                    e.preventDefault(); items[acFocusIndex].click();
+                } else if (e.key === 'Escape') {
+                    closeAutocomplete();
+                }
+            });
+
+            searchInput.addEventListener('blur', (e) => {
+                if (e.relatedTarget && autocompletePanel.contains(e.relatedTarget)) return;
+                setTimeout(closeAutocomplete, 200);
+            });
+
+            scopePanel.addEventListener('click', async (e) => {
+                const btn = e.target.closest('.mfn-scope-option');
+                if (!btn) return;
+
+                e.preventDefault();
+                const scope = btn.dataset.value;
+                const label = btn.textContent.trim();
+                const iconHTML = btn.querySelector('i') ? btn.querySelector('i').outerHTML : '';
+
+                scopeTrigger.querySelector('.mfn-scope-label').innerHTML = iconHTML + ' ' + label;
+                scopeWrap.classList.remove(CONFIG.OPEN_CLASS);
+                scopeTrigger.setAttribute('aria-expanded', 'false');
+
+                currentScope = scope;
+                acResults = [];
+                acPostResults = [];
+                acSelectedTag = '';
+                acViewMode = 'tags';
+                searchInput.value = '';
+                closeAutocomplete();
+
+                form.querySelectorAll('input[type="hidden"]').forEach(el => el.remove());
+
+                if (scope === 'forum') {
+                    form.action = window.location.origin + '/';
+                    form.method = 'post';
+                    searchInput.name = 'keywords';
+                    searchInput.placeholder = 'Search forum threads...';
+                    form.insertAdjacentHTML('beforeend', `<input type="hidden" name="act" value="Search"><input type="hidden" name="CODE" value="01">${data.sToken ? `<input type="hidden" name="s" value="${escapeHtml(data.sToken)}">` : ''}`);
+                } else if (scope === 'user') {
+                    form.action = 'https://www.forumcommunity.net/';
+                    form.method = 'get';
+                    searchInput.name = 'keywords';
+                    searchInput.placeholder = 'Search members...';
+                    form.insertAdjacentHTML('beforeend', `<input type="hidden" name="act" value="cerca"><input type="hidden" name="select" value="utente">`);
+                } else if (scope === 'section') {
+                    form.action = 'javascript:void(0)';
+                    form.method = 'get';
+                    searchInput.name = 'dummy';
+                    searchInput.placeholder = 'Filter sections...';
+
+                    if (!cachedSections) {
+                        searchInput.placeholder = 'Loading sections...';
+                        try {
+                            const data = globalThis.ForumApiCache
+                                ? await globalThis.ForumApiCache.get('/api.php')
+                                : await (await fetch('/api.php')).json();
+                            cachedSections = (data && data.sections) || [];
+                        } catch (err) { cachedSections = []; }
+                    }
+                    searchInput.placeholder = 'Filter sections...';
+                } else if (scope === 'hashtag') {
+                    form.action = 'javascript:void(0)';
+                    form.method = 'get';
+                    searchInput.name = 'dummy';
+                    searchInput.placeholder = 'Search hashtags…';
+                }
+
+                searchInput.focus();
+            });
+
+            inner.appendChild(searchWrap);
+
+        } else {
+            inner.appendChild(buildGuestLoginBar(data.guest));
+        }
+
+        const actions = h('div', { className: 'mfn-actions' });
+
+        if (data.loggedIn && searchForm) actions.appendChild(buildMobileSearchToggle(searchForm));
+
+        const themeToggle = h('button', { type: 'button', className: 'mfn-action mfn-theme-toggle', 'data-theme-toggle': '', 'aria-label': 'Toggle theme', 'data-tippy-content': 'Toggle theme' });
+        themeToggle.innerHTML = '<i class="fa-regular fa-sun-bright" aria-hidden="true"></i>';
+        actions.appendChild(themeToggle);
+
+        if (data.loggedIn) {
+            data.actions.forEach(item => actions.appendChild(buildTopAction(item)));
+            actions.appendChild(buildUserDropdown(data.user, data.userDropdown, data.apiUser));
+            actions.appendChild(h('button', {
+                type: 'button', className: 'mfn-action mfn-menu-toggle',
+                'aria-label': 'Open menu', 'aria-expanded': 'false', 'aria-controls': 'mfn-drawer',
+                innerHTML: icon('fa-bars') + '<span class="mfn-menu-dot" aria-hidden="true"></span>'
+            }));
+        }
+
+        inner.appendChild(actions);
+        nav.appendChild(inner);
+        return nav;
+    }
+
+    // ─── Mobile drawer ────────────────────────────────────────
+    function legacySelectorFor(item) {
+        if (item.id && item.id.startsWith('n')) return '#' + item.id;
+        if (item.label === 'Notifications') return '.menuwrap a[id^="n"]';
+        if (item.dataToggle) return '.menuwrap [data-toggle="' + item.dataToggle + '"]';
+        if (item.liClass && item.liClass.includes('st-emoji-notice')) return '.menuwrap .st-emoji-notice a';
+        return null;
+    }
+
+    function buildDrawerLink(item) {
+        const isAction = !item.href || item.href === '#' || /^javascript:/i.test(item.href);
+        const a = h(isAction ? 'button' : 'a', {
+            type: isAction ? 'button' : undefined,
+            className: 'mfn-dd-link mfn-dr-link' + (item.className ? ' ' + item.className : ''),
+            href: isAction ? undefined : item.href,
+            'data-menu-label': item.label
+        });
+        if (item.onclick) a.setAttribute('onclick', item.onclick);
+        if (item.dataToggle) a.setAttribute('data-toggle', item.dataToggle);
+        const sel = legacySelectorFor(item);
+        if (sel) a.setAttribute('data-legacy-selector', sel);
+        a.innerHTML =
+            '<span class="mfn-dd-link-left">' + icon(item.icon) + ' ' + escapeHtml(item.label) + '</span>' +
+            (item.badge ? '<span class="mfn-badge">' + escapeHtml(item.badge) + '</span>' : '');
+        return a;
+    }
+
+    function buildDrawer(data) {
+        const user = data.user;
+        const groupClass = getGroupClass(data.apiUser);
+
+        scrimEl = h('div', { className: 'mfn-scrim' });
+        scrimEl.hidden = true;
+
+        drawerEl = h('aside', {
+            id: 'mfn-drawer', className: 'mfn-drawer', role: 'dialog',
+            'aria-modal': 'true', 'aria-label': 'Main menu'
+        });
+        drawerEl.hidden = true;
+
+        const head = h('div', { className: 'mfn-drawer-head' });
+        head.innerHTML =
+            '<span class="mfn-avatar mfn-avatar--lg mfn-drawer-avatar ' + groupClass + '">' +
+                generateAvatarHtml(data.apiUser, user.username, user.mid, 44) + '</span>' +
+            '<div class="mfn-drawer-meta">' +
+                '<a class="mfn-drawer-name" href="' + escapeHtml(user.profileUrl) + '">' + escapeHtml(user.username) + '</a>' +
+                '<span class="mfn-drawer-sub">Signed in</span>' +
+            '</div>' +
+            '<button type="button" class="mfn-drawer-close" aria-label="Close menu">' + icon('fa-xmark') + '</button>';
+        drawerEl.appendChild(head);
+
+        const form = h('form', {
+            className: 'mfn-drawer-search', action: window.location.origin + '/',
+            method: 'post', role: 'search'
+        });
+        form.innerHTML =
+            icon('fa-magnifying-glass') +
+            '<input type="search" name="keywords" placeholder="Search forum threads..." autocomplete="off" maxlength="150" required aria-label="Search forum threads">' +
+            '<input type="hidden" name="act" value="Search"><input type="hidden" name="CODE" value="01">' +
+            (data.sToken ? '<input type="hidden" name="s" value="' + escapeHtml(data.sToken) + '">' : '');
+        drawerEl.appendChild(form);
+
+        const body = h('div', { className: 'mfn-drawer-body' });
+        data.actions.forEach(item => {
+            if (item.type === 'submenu') body.appendChild(buildDropdownBody([item]));
+            else body.appendChild(buildDrawerLink(item));
+        });
+        if (data.userDropdown && data.userDropdown.length) {
+            body.appendChild(h('div', { className: 'mfn-drawer-section', textContent: 'Account' }));
+            body.appendChild(buildDropdownBody(data.userDropdown));
+        }
+        drawerEl.appendChild(body);
+
+        document.body.appendChild(scrimEl);
+        document.body.appendChild(drawerEl);
+    }
+
+    function attachDrawer() {
+        const toggle = navEl && navEl.querySelector('.mfn-menu-toggle');
+        if (!toggle || !drawerEl) return;
+        const mq = window.matchMedia ? window.matchMedia(MOBILE_MQ) : null;
+        let closeTimer = null;
+
+        function focusables() {
+            return Array.from(drawerEl.querySelectorAll('a[href], button, input, summary'))
+                .filter(el => !el.disabled && el.offsetParent !== null);
+        }
+
+        function openDrawer() {
+            closeAllDropdowns();
+            clearTimeout(closeTimer);
+            drawerEl.hidden = false;
+            scrimEl.hidden = false;
+            requestAnimationFrame(() => {
+                drawerEl.classList.add('is-open');
+                scrimEl.classList.add('is-open');
+            });
+            document.documentElement.classList.add('mfn-drawer-open');
+            toggle.setAttribute('aria-expanded', 'true');
+            toggle.setAttribute('aria-label', 'Close menu');
+            const first = drawerEl.querySelector('.mfn-drawer-close');
+            if (first) first.focus({ preventScroll: true });
+        }
+
+        function closeDrawer(restoreFocus) {
+            if (!drawerEl.classList.contains('is-open')) return;
+            drawerEl.classList.remove('is-open');
+            scrimEl.classList.remove('is-open');
+            document.documentElement.classList.remove('mfn-drawer-open');
+            toggle.setAttribute('aria-expanded', 'false');
+            toggle.setAttribute('aria-label', 'Open menu');
+            closeTimer = setTimeout(() => { drawerEl.hidden = true; scrimEl.hidden = true; }, 260);
+            if (restoreFocus !== false) toggle.focus({ preventScroll: true });
+        }
+
+        toggle.addEventListener('click', () => {
+            if (drawerEl.classList.contains('is-open')) closeDrawer(); else openDrawer();
+        });
+        scrimEl.addEventListener('click', () => closeDrawer());
+
+        drawerEl.addEventListener('click', (e) => {
+            if (e.target.closest('.mfn-drawer-close')) { closeDrawer(); return; }
+
+            const bridge = e.target.closest('[data-legacy-selector]');
+            if (bridge) {
+                e.preventDefault();
+                e.stopPropagation();
+                const legacyEl = document.querySelector(bridge.getAttribute('data-legacy-selector'));
+                if (legacyEl) legacyEl.click();
+                else console.warn('[TopMenu] Legacy target not found:', bridge.getAttribute('data-legacy-selector'));
+                closeDrawer(false);
+                return;
+            }
+
+            const link = e.target.closest('a');
+            if (link && !link.closest('summary')) closeDrawer(false);
+        });
+
+        document.addEventListener('keydown', (e) => {
+            if (!drawerEl.classList.contains('is-open')) return;
+            if (e.key === 'Escape') { closeDrawer(); return; }
+            if (e.key !== 'Tab') return;
+            const items = focusables();
+            if (!items.length) return;
+            const firstEl = items[0], lastEl = items[items.length - 1];
+            if (e.shiftKey && document.activeElement === firstEl) { e.preventDefault(); lastEl.focus(); }
+            else if (!e.shiftKey && document.activeElement === lastEl) { e.preventDefault(); firstEl.focus(); }
+        });
+
+        if (mq) {
+            const onChange = (ev) => { if (!ev.matches) closeDrawer(false); };
+            if (mq.addEventListener) mq.addEventListener('change', onChange);
+            else if (mq.addListener) mq.addListener(onChange);
+        }
+    }
+
+    // ─── Legacy links that Lighthouse reports as "not crawlable" ───────────
+    function sanitizeLegacyAnchors(root) {
+        (root || document).querySelectorAll('a').forEach(function (a) {
+            if (a.hasAttribute('data-ff-neutral')) return;
+            if (a.closest('.lg-outer, .lg-container, #modern-forum-nav, .mfn-drawer')) return;
+            const href = a.getAttribute('href');
+            const noHref = href === null;
+            if (!noHref && !/^javascript:/i.test(href)) return;
+            if (noHref && !a.hasAttribute('onclick') && !a.hasAttribute('target') &&
+                !a.textContent.trim() && !a.querySelector('img, i, span')) return;
+            a.setAttribute('href', '#');
+            a.setAttribute('data-ff-neutral', '');
+        });
+    }
+
+    function initLegacyAnchorCleanup() {
+        document.addEventListener('click', function (e) {
+            const a = e.target.closest && e.target.closest('a[data-ff-neutral]');
+            if (a) e.preventDefault();
+        }, true);
+        const run = function () { sanitizeLegacyAnchors(document); };
+        if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 2500 });
+        else setTimeout(run, 1500);
+        const up = document.getElementById('f_up');
+        if (up && !up.getAttribute('aria-label')) up.setAttribute('aria-label', 'Back to top');
+    }
+
+    function onScroll() {
+        const y = window.scrollY;
+        if (!navEl) return;
+        if (y < CONFIG.SCROLL_THRESHOLD) {
+            navEl.classList.remove(CONFIG.HIDDEN_CLASS, CONFIG.SCROLLED_CLASS);
+        } else {
+            if (y > lastY + CONFIG.SCROLL_DELTA) {
+                navEl.classList.add(CONFIG.HIDDEN_CLASS);
+                closeAllDropdowns();
+            } else if (y < lastY - CONFIG.SCROLL_DELTA) {
+                navEl.classList.remove(CONFIG.HIDDEN_CLASS);
+            }
+            navEl.classList.add(CONFIG.SCROLLED_CLASS);
+        }
+        lastY = y;
+        ticking = false;
+    }
+
+    function requestScroll() {
+        if (!ticking) {
+            window.requestAnimationFrame(onScroll);
+            ticking = true;
+        }
+    }
+
+    function closeAllDropdowns(except) {
+        if (!navEl) return;
+        navEl.querySelectorAll('.mfn-dropdown.mfn--open').forEach(dd => {
+            if (dd === except) return;
+            dd.classList.remove(CONFIG.OPEN_CLASS);
+            const t = dd.querySelector('[aria-expanded="true"]');
+            if (t) t.setAttribute('aria-expanded', 'false');
+        });
+    }
+
+    function attachEventDelegation() {
+        navEl.addEventListener('click', (e) => {
+            const bridge = e.target.closest('[data-legacy-selector]');
+            if (bridge) {
+                e.preventDefault();
+                e.stopPropagation();
+                closeAllDropdowns();
+
+                const legacySelector = bridge.getAttribute('data-legacy-selector');
+                const legacyEl = document.querySelector(legacySelector);
+                if (legacyEl) {
+                    legacyEl.click();
+                } else {
+                    console.warn('[TopMenu] Legacy target not found:', legacySelector);
+                }
+                return;
+            }
+
+            const trigger = e.target.closest('.mfn-user-trigger, .mfn-action--has-menu, .mfn-action--primary, .mfn-scope-trigger, .mfn-social-trigger');
+            if (trigger && navEl.contains(trigger)) {
+                const dd = trigger.closest('.mfn-dropdown');
+                if (!dd || !dd.querySelector('.mfn-dropdown-panel')) return;
+                e.preventDefault();
+                const isOpen = dd.classList.contains(CONFIG.OPEN_CLASS);
+                closeAllDropdowns(dd);
+                if (isOpen) {
+                    dd.classList.remove(CONFIG.OPEN_CLASS);
+                    trigger.setAttribute('aria-expanded', 'false');
+                } else {
+                    dd.classList.add(CONFIG.OPEN_CLASS);
+                    trigger.setAttribute('aria-expanded', 'true');
+                }
+                openDropdownTrigger = isOpen ? null : trigger;
+                return;
+            }
+
+            const social = e.target.closest('.mfn-social-btn[data-service][data-url]');
+            if (social) {
+                e.preventDefault();
+                document.cookie = 'social-login=' + social.dataset.service + '; expires=Wed, 1 Jan 2030 00:00:00 GMT; path=/;';
+                window.location.href = social.dataset.url;
+            }
+        });
+
+        document.addEventListener('click', (e) => {
+            if (navEl && !navEl.contains(e.target)) {
+                closeAllDropdowns();
+                openDropdownTrigger = null;
+            }
+        });
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                closeAllDropdowns();
+                openDropdownTrigger = null;
+            }
+        });
+    }
+
+    async function init() {
+        const menuWrap = document.querySelector(CONFIG.LEGACY_MENU_SELECTOR);
+        if (!menuWrap || document.getElementById(CONFIG.NAV_ID)) return;
+
+        const loggedIn = isLoggedIn();
+        const user = loggedIn ? extractUser() : null;
+
+        let apiUser = null;
+        let apiUserPending = null;
+        if (user && user.mid) {
+            apiUser = peekUserData(user.mid);
+            if (apiUser) {
+                user.username = apiUser.nickname || user.username;
+                user.avatarSrc = apiUser.avatar || user.avatarSrc;
+            } else {
+                apiUserPending = fetchUserData(user.mid);
+            }
+        }
+
+        const userLink = findUserAnchor(menuWrap);
+        const sToken = menuWrap.querySelector('input[name="s"]')?.value || '';
+
+        const data = {
+            loggedIn,
+            search: extractSearch(menuWrap),
+            user,
+            apiUser,
+            sToken,
+            userDropdown: loggedIn && userLink && userLink.nextElementSibling ? extractItems(userLink.nextElementSibling) : [],
+            actions: loggedIn ? extractTopActions(menuWrap, userLink) : [],
+            guest: !loggedIn ? extractGuest(menuWrap) : null
+        };
+
+        navEl = buildNav(data);
+        menuWrap.parentNode.insertBefore(navEl, menuWrap);
+        menuWrap.setAttribute('aria-hidden', 'true');
+        if (loggedIn && user) {
+            buildDrawer(data);
+            attachDrawer();
+        }
+        initLegacyAnchorCleanup();
+        initDateAndHashtagFormatting();
+
+        if (apiUserPending) {
+            apiUserPending.then(function (u) {
+                if (!u || !navEl) return;
+                user.username = u.nickname || user.username;
+                user.avatarSrc = u.avatar || user.avatarSrc;
+                const groupClass = getGroupClass(u);
+                const small = navEl.querySelector('.mfn-user-trigger .mfn-avatar');
+                if (small) {
+                    small.className = 'mfn-avatar ' + groupClass;
+                    small.innerHTML = generateAvatarHtml(u, user.username, user.mid, 32);
+                }
+                const large = navEl.querySelector('.mfn-user-panel-head .mfn-avatar');
+                if (large) {
+                    large.className = 'mfn-avatar mfn-avatar--lg ' + groupClass;
+                    large.innerHTML = generateAvatarHtml(u, user.username, user.mid, 44);
+                }
+                navEl.querySelectorAll('.mfn-user-name, .mfn-user-panel-name').forEach(function (el) {
+                    el.textContent = user.username;
+                });
+                if (drawerEl) {
+                    const dAv = drawerEl.querySelector('.mfn-drawer-avatar');
+                    if (dAv) {
+                        dAv.className = 'mfn-avatar mfn-avatar--lg mfn-drawer-avatar ' + groupClass;
+                        dAv.innerHTML = generateAvatarHtml(u, user.username, user.mid, 44);
+                    }
+                    const dName = drawerEl.querySelector('.mfn-drawer-name');
+                    if (dName) dName.textContent = user.username;
+                }
+            });
+        }
+
+        initHeaderTippys();
+        attachEventDelegation();
+        window.addEventListener('scroll', requestScroll, { passive: true });
+
+        function syncBadges() {
+            menuWrap.querySelectorAll('.left > li.menu > a').forEach(a => {
+                let rawLabel = a.textContent.replace(/\s+/g, ' ').trim();
+                const em = a.querySelector('em');
+                let badge = null;
+
+                if (em && /^\d+$/.test(em.textContent.trim())) {
+                    badge = em.textContent.trim();
+                    rawLabel = rawLabel.replace(badge, '').trim();
+                } else {
+                    const match = rawLabel.match(/\s+(\d+)$/);
+                    if (match) {
+                        badge = match[1];
+                        rawLabel = rawLabel.replace(/\s+\d+$/, '').trim();
+                    }
+                }
+
+                const href = a.getAttribute('href') || '';
+                const label = getEnglishLabel(rawLabel, href, true, a);
+                const modernEl = navEl.querySelector(`.mfn-action[data-menu-label="${label}"]`);
+
+                if (modernEl) {
+                    let badgeEl = modernEl.querySelector('.mfn-badge');
+                    if (badge) {
+                        if (!badgeEl) {
+                            badgeEl = document.createElement('span');
+                            badgeEl.className = 'mfn-badge';
+                            modernEl.appendChild(badgeEl);
+                        }
+                        badgeEl.textContent = badge;
+                    } else if (badgeEl) {
+                        badgeEl.remove();
+                    }
+                }
+
+                const drawerEls = drawerEl ? drawerEl.querySelectorAll(
+                    `.mfn-dr-link[data-menu-label="${label}"], .mfn-submenu-summary[data-menu-label="${label}"]`) : [];
+                drawerEls.forEach(dEl => {
+                    let dBadge = dEl.querySelector('.mfn-badge');
+                    if (badge) {
+                        if (!dBadge) {
+                            dBadge = document.createElement('span');
+                            dBadge.className = 'mfn-badge';
+                            const chev = dEl.querySelector('.mfn-chev');
+                            if (chev) dEl.insertBefore(dBadge, chev); else dEl.appendChild(dBadge);
+                        }
+                        dBadge.textContent = badge;
+                    } else if (dBadge) {
+                        dBadge.remove();
+                    }
+                });
+            });
+
+            const dotHost = navEl.querySelector('.mfn-menu-toggle');
+            if (dotHost) {
+                dotHost.classList.toggle('has-badge', !!navEl.querySelector('.mfn-actions > .mfn-action .mfn-badge, .mfn-actions > .mfn-dropdown > .mfn-action .mfn-badge'));
+            }
+
+            menuWrap.querySelectorAll('.submenu > a').forEach(a => {
+                let label = a.textContent.replace(/\s+/g, ' ').trim();
+                const em = a.querySelector('em');
+                let badge = null;
+                if (em && /^\d+$/.test(em.textContent.trim())) {
+                    badge = em.textContent.trim();
+                    label = label.replace(badge, '').trim();
+                }
+                label = getEnglishLabel(label, a.getAttribute('href') || '', false, a);
+                [navEl, drawerEl].forEach(root => {
+                    const modernEl = root && root.querySelector(`.mfn-submenu-summary[data-menu-label="${label}"]`);
+                    if (!modernEl) return;
+                    let badgeEl = modernEl.querySelector('.mfn-badge');
+                    if (badge) {
+                        if (!badgeEl) {
+                            badgeEl = document.createElement('span'); badgeEl.className = 'mfn-badge';
+                            const chev = modernEl.querySelector('.mfn-chev');
+                            if (chev) modernEl.insertBefore(badgeEl, chev); else modernEl.appendChild(badgeEl);
+                        }
+                        badgeEl.textContent = badge;
+                    } else if (badgeEl) { badgeEl.remove(); }
+                });
+            });
+        }
+
+        syncBadges();
+
+        function rebuildSubmenus() {
+            menuWrap.querySelectorAll('.submenu').forEach(legacySub => {
+                const legacyLink = legacySub.querySelector(':scope > a');
+                if (!legacyLink) return;
+
+                let rawLabel = legacyLink.textContent.replace(/\s+/g, ' ').trim();
+                const em = legacyLink.querySelector('em');
+                if (em) rawLabel = rawLabel.replace(em.textContent.trim(), '').trim();
+
+                const label = getEnglishLabel(rawLabel, legacyLink.getAttribute('href') || '', false, legacyLink);
+                const legacyUl = legacySub.querySelector(':scope > ul');
+                if (!legacyUl) return;
+
+                [navEl, drawerEl].forEach(root => {
+                    const modernSummary = root && root.querySelector(`.mfn-submenu-summary[data-menu-label="${label}"]`);
+                    if (!modernSummary) return;
+                    const modernBody = modernSummary.nextElementSibling;
+                    if (modernBody && modernBody.classList.contains('mfn-submenu-body')) {
+                        modernBody.innerHTML = '';
+                        modernBody.appendChild(buildDropdownBody(extractItems(legacyUl)));
+                    }
+                });
+            });
+        }
+
+        const badgeObserver = new MutationObserver((mutations) => {
+            let needsRebuild = false;
+
+            for (const m of mutations) {
+                if (m.type === 'childList' && m.addedNodes.length > 0) {
+                    const addedLi = Array.from(m.addedNodes).find(n => n.nodeType === 1 && n.tagName === 'LI');
+                    if (addedLi && m.target.tagName === 'UL') {
+                        needsRebuild = true;
+                    }
+                }
+            }
+
+            if (needsRebuild) rebuildSubmenus();
+
+            clearTimeout(badgeObserver._timer);
+            badgeObserver._timer = setTimeout(syncBadges, 100);
+        });
+
+        badgeObserver.observe(menuWrap, { childList: true, subtree: true, characterData: true });
+
+        console.log('[TopMenu] Modern nav built (' + (loggedIn ? 'member' : 'guest') + ')');
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init, { once: true });
+    } else {
+        init();
+    }
+
+    return {
+        init,
+        refreshFormatting: () => runFormattingPass(document),
+        formatDateElement,
+        formatHashtagLabel
+    };
 })();
