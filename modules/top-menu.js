@@ -13,14 +13,15 @@ const ForumTopMenuModule = (function () {
         HIDDEN_CLASS: 'mfn--hidden',
         SCROLLED_CLASS: 'mfn--scrolled',
         OPEN_CLASS: 'mfn--open',
-        SCROLL_THRESHOLD: 80,       // px before hide-on-scroll kicks in
-        SCROLL_DELTA: 8,            // px of movement to flip state
+        SCROLL_THRESHOLD: 80,
+        SCROLL_DELTA: 8,
         SITE_FILTER: 'patestt.forumcommunity.net',
         LOGIN_URL: 'https://accounts.forumcommunity.net/?act=Login&cid=660892',
         REGISTER_URL: 'https://accounts.forumcommunity.net/?act=Reg&cid=660892',
         DATE_SELECTOR: '.mfn-ac-date',
         HASHTAG_SELECTORS: '.mfn-ac-hashtag, .mfn-ac-hashtags a, .topic-tag, mark.ht-entity',
-        TICK_INTERVAL_MS: 60 * 1000
+        TICK_INTERVAL_MS: 60 * 1000,
+        HASHTAG_TTL_MS: 60 * 1000
     });
 
     const LOGO_SVG =
@@ -32,13 +33,13 @@ const ForumTopMenuModule = (function () {
     let lastY = 0;
     let ticking = false;
     let openDropdownTrigger = null;
-    let cachedSections = null; // Cache for the Sections API
-    let drawerEl = null;       // mobile off-canvas menu
+    let cachedSections = null;
+    let drawerEl = null;
     let scrimEl = null;
     let relativeTimeTicker = null;
     let formatObserver = null;
     let scheduledFormatFrame = null;
-    const MOBILE_MQ = '(max-width: 900px)'; // keep in sync with top-menu-mobile.css
+    const MOBILE_MQ = '(max-width: 900px)';
 
     // ─── Helpers ──────────────────────────────────────────────
     const escapeHtml = (str) => {
@@ -70,14 +71,6 @@ const ForumTopMenuModule = (function () {
         return '<i class="fa-' + (style || 'regular') + ' ' + name + '" aria-hidden="true"></i>';
     }
 
-    /**
-     * Excludes:
-     *  - Edit Folders (act=Msg&CODE=07)
-     *  - Archive Messages (act=Msg&CODE=14)
-     *  - Notepad (act=UserCP&CODE=00)
-     *  - Send newsletter (act=newsletter)
-     *  - Notifications from scripts (.sn-open-modal or label match)
-     */
     function isExcludedMenuItem(href, className, label) {
         const u = String(href || '');
         if (
@@ -308,12 +301,33 @@ const ForumTopMenuModule = (function () {
         }
     }
 
+    // ── Sections Loader (via ForumApiCache when available) ───
+    async function loadSections() {
+        if (Array.isArray(cachedSections)) return cachedSections;
+        const cache = globalThis.ForumApiCache;
+        const peeked = cache && typeof cache.peek === 'function' ? cache.peek('/api.php') : null;
+        if (peeked && Array.isArray(peeked.sections)) {
+            cachedSections = peeked.sections;
+            return cachedSections;
+        }
+        try {
+            const payload = cache && typeof cache.get === 'function'
+                ? await cache.get('/api.php')
+                : await (await fetch('/api.php', { credentials: 'same-origin' })).json();
+            cachedSections = (payload && Array.isArray(payload.sections)) ? payload.sections : [];
+        } catch (err) {
+            console.warn('[TopMenu] Failed to load sections:', err);
+            cachedSections = [];
+        }
+        return cachedSections;
+    }
+
     // ── Hashtag GraphQL & Post Lookup Helpers ───────────────
     const HASHTAG_GQL = window.location.search.indexOf('localEnv') !== -1
         ? 'http://localhost:8443/graphql-http'
         : 'https://script.forumfree.it:8443/i/graphql-http';
 
-    let _hashtagEntriesCachePromise = null;
+    let _hashtagEntriesCache = null; // { entries, fetchedAt, promise }
 
     async function getInnovationToken() {
         const cache = window.innovationTokenCache;
@@ -356,61 +370,75 @@ const ForumTopMenuModule = (function () {
         return null;
     }
 
-    async function fetchAllHashtagEntries() {
-        if (!_hashtagEntriesCachePromise) {
-            const communityId = window.Commons && window.Commons.forum && window.Commons.forum.cid;
-            if (!communityId) return [];
-
-            const token = await getInnovationToken();
-            const query =
-                'query GetHashtags($communityId: String!) {' +
-                '  getHashtags(communityId: $communityId) {' +
-                '    userId' +
-                '    entities' +
-                '    sectionId' +
-                '    topicId' +
-                '    startPostId' +
-                '    postId' +
-                '    date' +
-                '  }' +
-                '}';
-
-            const headers = {
-                'Content-Type': 'application/json',
-                'X-GQL-Operation': 'query:GetHashtags'
-            };
-            if (token) headers.Authorization = 'Bearer ' + token;
-
-            _hashtagEntriesCachePromise = fetch(HASHTAG_GQL, {
-                method: 'POST',
-                headers: headers,
-                credentials: 'include',
-                body: JSON.stringify({
-                    query: query,
-                    variables: { communityId: communityId },
-                    operationName: 'GetHashtags'
-                })
-            })
-                .then(res => res.json())
-                .then(json => {
-                    if (json && json.errors) {
-                        throw new Error(JSON.stringify(json.errors));
-                    }
-                    return (json && json.data && json.data.getHashtags) || [];
-                })
-                .catch(err => {
-                    _hashtagEntriesCachePromise = null;
-                    console.warn('[TopMenu] getHashtags failed', err);
-                    return [];
-                });
+    async function fetchAllHashtagEntries(forceRefresh = false) {
+        const now = Date.now();
+        if (!forceRefresh && _hashtagEntriesCache) {
+            if (_hashtagEntriesCache.promise) return _hashtagEntriesCache.promise;
+            if (now - _hashtagEntriesCache.fetchedAt < CONFIG.HASHTAG_TTL_MS) {
+                return _hashtagEntriesCache.entries;
+            }
         }
 
-        return _hashtagEntriesCachePromise;
+        const communityId = window.Commons && window.Commons.forum && window.Commons.forum.cid;
+        if (!communityId) return [];
+
+        const promise = (async () => {
+            try {
+                const token = await getInnovationToken();
+                const query =
+                    'query GetHashtags($communityId: String!) {' +
+                    '  getHashtags(communityId: $communityId) {' +
+                    '    userId' +
+                    '    entities' +
+                    '    sectionId' +
+                    '    topicId' +
+                    '    startPostId' +
+                    '    postId' +
+                    '    date' +
+                    '  }' +
+                    '}';
+
+                const headers = {
+                    'Content-Type': 'application/json',
+                    'X-GQL-Operation': 'query:GetHashtags'
+                };
+                if (token) headers.Authorization = 'Bearer ' + token;
+
+                const res = await fetch(HASHTAG_GQL, {
+                    method: 'POST',
+                    headers: headers,
+                    credentials: 'include',
+                    body: JSON.stringify({
+                        query: query,
+                        variables: { communityId: communityId },
+                        operationName: 'GetHashtags'
+                    })
+                });
+                const json = await res.json();
+                if (json && json.errors) {
+                    throw new Error(JSON.stringify(json.errors));
+                }
+                const entries = (json && json.data && json.data.getHashtags) || [];
+                _hashtagEntriesCache = { entries, fetchedAt: Date.now(), promise: null };
+                return entries;
+            } catch (err) {
+                _hashtagEntriesCache = null;
+                console.warn('[TopMenu] getHashtags failed', err);
+                return [];
+            }
+        })();
+
+        _hashtagEntriesCache = {
+            entries: (_hashtagEntriesCache && _hashtagEntriesCache.entries) || [],
+            fetchedAt: 0,
+            promise
+        };
+        return promise;
     }
 
-    async function listHashtags(startsWith) {
+    async function listHashtags(startsWith, forceRefresh = false) {
         const needle = String(startsWith || '').trim().replace(/^#+/, '').replace(/_+/g, ' ').toLowerCase();
-        const entries = await fetchAllHashtagEntries();
+        const entries = await fetchAllHashtagEntries(forceRefresh);
         const counts = new Map();
 
         entries.forEach(entry => {
@@ -780,7 +808,6 @@ const ForumTopMenuModule = (function () {
         return { mid, avatarSrc, username, profileUrl };
     }
 
-    // ─── Recursive menu-item extractor ────────────────────────
     function extractItems(ul) {
         const out = [];
         for (const li of ul.children) {
@@ -843,7 +870,6 @@ const ForumTopMenuModule = (function () {
         return cleanSeparators(out);
     }
 
-    // ─── Labels that never depend on the forum language ──────────────────
     const MOD_CODE_LABELS = {
         '00': 'Close this topic', '05': 'Edit this Topic', '16': 'Pin / unpin topic',
         '18': 'Announcement', '02': 'Move this topic', '03': 'Delete this topic',
@@ -985,7 +1011,6 @@ const ForumTopMenuModule = (function () {
         return originalLabel;
     }
 
-    // ─── Top-level actions (Messenger / Topics / … / Admin) ──
     function extractTopActions(menuWrap, userLink) {
         const out = [];
         for (const li of menuWrap.querySelectorAll('.left > li.menu')) {
@@ -1211,7 +1236,6 @@ const ForumTopMenuModule = (function () {
         });
 
         wrap.appendChild(form);
-
         wrap.appendChild(h('a', { className: 'mfn-btn mfn-btn--ghost', href: CONFIG.REGISTER_URL, innerHTML: icon('fa-user-plus') + ' Register' }));
 
         if (guest.socials.length) {
@@ -1258,6 +1282,446 @@ const ForumTopMenuModule = (function () {
         return searchToggle;
     }
 
+    // ── Shared Search Controller (Desktop + Mobile Drawer) ───
+    function createSearchController(opts) {
+        const {
+            sToken,
+            inputId,
+            placeholderDefault = 'Search forum threads...',
+            wrapperClass = 'mfn-search-wrap',
+            formClass = 'mfn-search',
+            panelClass = 'mfn-search-autocomplete'
+        } = opts;
+
+        const searchWrap = h('div', { className: wrapperClass });
+        const scopeWrap = h('div', { className: 'mfn-dropdown mfn-scope-dropdown' });
+
+        const scopeTrigger = h('button', {
+            type: 'button',
+            className: 'mfn-scope-trigger',
+            'aria-haspopup': 'true',
+            'aria-expanded': 'false'
+        });
+        scopeTrigger.innerHTML = '<span class="mfn-scope-label"><i class="fa-regular fa-folder" aria-hidden="true"></i> Forum</span><i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>';
+
+        const scopePanel = h('div', { className: 'mfn-dropdown-panel mfn-scope-panel' });
+        const scopeOptions = [
+            { value: 'forum',   label: 'Forum',    icon: 'fa-regular fa-folder' },
+            { value: 'user',    label: 'Users',    icon: 'fa-regular fa-user' },
+            { value: 'section', label: 'Sections', icon: 'fa-regular fa-layer-group' },
+            { value: 'hashtag', label: 'Hashtags', icon: 'fa-regular fa-hashtag' }
+        ];
+
+        scopeOptions.forEach(opt => {
+            const btn = h('button', { type: 'button', className: 'mfn-dd-link mfn-scope-option', 'data-value': opt.value });
+            btn.innerHTML = `<span class="mfn-dd-link-left"><i class="${opt.icon}"></i> ${opt.label}</span>`;
+            scopePanel.appendChild(btn);
+        });
+
+        scopeWrap.appendChild(scopeTrigger);
+        scopeWrap.appendChild(scopePanel);
+        searchWrap.appendChild(scopeWrap);
+
+        const form = h('form', {
+            className: formClass,
+            action: window.location.origin + '/',
+            method: 'post',
+            role: 'search'
+        });
+
+        const labelAttrs = { className: 'mfn-search-label' };
+        if (inputId) labelAttrs.for = inputId;
+
+        const inputAttrs = {
+            type: 'search',
+            name: 'keywords',
+            placeholder: placeholderDefault,
+            autocomplete: 'off',
+            maxlength: '150',
+            required: true
+        };
+        if (inputId) inputAttrs.id = inputId;
+
+        const searchInput = h('input', inputAttrs);
+        const hiddenAct = h('input', { type: 'hidden', name: 'act', value: 'Search' });
+        const hiddenCode = h('input', { type: 'hidden', name: 'CODE', value: '01' });
+
+        form.appendChild(h('label', labelAttrs, 'Search'));
+        form.appendChild(h('i', { className: 'fa-regular fa-magnifying-glass mfn-search-icon', 'aria-hidden': 'true' }));
+        form.appendChild(searchInput);
+        form.appendChild(hiddenAct);
+        form.appendChild(hiddenCode);
+        if (sToken) {
+            form.appendChild(h('input', { type: 'hidden', name: 's', value: sToken }));
+        }
+
+        searchWrap.appendChild(form);
+
+        const autocompletePanel = h('div', { className: panelClass });
+        searchWrap.appendChild(autocompletePanel);
+
+        let currentScope = 'forum';
+        let searchTimeout = null;
+        let searchAbort = null;
+        let acResults = [];
+        let acPostResults = [];
+        let acSelectedTag = '';
+        let acViewMode = 'tags'; // 'tags' | 'posts'
+        let acFocusIndex = -1;
+
+        function closeAutocomplete() {
+            autocompletePanel.classList.remove('is-active');
+            acFocusIndex = -1;
+        }
+
+        async function selectHashtagAndLoadPosts(tagEntity) {
+            acSelectedTag = tagEntity;
+            acViewMode = 'posts';
+            const displayTag = formatHashtagLabel(tagEntity);
+            autocompletePanel.innerHTML =
+                '<div class="mfn-ac-header">' +
+                    '<span>Posts with ' + escapeHtml(displayTag) + '</span>' +
+                    '<button type="button" class="mfn-ac-back-btn">All tags</button>' +
+                '</div>' +
+                '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading posts…</div>';
+            autocompletePanel.classList.add('is-active');
+
+            try {
+                acPostResults = await searchPostsByHashtags(tagEntity);
+            } catch (err) {
+                console.warn('[TopMenu] Hashtag post lookup failed:', err);
+                acPostResults = [];
+            }
+            renderAutocomplete();
+        }
+
+        async function browseAllHashtags(forceRefresh = false) {
+            acSelectedTag = '';
+            acPostResults = [];
+            acViewMode = 'tags';
+            autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading hashtags…</div>';
+            autocompletePanel.classList.add('is-active');
+            acResults = await listHashtags('', forceRefresh);
+            renderAutocomplete();
+        }
+
+        function renderAutocomplete() {
+            if (!acResults.length && !acPostResults.length && currentScope !== 'section' && currentScope !== 'hashtag') {
+                closeAutocomplete();
+                return;
+            }
+            autocompletePanel.innerHTML = '';
+            acFocusIndex = -1;
+
+            if (currentScope === 'hashtag') {
+                if (acViewMode === 'posts') {
+                    const header = h('div', { className: 'mfn-ac-header' });
+                    header.innerHTML =
+                        '<span>' + escapeHtml(formatHashtagLabel(acSelectedTag) || 'Hashtag posts') + ' (' + acPostResults.length + ')</span>' +
+                        '<button type="button" class="mfn-ac-back-btn">← Tags</button>';
+                    header.querySelector('.mfn-ac-back-btn').addEventListener('mousedown', (e) => {
+                        e.preventDefault();
+                        acViewMode = 'tags';
+                        acPostResults = [];
+                        renderAutocomplete();
+                    });
+                    autocompletePanel.appendChild(header);
+
+                    if (!acPostResults.length) {
+                        autocompletePanel.appendChild(
+                            h('div', { className: 'mfn-ac-empty', textContent: 'No posts found for this hashtag.' })
+                        );
+                    } else {
+                        acPostResults.forEach((post, idx) => {
+                            const link = h('a', {
+                                href: post.url,
+                                className: 'mfn-ac-item mfn-ac-topic-item',
+                                'data-index': String(idx)
+                            });
+                            const groupClass = post.groupClass || 'group-member';
+                            const midAttr = post.authorId ? ` data-mid="${escapeHtml(post.authorId)}"` : '';
+                            link.innerHTML =
+                                `<span class="mfn-ac-avatar-wrap ${groupClass}"${midAttr}>` +
+                                    buildAcAvatarInnerHtml(post) +
+                                '</span>' +
+                                '<span class="mfn-ac-post-body">' +
+                                    '<span class="mfn-ac-topic-title">' +
+                                        (post.date ? '<span class="mfn-ac-date">[' + escapeHtml(post.date) + ']</span> ' : '') +
+                                        escapeHtml(post.topicTitle) +
+                                    '</span>' +
+                                    (post.authorName ? '<span class="mfn-ac-topic-section">by ' + escapeHtml(post.authorName) + '</span>' : '') +
+                                '</span>';
+                            autocompletePanel.appendChild(link);
+                        });
+                    }
+
+                    formatAllDates(autocompletePanel);
+                    autocompletePanel.classList.add('is-active');
+                    return;
+                }
+
+                if (!acResults.length) {
+                    autocompletePanel.appendChild(
+                        h('div', { className: 'mfn-ac-empty', textContent: 'No matching hashtags.' })
+                    );
+                } else {
+                    autocompletePanel.appendChild(
+                        h('div', { className: 'mfn-ac-header', textContent: 'Hashtag list' })
+                    );
+                    acResults.forEach((tag, i) => {
+                        const tagDisplay = tag.label || formatHashtagLabel(tag.entity);
+                        const item = h('button', {
+                            type: 'button',
+                            className: 'mfn-ac-item',
+                            'data-index': String(i)
+                        });
+                        item.innerHTML =
+                            '<span class="mfn-ac-icon"><i class="fa-regular fa-hashtag" aria-hidden="true"></i></span>' +
+                            '<span class="mfn-ac-name">' + escapeHtml(tagDisplay) + '</span>' +
+                            '<span class="mfn-ac-meta">' + (tag.count || 0) + '</span>';
+                        item.addEventListener('mousedown', (e) => {
+                            e.preventDefault();
+                            searchInput.value = tagDisplay;
+                            selectHashtagAndLoadPosts(tag.entity);
+                        });
+                        autocompletePanel.appendChild(item);
+                    });
+                }
+
+                const browse = h('button', {
+                    type: 'button',
+                    className: 'mfn-ac-item mfn-ac-browse-all'
+                });
+                browse.innerHTML =
+                    '<span class="mfn-ac-icon"><i class="fa-regular fa-list" aria-hidden="true"></i></span>' +
+                    '<span class="mfn-ac-name">Browse all hashtags…</span>';
+                browse.addEventListener('mousedown', (e) => {
+                    e.preventDefault();
+                    browseAllHashtags(true);
+                });
+                autocompletePanel.appendChild(browse);
+
+                autocompletePanel.classList.add('is-active');
+                return;
+            }
+
+            if (currentScope === 'section') {
+                const needle = searchInput.value.trim().toLowerCase();
+                (cachedSections || [])
+                    .filter(s => !needle || s.name.toLowerCase().includes(needle))
+                    .forEach((sec, i) => {
+                        const item = h('a', { href: `/?f=${sec.id}`, className: 'mfn-ac-item', 'data-index': i });
+                        item.innerHTML = `<span class="mfn-ac-icon"><i class="fa-regular fa-folder"></i></span><span class="mfn-ac-name">${escapeHtml(sec.name)}</span>`;
+                        autocompletePanel.appendChild(item);
+                    });
+            } else if (currentScope === 'user') {
+                acResults.forEach((user, i) => {
+                    const profileUrl = `/?act=Profile&MID=${user.id}`;
+                    const username = user.name || user.nickname || 'User';
+                    const avatarHtml = generateAvatarHtml(user, username, user.id, 26);
+                    const groupClass = getGroupClass(user);
+
+                    const item = h('div', { className: 'mfn-ac-item', 'data-index': i });
+                    item.innerHTML = `
+                        <span class="mfn-ac-avatar-wrap ${groupClass}">${avatarHtml}</span>
+                        <span class="mfn-ac-name">${escapeHtml(username)}</span>
+                        <button type="button" class="mfn-ac-topics-btn" title="View topics by ${escapeHtml(username)}" data-mid="${user.id}">
+                            <i class="fa-regular fa-list" aria-hidden="true"></i>
+                        </button>
+                    `;
+
+                    item.querySelector('.mfn-ac-name').addEventListener('click', () => { window.location.href = profileUrl; });
+
+                    item.querySelector('.mfn-ac-topics-btn').addEventListener('click', async (e) => {
+                        e.preventDefault(); e.stopPropagation();
+                        autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading topics...</div>';
+                        try {
+                            const res = await fetch(`/api.php?starter=${user.id}&threads=1`, { credentials: 'same-origin' });
+                            const data = await res.json();
+                            if (data && data.threads && data.threads.length > 0) {
+                                autocompletePanel.innerHTML = `<div class="mfn-ac-header">Topics by ${escapeHtml(username)}</div>`;
+                                data.threads.forEach(t => {
+                                    const tItem = h('a', { href: `/?t=${t.id}`, className: 'mfn-ac-topic-item' });
+                                    tItem.innerHTML = `<span class="mfn-ac-topic-title">${escapeHtml(t.title)}</span><span class="mfn-ac-topic-section">${escapeHtml(t.section_name)}</span>`;
+                                    autocompletePanel.appendChild(tItem);
+                                });
+                                const total = parseInt(data.count, 10);
+                                if (total > data.threads.length) {
+                                    const more = document.createElement('div');
+                                    more.className = 'mfn-ac-empty';
+                                    more.textContent = 'Showing ' + data.threads.length + ' of ' + total + ' topics';
+                                    autocompletePanel.appendChild(more);
+                                }
+                            } else {
+                                autocompletePanel.innerHTML = '<div class="mfn-ac-empty">No topics found.</div>';
+                            }
+                        } catch (err) { autocompletePanel.innerHTML = '<div class="mfn-ac-empty">Failed to load topics.</div>'; }
+                    });
+                    autocompletePanel.appendChild(item);
+                });
+            }
+
+            if (autocompletePanel.children.length > 0) {
+                autocompletePanel.classList.add('is-active');
+            } else {
+                closeAutocomplete();
+            }
+        }
+
+        function updateAcFocus(items) {
+            items.forEach((item, i) => { item.classList.toggle('is-focused', i === acFocusIndex); });
+            if (items[acFocusIndex]) items[acFocusIndex].scrollIntoView({ block: 'nearest' });
+        }
+
+        form.addEventListener('submit', (e) => {
+            if (currentScope === 'section') {
+                e.preventDefault();
+                const first = autocompletePanel.querySelector('.mfn-ac-item');
+                if (first) first.click();
+            } else if (currentScope === 'hashtag') {
+                e.preventDefault();
+                const raw = searchInput.value.trim();
+                if (!raw) {
+                    browseAllHashtags();
+                    return;
+                }
+                const tags = normalizeHashtagQuery(raw);
+                selectHashtagAndLoadPosts(tags[0] || raw);
+            }
+        });
+
+        searchInput.addEventListener('input', (e) => {
+            const query = e.target.value.trim();
+            clearTimeout(searchTimeout);
+            if (searchAbort) searchAbort.abort();
+
+            if (currentScope === 'section') {
+                renderAutocomplete();
+                if (autocompletePanel.children.length) autocompletePanel.classList.add('is-active');
+                else closeAutocomplete();
+                return;
+            }
+
+            if (currentScope === 'hashtag') {
+                acViewMode = 'tags';
+                acPostResults = [];
+                acSelectedTag = '';
+                if (!query) {
+                    acResults = [];
+                    closeAutocomplete();
+                    return;
+                }
+                searchTimeout = setTimeout(async () => {
+                    acResults = await listHashtags(query);
+                    renderAutocomplete();
+                }, 180);
+                return;
+            }
+
+            closeAutocomplete();
+            if (query.length < 2) return;
+
+            searchTimeout = setTimeout(async () => {
+                searchAbort = new AbortController();
+                try {
+                    const res = await fetch(`/api.php?search&name=${encodeURIComponent(query)}&n=10&cookie=1`, {
+                        credentials: 'include', signal: searchAbort.signal
+                    });
+                    const data = await res.json();
+                    acResults = (data && data.users) ? data.users : [];
+                    renderAutocomplete();
+                } catch (err) {
+                    if (err.name !== 'AbortError') console.warn('[TopMenu] Search failed:', err);
+                }
+            }, 300);
+        });
+
+        searchInput.addEventListener('keydown', (e) => {
+            if (!autocompletePanel.classList.contains('is-active')) return;
+            const items = autocompletePanel.querySelectorAll('.mfn-ac-item');
+            if (!items.length) return;
+
+            if (e.key === 'ArrowDown') {
+                e.preventDefault(); acFocusIndex = (acFocusIndex + 1) % items.length; updateAcFocus(items);
+            } else if (e.key === 'ArrowUp') {
+                e.preventDefault(); acFocusIndex = (acFocusIndex - 1 + items.length) % items.length; updateAcFocus(items);
+            } else if (e.key === 'Enter' && acFocusIndex >= 0) {
+                e.preventDefault(); items[acFocusIndex].click();
+            } else if (e.key === 'Escape') {
+                closeAutocomplete();
+            }
+        });
+
+        searchWrap.addEventListener('focusout', (e) => {
+            const nextFocused = e.relatedTarget;
+            if (nextFocused && searchWrap.contains(nextFocused)) return;
+            setTimeout(() => {
+                if (!searchWrap.contains(document.activeElement)) {
+                    closeAutocomplete();
+                }
+            }, 0);
+        });
+
+        scopePanel.addEventListener('click', async (e) => {
+            const btn = e.target.closest('.mfn-scope-option');
+            if (!btn) return;
+
+            e.preventDefault();
+            const scope = btn.dataset.value;
+            const label = btn.textContent.trim();
+            const iconHTML = btn.querySelector('i') ? btn.querySelector('i').outerHTML : '';
+
+            scopeTrigger.querySelector('.mfn-scope-label').innerHTML = iconHTML + ' ' + label;
+            scopeWrap.classList.remove(CONFIG.OPEN_CLASS);
+            scopeTrigger.setAttribute('aria-expanded', 'false');
+
+            currentScope = scope;
+            acResults = [];
+            acPostResults = [];
+            acSelectedTag = '';
+            acViewMode = 'tags';
+            searchInput.value = '';
+            closeAutocomplete();
+
+            form.querySelectorAll('input[type="hidden"]').forEach(el => el.remove());
+
+            if (scope === 'forum') {
+                form.action = window.location.origin + '/';
+                form.method = 'post';
+                searchInput.name = 'keywords';
+                searchInput.placeholder = 'Search forum threads...';
+                form.insertAdjacentHTML('beforeend', `<input type="hidden" name="act" value="Search"><input type="hidden" name="CODE" value="01">${sToken ? `<input type="hidden" name="s" value="${escapeHtml(sToken)}">` : ''}`);
+            } else if (scope === 'user') {
+                form.action = 'https://www.forumcommunity.net/';
+                form.method = 'get';
+                searchInput.name = 'keywords';
+                searchInput.placeholder = 'Search members...';
+                form.insertAdjacentHTML('beforeend', `<input type="hidden" name="act" value="cerca"><input type="hidden" name="select" value="utente">`);
+            } else if (scope === 'section') {
+                form.action = 'javascript:void(0)';
+                form.method = 'get';
+                searchInput.name = 'dummy';
+                searchInput.placeholder = 'Loading sections...';
+                await loadSections();
+                searchInput.placeholder = 'Filter sections...';
+            } else if (scope === 'hashtag') {
+                form.action = 'javascript:void(0)';
+                form.method = 'get';
+                searchInput.name = 'dummy';
+                searchInput.placeholder = 'Search hashtags…';
+            }
+
+            searchInput.focus();
+        });
+
+        return {
+            element: searchWrap,
+            form,
+            input: searchInput,
+            closeAutocomplete
+        };
+    }
+
     // ─── Build: full nav ─────────────────────────────────────
     function buildNav(data) {
         const nav = h('nav', { id: CONFIG.NAV_ID, className: 'mfn', 'aria-label': 'Primary' });
@@ -1268,412 +1732,16 @@ const ForumTopMenuModule = (function () {
         let searchForm = null;
 
         if (data.loggedIn) {
-            const searchWrap = h('div', { className: 'mfn-search-wrap' });
-            const scopeWrap = h('div', { className: 'mfn-dropdown mfn-scope-dropdown' });
-
-            const scopeTrigger = h('button', { type: 'button', className: 'mfn-scope-trigger', 'aria-haspopup': 'true', 'aria-expanded': 'false' });
-            scopeTrigger.innerHTML = '<span class="mfn-scope-label"><i class="fa-regular fa-folder" aria-hidden="true"></i> Forum</span><i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>';
-
-            const scopePanel = h('div', { className: 'mfn-dropdown-panel mfn-scope-panel' });
-
-            const scopeOptions = [
-                { value: 'forum',   label: 'Forum',    icon: 'fa-regular fa-folder' },
-                { value: 'user',    label: 'Users',    icon: 'fa-regular fa-user' },
-                { value: 'section', label: 'Sections', icon: 'fa-regular fa-layer-group' },
-                { value: 'hashtag', label: 'Hashtags', icon: 'fa-regular fa-hashtag' }
-            ];
-
-            scopeOptions.forEach(opt => {
-                const btn = h('button', { type: 'button', className: 'mfn-dd-link mfn-scope-option', 'data-value': opt.value });
-                btn.innerHTML = `<span class="mfn-dd-link-left">${opt.icon ? `<i class="${opt.icon}"></i>` : ''} ${opt.label}</span>`;
-                scopePanel.appendChild(btn);
+            const desktopSearch = createSearchController({
+                sToken: data.sToken,
+                inputId: 'mfn-search-input',
+                placeholderDefault: 'Search forum threads...',
+                wrapperClass: 'mfn-search-wrap',
+                formClass: 'mfn-search',
+                panelClass: 'mfn-search-autocomplete'
             });
-
-            scopeWrap.appendChild(scopeTrigger);
-            scopeWrap.appendChild(scopePanel);
-            searchWrap.appendChild(scopeWrap);
-
-            const form = h('form', {
-                className: 'mfn-search',
-                action: window.location.origin + '/',
-                method: 'post',
-                role: 'search'
-            });
-            searchForm = form;
-
-            form.innerHTML =
-                '<label class="mfn-search-label" for="mfn-search-input">Search</label>' +
-                '<i class="fa-regular fa-magnifying-glass mfn-search-icon" aria-hidden="true"></i>' +
-                '<input id="mfn-search-input" type="search" name="keywords" ' +
-                    'placeholder="Search forum threads..." autocomplete="off" maxlength="150" required>' +
-                '<input type="hidden" name="act" value="Search">' +
-                '<input type="hidden" name="CODE" value="01">' +
-                (data.sToken ? `<input type="hidden" name="s" value="${escapeHtml(data.sToken)}">` : '');
-
-            searchWrap.appendChild(form);
-
-            const autocompletePanel = h('div', { className: 'mfn-search-autocomplete' });
-            searchWrap.appendChild(autocompletePanel);
-
-            let currentScope = 'forum';
-            let searchTimeout = null;
-            let searchAbort = null;
-            let acResults = [];
-            let acPostResults = [];
-            let acSelectedTag = '';
-            let acViewMode = 'tags'; // 'tags' | 'posts'
-            let acFocusIndex = -1;
-
-            const searchInput = form.querySelector('#mfn-search-input');
-
-            async function selectHashtagAndLoadPosts(tagEntity) {
-                acSelectedTag = tagEntity;
-                acViewMode = 'posts';
-                const displayTag = formatHashtagLabel(tagEntity);
-                autocompletePanel.innerHTML =
-                    '<div class="mfn-ac-header">' +
-                        '<span>Posts with ' + escapeHtml(displayTag) + '</span>' +
-                        '<button type="button" class="mfn-ac-back-btn">All tags</button>' +
-                    '</div>' +
-                    '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading posts…</div>';
-                autocompletePanel.classList.add('is-active');
-
-                try {
-                    acPostResults = await searchPostsByHashtags(tagEntity);
-                } catch (err) {
-                    console.warn('[TopMenu] Hashtag post lookup failed:', err);
-                    acPostResults = [];
-                }
-                renderAutocomplete();
-            }
-
-            async function browseAllHashtags() {
-                acSelectedTag = '';
-                acPostResults = [];
-                acViewMode = 'tags';
-                autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading hashtags…</div>';
-                autocompletePanel.classList.add('is-active');
-                acResults = await listHashtags('');
-                renderAutocomplete();
-            }
-
-            form.addEventListener('submit', (e) => {
-                if (currentScope === 'section') {
-                    e.preventDefault();
-                    const first = autocompletePanel.querySelector('.mfn-ac-item');
-                    if (first) first.click();
-                } else if (currentScope === 'hashtag') {
-                    e.preventDefault();
-                    const raw = searchInput.value.trim();
-                    if (!raw) {
-                        browseAllHashtags();
-                        return;
-                    }
-                    const tags = normalizeHashtagQuery(raw);
-                    selectHashtagAndLoadPosts(tags[0] || raw);
-                }
-            });
-
-            function closeAutocomplete() {
-                autocompletePanel.classList.remove('is-active');
-                acFocusIndex = -1;
-            }
-
-            function renderAutocomplete() {
-                if (!acResults.length && !acPostResults.length && currentScope !== 'section' && currentScope !== 'hashtag') {
-                    closeAutocomplete();
-                    return;
-                }
-                autocompletePanel.innerHTML = '';
-                acFocusIndex = -1;
-
-                if (currentScope === 'hashtag') {
-                    if (acViewMode === 'posts') {
-                        const header = h('div', { className: 'mfn-ac-header' });
-                        header.innerHTML =
-                            '<span>' + escapeHtml(formatHashtagLabel(acSelectedTag) || 'Hashtag posts') + ' (' + acPostResults.length + ')</span>' +
-                            '<button type="button" class="mfn-ac-back-btn">← Tags</button>';
-                        header.querySelector('.mfn-ac-back-btn').addEventListener('mousedown', (e) => {
-                            e.preventDefault();
-                            acViewMode = 'tags';
-                            acPostResults = [];
-                            renderAutocomplete();
-                        });
-                        autocompletePanel.appendChild(header);
-
-                        if (!acPostResults.length) {
-                            autocompletePanel.appendChild(
-                                h('div', { className: 'mfn-ac-empty', textContent: 'No posts found for this hashtag.' })
-                            );
-                        } else {
-                            acPostResults.forEach((post, idx) => {
-                                const link = h('a', {
-                                    href: post.url,
-                                    className: 'mfn-ac-item mfn-ac-topic-item',
-                                    'data-index': String(idx)
-                                });
-                                const groupClass = post.groupClass || 'group-member';
-                                const midAttr = post.authorId ? ` data-mid="${escapeHtml(post.authorId)}"` : '';
-                                link.innerHTML =
-                                    `<span class="mfn-ac-avatar-wrap ${groupClass}"${midAttr}>` +
-                                        buildAcAvatarInnerHtml(post) +
-                                    '</span>' +
-                                    '<span class="mfn-ac-post-body">' +
-                                        '<span class="mfn-ac-topic-title">' +
-                                            (post.date ? '<span class="mfn-ac-date">[' + escapeHtml(post.date) + ']</span> ' : '') +
-                                            escapeHtml(post.topicTitle) +
-                                        '</span>' +
-                                        (post.authorName ? '<span class="mfn-ac-topic-section">by ' + escapeHtml(post.authorName) + '</span>' : '') +
-                                    '</span>';
-                                autocompletePanel.appendChild(link);
-                            });
-                        }
-
-                        formatAllDates(autocompletePanel);
-                        autocompletePanel.classList.add('is-active');
-                        return;
-                    }
-
-                    if (!acResults.length) {
-                        autocompletePanel.appendChild(
-                            h('div', { className: 'mfn-ac-empty', textContent: 'No matching hashtags.' })
-                        );
-                    } else {
-                        autocompletePanel.appendChild(
-                            h('div', { className: 'mfn-ac-header', textContent: 'Hashtag list' })
-                        );
-                        acResults.forEach((tag, i) => {
-                            const tagDisplay = tag.label || formatHashtagLabel(tag.entity);
-                            const item = h('button', {
-                                type: 'button',
-                                className: 'mfn-ac-item',
-                                'data-index': String(i)
-                            });
-                            item.innerHTML =
-                                '<span class="mfn-ac-icon"><i class="fa-regular fa-hashtag" aria-hidden="true"></i></span>' +
-                                '<span class="mfn-ac-name">' + escapeHtml(tagDisplay) + '</span>' +
-                                '<span class="mfn-ac-meta">' + (tag.count || 0) + '</span>';
-                            item.addEventListener('mousedown', (e) => {
-                                e.preventDefault();
-                                searchInput.value = tagDisplay;
-                                selectHashtagAndLoadPosts(tag.entity);
-                            });
-                            autocompletePanel.appendChild(item);
-                        });
-                    }
-
-                    const browse = h('button', {
-                        type: 'button',
-                        className: 'mfn-ac-item mfn-ac-browse-all'
-                    });
-                    browse.innerHTML =
-                        '<span class="mfn-ac-icon"><i class="fa-regular fa-list" aria-hidden="true"></i></span>' +
-                        '<span class="mfn-ac-name">Browse all hashtags…</span>';
-                    browse.addEventListener('mousedown', (e) => {
-                        e.preventDefault();
-                        browseAllHashtags();
-                    });
-                    autocompletePanel.appendChild(browse);
-
-                    autocompletePanel.classList.add('is-active');
-                    return;
-                }
-
-                if (currentScope === 'section') {
-                    cachedSections.filter(s => s.name.toLowerCase().includes(searchInput.value.trim().toLowerCase())).forEach((sec, i) => {
-                        const item = h('a', { href: `/?f=${sec.id}`, className: 'mfn-ac-item', 'data-index': i });
-                        item.innerHTML = `<span class="mfn-ac-icon"><i class="fa-regular fa-folder"></i></span><span class="mfn-ac-name">${escapeHtml(sec.name)}</span>`;
-                        autocompletePanel.appendChild(item);
-                    });
-                } else if (currentScope === 'user') {
-                    acResults.forEach((user, i) => {
-                        const profileUrl = `/?act=Profile&MID=${user.id}`;
-                        const username = user.name || user.nickname || 'User';
-                        const avatarHtml = generateAvatarHtml(user, username, user.id, 26);
-                        const groupClass = getGroupClass(user);
-
-                        const item = h('div', { className: 'mfn-ac-item', 'data-index': i });
-                        item.innerHTML = `
-                            <span class="mfn-ac-avatar-wrap ${groupClass}">${avatarHtml}</span>
-                            <span class="mfn-ac-name">${escapeHtml(username)}</span>
-                            <button type="button" class="mfn-ac-topics-btn" title="View topics by ${escapeHtml(username)}" data-mid="${user.id}">
-                                <i class="fa-regular fa-list" aria-hidden="true"></i>
-                            </button>
-                        `;
-
-                        item.querySelector('.mfn-ac-name').addEventListener('click', () => { window.location.href = profileUrl; });
-
-                        item.querySelector('.mfn-ac-topics-btn').addEventListener('click', async (e) => {
-                            e.preventDefault(); e.stopPropagation();
-                            autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading topics...</div>';
-                            try {
-                                const res = await fetch(`/api.php?starter=${user.id}&threads=1`, { credentials: 'same-origin' });
-                                const data = await res.json();
-                                if (data && data.threads && data.threads.length > 0) {
-                                    autocompletePanel.innerHTML = `<div class="mfn-ac-header">Topics by ${escapeHtml(username)}</div>`;
-                                    data.threads.forEach(t => {
-                                        const tItem = h('a', { href: `/?t=${t.id}`, className: 'mfn-ac-topic-item' });
-                                        tItem.innerHTML = `<span class="mfn-ac-topic-title">${escapeHtml(t.title)}</span><span class="mfn-ac-topic-section">${escapeHtml(t.section_name)}</span>`;
-                                        autocompletePanel.appendChild(tItem);
-                                    });
-                                    const total = parseInt(data.count, 10);
-                                    if (total > data.threads.length) {
-                                        const more = document.createElement('div');
-                                        more.className = 'mfn-ac-empty';
-                                        more.textContent = 'Showing ' + data.threads.length + ' of ' + total + ' topics';
-                                        autocompletePanel.appendChild(more);
-                                    }
-                                } else {
-                                    autocompletePanel.innerHTML = '<div class="mfn-ac-empty">No topics found.</div>';
-                                }
-                            } catch (err) { autocompletePanel.innerHTML = '<div class="mfn-ac-empty">Failed to load topics.</div>'; }
-                        });
-                        autocompletePanel.appendChild(item);
-                    });
-                }
-
-                if (autocompletePanel.children.length > 0) {
-                    autocompletePanel.classList.add('is-active');
-                } else {
-                    closeAutocomplete();
-                }
-            }
-
-            function updateAcFocus(items) {
-                items.forEach((item, i) => { item.classList.toggle('is-focused', i === acFocusIndex); });
-                if (items[acFocusIndex]) items[acFocusIndex].scrollIntoView({ block: 'nearest' });
-            }
-
-            searchInput.addEventListener('input', (e) => {
-                const query = e.target.value.trim();
-                clearTimeout(searchTimeout);
-                if (searchAbort) searchAbort.abort();
-
-                if (currentScope === 'section') {
-                    renderAutocomplete();
-                    if (autocompletePanel.children.length) autocompletePanel.classList.add('is-active');
-                    else closeAutocomplete();
-                    return;
-                }
-
-                if (currentScope === 'hashtag') {
-                    acViewMode = 'tags';
-                    acPostResults = [];
-                    acSelectedTag = '';
-                    if (!query) {
-                        acResults = [];
-                        closeAutocomplete();
-                        return;
-                    }
-                    searchTimeout = setTimeout(async () => {
-                        acResults = await listHashtags(query);
-                        renderAutocomplete();
-                    }, 180);
-                    return;
-                }
-
-                closeAutocomplete();
-                if (query.length < 2) return;
-
-                searchTimeout = setTimeout(async () => {
-                    searchAbort = new AbortController();
-                    try {
-                        const res = await fetch(`/api.php?search&name=${encodeURIComponent(query)}&n=10&cookie=1`, {
-                            credentials: 'include', signal: searchAbort.signal
-                        });
-                        const data = await res.json();
-                        acResults = (data && data.users) ? data.users : [];
-                        renderAutocomplete();
-                    } catch (err) {
-                        if (err.name !== 'AbortError') console.warn('[TopMenu] Search failed:', err);
-                    }
-                }, 300);
-            });
-
-            searchInput.addEventListener('keydown', (e) => {
-                if (!autocompletePanel.classList.contains('is-active')) return;
-                const items = autocompletePanel.querySelectorAll('.mfn-ac-item');
-                if (!items.length) return;
-
-                if (e.key === 'ArrowDown') {
-                    e.preventDefault(); acFocusIndex = (acFocusIndex + 1) % items.length; updateAcFocus(items);
-                } else if (e.key === 'ArrowUp') {
-                    e.preventDefault(); acFocusIndex = (acFocusIndex - 1 + items.length) % items.length; updateAcFocus(items);
-                } else if (e.key === 'Enter' && acFocusIndex >= 0) {
-                    e.preventDefault(); items[acFocusIndex].click();
-                } else if (e.key === 'Escape') {
-                    closeAutocomplete();
-                }
-            });
-
-            searchInput.addEventListener('blur', (e) => {
-                if (e.relatedTarget && autocompletePanel.contains(e.relatedTarget)) return;
-                setTimeout(closeAutocomplete, 200);
-            });
-
-            scopePanel.addEventListener('click', async (e) => {
-                const btn = e.target.closest('.mfn-scope-option');
-                if (!btn) return;
-
-                e.preventDefault();
-                const scope = btn.dataset.value;
-                const label = btn.textContent.trim();
-                const iconHTML = btn.querySelector('i') ? btn.querySelector('i').outerHTML : '';
-
-                scopeTrigger.querySelector('.mfn-scope-label').innerHTML = iconHTML + ' ' + label;
-                scopeWrap.classList.remove(CONFIG.OPEN_CLASS);
-                scopeTrigger.setAttribute('aria-expanded', 'false');
-
-                currentScope = scope;
-                acResults = [];
-                acPostResults = [];
-                acSelectedTag = '';
-                acViewMode = 'tags';
-                searchInput.value = '';
-                closeAutocomplete();
-
-                form.querySelectorAll('input[type="hidden"]').forEach(el => el.remove());
-
-                if (scope === 'forum') {
-                    form.action = window.location.origin + '/';
-                    form.method = 'post';
-                    searchInput.name = 'keywords';
-                    searchInput.placeholder = 'Search forum threads...';
-                    form.insertAdjacentHTML('beforeend', `<input type="hidden" name="act" value="Search"><input type="hidden" name="CODE" value="01">${data.sToken ? `<input type="hidden" name="s" value="${escapeHtml(data.sToken)}">` : ''}`);
-                } else if (scope === 'user') {
-                    form.action = 'https://www.forumcommunity.net/';
-                    form.method = 'get';
-                    searchInput.name = 'keywords';
-                    searchInput.placeholder = 'Search members...';
-                    form.insertAdjacentHTML('beforeend', `<input type="hidden" name="act" value="cerca"><input type="hidden" name="select" value="utente">`);
-                } else if (scope === 'section') {
-                    form.action = 'javascript:void(0)';
-                    form.method = 'get';
-                    searchInput.name = 'dummy';
-                    searchInput.placeholder = 'Filter sections...';
-
-                    if (!cachedSections) {
-                        searchInput.placeholder = 'Loading sections...';
-                        try {
-                            const data = globalThis.ForumApiCache
-                                ? await globalThis.ForumApiCache.get('/api.php')
-                                : await (await fetch('/api.php')).json();
-                            cachedSections = (data && data.sections) || [];
-                        } catch (err) { cachedSections = []; }
-                    }
-                    searchInput.placeholder = 'Filter sections...';
-                } else if (scope === 'hashtag') {
-                    form.action = 'javascript:void(0)';
-                    form.method = 'get';
-                    searchInput.name = 'dummy';
-                    searchInput.placeholder = 'Search hashtags…';
-                }
-
-                searchInput.focus();
-            });
-
-            inner.appendChild(searchWrap);
-
+            searchForm = desktopSearch.form;
+            inner.appendChild(desktopSearch.element);
         } else {
             inner.appendChild(buildGuestLoginBar(data.guest));
         }
@@ -1752,16 +1820,15 @@ const ForumTopMenuModule = (function () {
             '<button type="button" class="mfn-drawer-close" aria-label="Close menu">' + icon('fa-xmark') + '</button>';
         drawerEl.appendChild(head);
 
-        const form = h('form', {
-            className: 'mfn-drawer-search', action: window.location.origin + '/',
-            method: 'post', role: 'search'
+        const mobileSearch = createSearchController({
+            sToken: data.sToken,
+            inputId: 'mfn-drawer-search-input',
+            placeholderDefault: 'Search forum threads...',
+            wrapperClass: 'mfn-drawer-search-wrap',
+            formClass: 'mfn-drawer-search',
+            panelClass: 'mfn-search-autocomplete mfn-drawer-search-autocomplete'
         });
-        form.innerHTML =
-            icon('fa-magnifying-glass') +
-            '<input type="search" name="keywords" placeholder="Search forum threads..." autocomplete="off" maxlength="150" required aria-label="Search forum threads">' +
-            '<input type="hidden" name="act" value="Search"><input type="hidden" name="CODE" value="01">' +
-            (data.sToken ? '<input type="hidden" name="s" value="' + escapeHtml(data.sToken) + '">' : '');
-        drawerEl.appendChild(form);
+        drawerEl.appendChild(mobileSearch.element);
 
         const body = h('div', { className: 'mfn-drawer-body' });
         data.actions.forEach(item => {
@@ -1824,6 +1891,19 @@ const ForumTopMenuModule = (function () {
         drawerEl.addEventListener('click', (e) => {
             if (e.target.closest('.mfn-drawer-close')) { closeDrawer(); return; }
 
+            const scopeTrigger = e.target.closest('.mfn-scope-trigger');
+            if (scopeTrigger) {
+                const dd = scopeTrigger.closest('.mfn-dropdown');
+                if (dd && dd.querySelector('.mfn-dropdown-panel')) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const isOpen = dd.classList.contains(CONFIG.OPEN_CLASS);
+                    dd.classList.toggle(CONFIG.OPEN_CLASS, !isOpen);
+                    scopeTrigger.setAttribute('aria-expanded', String(!isOpen));
+                }
+                return;
+            }
+
             const bridge = e.target.closest('[data-legacy-selector]');
             if (bridge) {
                 e.preventDefault();
@@ -1857,7 +1937,6 @@ const ForumTopMenuModule = (function () {
         }
     }
 
-    // ─── Legacy links that Lighthouse reports as "not crawlable" ───────────
     function sanitizeLegacyAnchors(root) {
         (root || document).querySelectorAll('a').forEach(function (a) {
             if (a.hasAttribute('data-ff-neutral')) return;
@@ -2198,6 +2277,7 @@ const ForumTopMenuModule = (function () {
     return {
         init,
         refreshFormatting: () => runFormattingPass(document),
+        refreshHashtags: () => fetchAllHashtagEntries(true),
         formatDateElement,
         formatHashtagLabel
     };
