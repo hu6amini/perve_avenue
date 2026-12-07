@@ -1380,6 +1380,93 @@ function transformLegacyEmbedLinks(html) {
         return result;
     }
 
+   var SKIP_HASHTAG_TAGS = {
+    A: 1,
+    CODE: 1,
+    PRE: 1,
+    SCRIPT: 1,
+    STYLE: 1,
+    TEXTAREA: 1,
+    MARK: 1
+};
+
+var HASHTAG_TOKEN_RE = /(?:^|[^A-Za-z0-9\u00C0-\u024F\u0400-\u04FF_./?#&-])#(?![0-9]+(?:\s|$|<|&))(?:[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF_]+(?:-[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF_]+)*)/g;
+
+function shouldSkipHashtagNode(node) {
+    var cur = node.parentNode;
+    while (cur && cur.nodeType === 1) {
+        if (SKIP_HASHTAG_TAGS[cur.tagName]) return true;
+        if (cur.classList && (
+            cur.classList.contains('ht-entity') ||
+            cur.classList.contains('user-tag')
+        )) {
+            return true;
+        }
+        if (cur.hasAttribute && (
+            cur.hasAttribute('data-uid') ||
+            cur.getAttribute('data-type') === 'link-preview'
+        )) {
+            return true;
+        }
+        cur = cur.parentNode;
+    }
+    return false;
+}
+
+function wrapHashtagsInSendMarkup(markup) {
+    if (!markup || markup.indexOf('#') === -1) return markup;
+
+    var container = document.createElement('div');
+    container.innerHTML = markup;
+
+    var walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
+    var textNodes = [];
+    var n;
+    while ((n = walker.nextNode())) {
+        if (n.nodeValue && n.nodeValue.indexOf('#') !== -1 && !shouldSkipHashtagNode(n)) {
+            textNodes.push(n);
+        }
+    }
+
+    for (var i = 0; i < textNodes.length; i++) {
+        var textNode = textNodes[i];
+        var text = textNode.nodeValue;
+        HASHTAG_TOKEN_RE.lastIndex = 0;
+
+        var match;
+        var lastIndex = 0;
+        var frag = null;
+
+        while ((match = HASHTAG_TOKEN_RE.exec(text)) !== null) {
+            var fullMatch = match[0];
+            var hashOffset = fullMatch.indexOf('#');
+            var matchStart = match.index + hashOffset;
+            var tagText = fullMatch.slice(hashOffset);
+
+            if (!frag) frag = document.createDocumentFragment();
+            if (matchStart > lastIndex) {
+                frag.appendChild(document.createTextNode(text.slice(lastIndex, matchStart)));
+            }
+
+            var mark = document.createElement('mark');
+            mark.className = 'ht-entity';
+            mark.textContent = tagText;
+            frag.appendChild(mark);
+
+            lastIndex = matchStart + tagText.length;
+        }
+
+        if (frag) {
+            if (lastIndex < text.length) {
+                frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+            }
+            textNode.parentNode.replaceChild(frag, textNode);
+        }
+    }
+
+    return container.innerHTML;
+}
+
     function highlightCode(codeText) {
         if (codeText == null) return '';
         var html = String(codeText)
@@ -2810,14 +2897,28 @@ function buildPollBuilder(legacyForm) {
         // text.
         var _syncTimer = null;
         var _baselineHtml = null;   // doc at creation time, for the unsaved-changes check
-        function syncToLegacyNow() {
-            if (_syncTimer) { clearTimeout(_syncTimer); _syncTimer = null; }
-            var ed = editorRef.current;
-            if (!ed || ed.isDestroyed) return;
-            var html = ed.getHTML();
-            var legacy = editorContentIsEmpty(html) ? '' : htmlToLegacy(html);
-            if (opts.onSync) opts.onSync(legacy);
+function syncToLegacyNow() {
+    if (syncTimer) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+    }
+
+    var html = ed.getHTML();
+    var legacy = '';
+
+    if (!editorContentIsEmpty(html)) {
+        legacy = htmlToLegacy(html);
+        if (document.body && document.body.id === 'send') {
+            legacy = wrapHashtagsInSendMarkup(legacy);
         }
+    }
+
+    if (opts.onSync) {
+        opts.onSync(legacy);
+    }
+
+    return legacy;
+}
         function scheduleSync() {
             if (_syncTimer) clearTimeout(_syncTimer);
             _syncTimer = setTimeout(syncToLegacyNow, 300);
@@ -5538,12 +5639,19 @@ function buildPollBuilder(legacyForm) {
         }
 
         host.__editorInstance = editor;
-        host.__editorSync = function () {
-            if (editor) {
-                var legacy = htmlToLegacy(editor.getHTML());
-                if (opts.onSync) opts.onSync(legacy);
-            }
-        };
+host.__editorSync = function () {
+    if (!editor) return '';
+
+    var html = editor.getHTML();
+    if (editorContentIsEmpty(html)) return '';
+
+    var synced = htmlToLegacy(html);
+    if (document.body && document.body.id === 'send') {
+        synced = wrapHashtagsInSendMarkup(synced);
+    }
+
+    return synced;
+};
         
         host.__editorDestroy = function () {
             if (_syncTimer) { clearTimeout(_syncTimer); _syncTimer = null; }
