@@ -34,6 +34,7 @@ const ForumTopMenuModule = (function () {
     let ticking = false;
     let openDropdownTrigger = null;
     let cachedSections = null;
+    let cachedForumFeed = null;
     let drawerEl = null;
     let scrimEl = null;
     let relativeTimeTicker = null;
@@ -301,25 +302,63 @@ const ForumTopMenuModule = (function () {
         }
     }
 
-    // ── Sections Loader (via ForumApiCache when available) ───
-    async function loadSections() {
-        if (Array.isArray(cachedSections)) return cachedSections;
+    // ── Forum / Sections Loader (via ForumApiCache when available) ───
+    async function fetchForumApiRoot() {
         const cache = globalThis.ForumApiCache;
         const peeked = cache && typeof cache.peek === 'function' ? cache.peek('/api.php') : null;
-        if (peeked && Array.isArray(peeked.sections)) {
-            cachedSections = peeked.sections;
-            return cachedSections;
-        }
+        if (peeked && typeof peeked === 'object') return peeked;
         try {
-            const payload = cache && typeof cache.get === 'function'
+            return cache && typeof cache.get === 'function'
                 ? await cache.get('/api.php')
                 : await (await fetch('/api.php', { credentials: 'same-origin' })).json();
-            cachedSections = (payload && Array.isArray(payload.sections)) ? payload.sections : [];
         } catch (err) {
-            console.warn('[TopMenu] Failed to load sections:', err);
-            cachedSections = [];
+            console.warn('[TopMenu] Failed to load /api.php:', err);
+            return null;
         }
+    }
+
+    async function loadSections() {
+        if (Array.isArray(cachedSections)) return cachedSections;
+        const payload = await fetchForumApiRoot();
+        cachedSections = (payload && Array.isArray(payload.sections)) ? payload.sections : [];
         return cachedSections;
+    }
+
+    async function loadRecentTopics() {
+        if (Array.isArray(cachedForumFeed)) return cachedForumFeed;
+        const payload = await fetchForumApiRoot();
+        const raw = (payload && (payload.threads || payload.topics || payload.recent)) || [];
+        cachedForumFeed = Array.isArray(raw) ? raw : [];
+        return cachedForumFeed;
+    }
+
+    async function searchTopicsLive(query, signal) {
+        const q = String(query || '').trim();
+        if (!q) return [];
+        const needle = q.toLowerCase();
+
+        // 1. Try ForumFree API title/topic search if supported
+        try {
+            const res = await fetch(`/api.php?search&title=${encodeURIComponent(q)}&n=10&cookie=1`, {
+                credentials: 'include',
+                signal
+            });
+            if (res.ok) {
+                const data = await res.json();
+                const list = (data && (data.threads || data.topics)) || [];
+                if (Array.isArray(list) && list.length > 0) {
+                    return list.slice(0, 10);
+                }
+            }
+        } catch (err) {
+            if (err.name === 'AbortError') throw err;
+        }
+
+        // 2. Fallback: filter cached/recent forum topics from /api.php
+        const recent = await loadRecentTopics();
+        return recent
+            .filter(t => (t.title || '').toLowerCase().includes(needle))
+            .slice(0, 10);
     }
 
     // ── Hashtag GraphQL & Post Lookup Helpers ───────────────
@@ -327,7 +366,7 @@ const ForumTopMenuModule = (function () {
         ? 'http://localhost:8443/graphql-http'
         : 'https://script.forumfree.it:8443/i/graphql-http';
 
-    let _hashtagEntriesCache = null; // { entries, fetchedAt, promise }
+    let _hashtagEntriesCache = null;
 
     async function getInnovationToken() {
         const cache = window.innovationTokenCache;
@@ -1337,6 +1376,9 @@ const ForumTopMenuModule = (function () {
             name: 'keywords',
             placeholder: placeholderDefault,
             autocomplete: 'off',
+            autocorrect: 'off',
+            autocapitalize: 'off',
+            spellcheck: 'false',
             maxlength: '150',
             required: true
         };
@@ -1368,6 +1410,12 @@ const ForumTopMenuModule = (function () {
         let acSelectedTag = '';
         let acViewMode = 'tags'; // 'tags' | 'posts'
         let acFocusIndex = -1;
+        let pointerInsidePanel = false;
+
+        autocompletePanel.addEventListener('pointerdown', () => {
+            pointerInsidePanel = true;
+            setTimeout(() => { pointerInsidePanel = false; }, 350);
+        });
 
         function closeAutocomplete() {
             autocompletePanel.classList.remove('is-active');
@@ -1406,12 +1454,62 @@ const ForumTopMenuModule = (function () {
         }
 
         function renderAutocomplete() {
-            if (!acResults.length && !acPostResults.length && currentScope !== 'section' && currentScope !== 'hashtag') {
-                closeAutocomplete();
-                return;
-            }
             autocompletePanel.innerHTML = '';
             acFocusIndex = -1;
+
+            if (currentScope === 'forum') {
+                const q = searchInput.value.trim();
+                if (!acResults.length) {
+                    if (q.length >= 2) {
+                        const fallbackLink = h('button', {
+                            type: 'button',
+                            className: 'mfn-ac-item mfn-ac-browse-all'
+                        });
+                        fallbackLink.innerHTML =
+                            '<span class="mfn-ac-icon"><i class="fa-regular fa-magnifying-glass" aria-hidden="true"></i></span>' +
+                            '<span class="mfn-ac-name">Search forum for “' + escapeHtml(q) + '”</span>';
+                        fallbackLink.addEventListener('click', () => form.requestSubmit ? form.requestSubmit() : form.submit());
+                        autocompletePanel.appendChild(fallbackLink);
+                        autocompletePanel.classList.add('is-active');
+                    } else {
+                        closeAutocomplete();
+                    }
+                    return;
+                }
+
+                autocompletePanel.appendChild(
+                    h('div', { className: 'mfn-ac-header', textContent: 'Matching topics' })
+                );
+
+                acResults.forEach((topic, i) => {
+                    const topicId = topic.id || topic.topic_id;
+                    const item = h('a', {
+                        href: `/?t=${topicId}`,
+                        className: 'mfn-ac-item mfn-ac-topic-item',
+                        'data-index': String(i)
+                    });
+                    item.innerHTML =
+                        '<span class="mfn-ac-icon"><i class="fa-regular fa-message" aria-hidden="true"></i></span>' +
+                        '<span class="mfn-ac-post-body">' +
+                            '<span class="mfn-ac-topic-title">' + escapeHtml(topic.title || ('Topic #' + topicId)) + '</span>' +
+                            (topic.section_name ? '<span class="mfn-ac-topic-section">' + escapeHtml(topic.section_name) + '</span>' : '') +
+                        '</span>';
+                    autocompletePanel.appendChild(item);
+                });
+
+                const fullSearch = h('button', {
+                    type: 'button',
+                    className: 'mfn-ac-item mfn-ac-browse-all'
+                });
+                fullSearch.innerHTML =
+                    '<span class="mfn-ac-icon"><i class="fa-regular fa-magnifying-glass" aria-hidden="true"></i></span>' +
+                    '<span class="mfn-ac-name">Full search for “' + escapeHtml(q) + '”…</span>';
+                fullSearch.addEventListener('click', () => form.requestSubmit ? form.requestSubmit() : form.submit());
+                autocompletePanel.appendChild(fullSearch);
+
+                autocompletePanel.classList.add('is-active');
+                return;
+            }
 
             if (currentScope === 'hashtag') {
                 if (acViewMode === 'posts') {
@@ -1419,8 +1517,9 @@ const ForumTopMenuModule = (function () {
                     header.innerHTML =
                         '<span>' + escapeHtml(formatHashtagLabel(acSelectedTag) || 'Hashtag posts') + ' (' + acPostResults.length + ')</span>' +
                         '<button type="button" class="mfn-ac-back-btn">← Tags</button>';
-                    header.querySelector('.mfn-ac-back-btn').addEventListener('mousedown', (e) => {
+                    header.querySelector('.mfn-ac-back-btn').addEventListener('click', (e) => {
                         e.preventDefault();
+                        e.stopPropagation();
                         acViewMode = 'tags';
                         acPostResults = [];
                         renderAutocomplete();
@@ -1479,8 +1578,9 @@ const ForumTopMenuModule = (function () {
                             '<span class="mfn-ac-icon"><i class="fa-regular fa-hashtag" aria-hidden="true"></i></span>' +
                             '<span class="mfn-ac-name">' + escapeHtml(tagDisplay) + '</span>' +
                             '<span class="mfn-ac-meta">' + (tag.count || 0) + '</span>';
-                        item.addEventListener('mousedown', (e) => {
+                        item.addEventListener('click', (e) => {
                             e.preventDefault();
+                            e.stopPropagation();
                             searchInput.value = tagDisplay;
                             selectHashtagAndLoadPosts(tag.entity);
                         });
@@ -1495,8 +1595,9 @@ const ForumTopMenuModule = (function () {
                 browse.innerHTML =
                     '<span class="mfn-ac-icon"><i class="fa-regular fa-list" aria-hidden="true"></i></span>' +
                     '<span class="mfn-ac-name">Browse all hashtags…</span>';
-                browse.addEventListener('mousedown', (e) => {
+                browse.addEventListener('click', (e) => {
                     e.preventDefault();
+                    e.stopPropagation();
                     browseAllHashtags(true);
                 });
                 autocompletePanel.appendChild(browse);
@@ -1507,58 +1608,68 @@ const ForumTopMenuModule = (function () {
 
             if (currentScope === 'section') {
                 const needle = searchInput.value.trim().toLowerCase();
-                (cachedSections || [])
-                    .filter(s => !needle || s.name.toLowerCase().includes(needle))
-                    .forEach((sec, i) => {
+                const matches = (cachedSections || [])
+                    .filter(s => !needle || s.name.toLowerCase().includes(needle));
+                if (!matches.length) {
+                    autocompletePanel.appendChild(
+                        h('div', { className: 'mfn-ac-empty', textContent: 'No matching sections.' })
+                    );
+                } else {
+                    matches.forEach((sec, i) => {
                         const item = h('a', { href: `/?f=${sec.id}`, className: 'mfn-ac-item', 'data-index': i });
                         item.innerHTML = `<span class="mfn-ac-icon"><i class="fa-regular fa-folder"></i></span><span class="mfn-ac-name">${escapeHtml(sec.name)}</span>`;
                         autocompletePanel.appendChild(item);
                     });
+                }
             } else if (currentScope === 'user') {
-                acResults.forEach((user, i) => {
-                    const profileUrl = `/?act=Profile&MID=${user.id}`;
-                    const username = user.name || user.nickname || 'User';
-                    const avatarHtml = generateAvatarHtml(user, username, user.id, 26);
-                    const groupClass = getGroupClass(user);
+                if (!acResults.length) {
+                    autocompletePanel.appendChild(
+                        h('div', { className: 'mfn-ac-empty', textContent: 'No users found.' })
+                    );
+                } else {
+                    acResults.forEach((user, i) => {
+                        const profileUrl = `/?act=Profile&MID=${user.id}`;
+                        const username = user.name || user.nickname || 'User';
+                        const avatarHtml = generateAvatarHtml(user, username, user.id, 26);
+                        const groupClass = getGroupClass(user);
 
-                    const item = h('div', { className: 'mfn-ac-item', 'data-index': i });
-                    item.innerHTML = `
-                        <span class="mfn-ac-avatar-wrap ${groupClass}">${avatarHtml}</span>
-                        <span class="mfn-ac-name">${escapeHtml(username)}</span>
-                        <button type="button" class="mfn-ac-topics-btn" title="View topics by ${escapeHtml(username)}" data-mid="${user.id}">
-                            <i class="fa-regular fa-list" aria-hidden="true"></i>
-                        </button>
-                    `;
+                        const item = h('div', { className: 'mfn-ac-item', 'data-index': i });
+                        item.innerHTML = `
+                            <span class="mfn-ac-avatar-wrap ${groupClass}">${avatarHtml}</span>
+                            <a href="${profileUrl}" class="mfn-ac-name">${escapeHtml(username)}</a>
+                            <button type="button" class="mfn-ac-topics-btn" title="View topics by ${escapeHtml(username)}" data-mid="${user.id}">
+                                <i class="fa-regular fa-list" aria-hidden="true"></i>
+                            </button>
+                        `;
 
-                    item.querySelector('.mfn-ac-name').addEventListener('click', () => { window.location.href = profileUrl; });
-
-                    item.querySelector('.mfn-ac-topics-btn').addEventListener('click', async (e) => {
-                        e.preventDefault(); e.stopPropagation();
-                        autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading topics...</div>';
-                        try {
-                            const res = await fetch(`/api.php?starter=${user.id}&threads=1`, { credentials: 'same-origin' });
-                            const data = await res.json();
-                            if (data && data.threads && data.threads.length > 0) {
-                                autocompletePanel.innerHTML = `<div class="mfn-ac-header">Topics by ${escapeHtml(username)}</div>`;
-                                data.threads.forEach(t => {
-                                    const tItem = h('a', { href: `/?t=${t.id}`, className: 'mfn-ac-topic-item' });
-                                    tItem.innerHTML = `<span class="mfn-ac-topic-title">${escapeHtml(t.title)}</span><span class="mfn-ac-topic-section">${escapeHtml(t.section_name)}</span>`;
-                                    autocompletePanel.appendChild(tItem);
-                                });
-                                const total = parseInt(data.count, 10);
-                                if (total > data.threads.length) {
-                                    const more = document.createElement('div');
-                                    more.className = 'mfn-ac-empty';
-                                    more.textContent = 'Showing ' + data.threads.length + ' of ' + total + ' topics';
-                                    autocompletePanel.appendChild(more);
+                        item.querySelector('.mfn-ac-topics-btn').addEventListener('click', async (e) => {
+                            e.preventDefault(); e.stopPropagation();
+                            autocompletePanel.innerHTML = '<div class="mfn-ac-loading"><i class="fa-regular fa-spinner fa-spin"></i> Loading topics...</div>';
+                            try {
+                                const res = await fetch(`/api.php?starter=${user.id}&threads=1`, { credentials: 'same-origin' });
+                                const data = await res.json();
+                                if (data && data.threads && data.threads.length > 0) {
+                                    autocompletePanel.innerHTML = `<div class="mfn-ac-header">Topics by ${escapeHtml(username)}</div>`;
+                                    data.threads.forEach(t => {
+                                        const tItem = h('a', { href: `/?t=${t.id}`, className: 'mfn-ac-topic-item' });
+                                        tItem.innerHTML = `<span class="mfn-ac-topic-title">${escapeHtml(t.title)}</span><span class="mfn-ac-topic-section">${escapeHtml(t.section_name)}</span>`;
+                                        autocompletePanel.appendChild(tItem);
+                                    });
+                                    const total = parseInt(data.count, 10);
+                                    if (total > data.threads.length) {
+                                        const more = document.createElement('div');
+                                        more.className = 'mfn-ac-empty';
+                                        more.textContent = 'Showing ' + data.threads.length + ' of ' + total + ' topics';
+                                        autocompletePanel.appendChild(more);
+                                    }
+                                } else {
+                                    autocompletePanel.innerHTML = '<div class="mfn-ac-empty">No topics found.</div>';
                                 }
-                            } else {
-                                autocompletePanel.innerHTML = '<div class="mfn-ac-empty">No topics found.</div>';
-                            }
-                        } catch (err) { autocompletePanel.innerHTML = '<div class="mfn-ac-empty">Failed to load topics.</div>'; }
+                            } catch (err) { autocompletePanel.innerHTML = '<div class="mfn-ac-empty">Failed to load topics.</div>'; }
+                        });
+                        autocompletePanel.appendChild(item);
                     });
-                    autocompletePanel.appendChild(item);
-                });
+                }
             }
 
             if (autocompletePanel.children.length > 0) {
@@ -1571,6 +1682,64 @@ const ForumTopMenuModule = (function () {
         function updateAcFocus(items) {
             items.forEach((item, i) => { item.classList.toggle('is-focused', i === acFocusIndex); });
             if (items[acFocusIndex]) items[acFocusIndex].scrollIntoView({ block: 'nearest' });
+        }
+
+        async function runQuery(rawQuery) {
+            const query = String(rawQuery || '').trim();
+            clearTimeout(searchTimeout);
+            if (searchAbort) searchAbort.abort();
+
+            if (currentScope === 'section') {
+                if (!cachedSections) await loadSections();
+                renderAutocomplete();
+                return;
+            }
+
+            if (currentScope === 'hashtag') {
+                acViewMode = 'tags';
+                acPostResults = [];
+                acSelectedTag = '';
+                searchTimeout = setTimeout(async () => {
+                    acResults = await listHashtags(query);
+                    renderAutocomplete();
+                }, query ? 150 : 0);
+                return;
+            }
+
+            if (query.length < 2) {
+                acResults = [];
+                closeAutocomplete();
+                return;
+            }
+
+            if (currentScope === 'forum') {
+                searchTimeout = setTimeout(async () => {
+                    searchAbort = new AbortController();
+                    try {
+                        acResults = await searchTopicsLive(query, searchAbort.signal);
+                        renderAutocomplete();
+                    } catch (err) {
+                        if (err.name !== 'AbortError') console.warn('[TopMenu] Topic search failed:', err);
+                    }
+                }, 250);
+                return;
+            }
+
+            if (currentScope === 'user') {
+                searchTimeout = setTimeout(async () => {
+                    searchAbort = new AbortController();
+                    try {
+                        const res = await fetch(`/api.php?search&name=${encodeURIComponent(query)}&n=10&cookie=1`, {
+                            credentials: 'include', signal: searchAbort.signal
+                        });
+                        const data = await res.json();
+                        acResults = (data && data.users) ? data.users : [];
+                        renderAutocomplete();
+                    } catch (err) {
+                        if (err.name !== 'AbortError') console.warn('[TopMenu] User search failed:', err);
+                    }
+                }, 250);
+            }
         }
 
         form.addEventListener('submit', (e) => {
@@ -1591,49 +1760,13 @@ const ForumTopMenuModule = (function () {
         });
 
         searchInput.addEventListener('input', (e) => {
-            const query = e.target.value.trim();
-            clearTimeout(searchTimeout);
-            if (searchAbort) searchAbort.abort();
+            runQuery(e.target.value);
+        });
 
-            if (currentScope === 'section') {
-                renderAutocomplete();
-                if (autocompletePanel.children.length) autocompletePanel.classList.add('is-active');
-                else closeAutocomplete();
-                return;
+        searchInput.addEventListener('focus', () => {
+            if (currentScope === 'section' || currentScope === 'hashtag' || searchInput.value.trim().length >= 2) {
+                runQuery(searchInput.value);
             }
-
-            if (currentScope === 'hashtag') {
-                acViewMode = 'tags';
-                acPostResults = [];
-                acSelectedTag = '';
-                if (!query) {
-                    acResults = [];
-                    closeAutocomplete();
-                    return;
-                }
-                searchTimeout = setTimeout(async () => {
-                    acResults = await listHashtags(query);
-                    renderAutocomplete();
-                }, 180);
-                return;
-            }
-
-            closeAutocomplete();
-            if (query.length < 2) return;
-
-            searchTimeout = setTimeout(async () => {
-                searchAbort = new AbortController();
-                try {
-                    const res = await fetch(`/api.php?search&name=${encodeURIComponent(query)}&n=10&cookie=1`, {
-                        credentials: 'include', signal: searchAbort.signal
-                    });
-                    const data = await res.json();
-                    acResults = (data && data.users) ? data.users : [];
-                    renderAutocomplete();
-                } catch (err) {
-                    if (err.name !== 'AbortError') console.warn('[TopMenu] Search failed:', err);
-                }
-            }, 300);
         });
 
         searchInput.addEventListener('keydown', (e) => {
@@ -1653,13 +1786,15 @@ const ForumTopMenuModule = (function () {
         });
 
         searchWrap.addEventListener('focusout', (e) => {
+            if (pointerInsidePanel) return;
             const nextFocused = e.relatedTarget;
             if (nextFocused && searchWrap.contains(nextFocused)) return;
             setTimeout(() => {
+                if (pointerInsidePanel) return;
                 if (!searchWrap.contains(document.activeElement)) {
                     closeAutocomplete();
                 }
-            }, 0);
+            }, 120);
         });
 
         scopePanel.addEventListener('click', async (e) => {
@@ -1667,6 +1802,7 @@ const ForumTopMenuModule = (function () {
             if (!btn) return;
 
             e.preventDefault();
+            e.stopPropagation();
             const scope = btn.dataset.value;
             const label = btn.textContent.trim();
             const iconHTML = btn.querySelector('i') ? btn.querySelector('i').outerHTML : '';
@@ -1704,11 +1840,13 @@ const ForumTopMenuModule = (function () {
                 searchInput.placeholder = 'Loading sections...';
                 await loadSections();
                 searchInput.placeholder = 'Filter sections...';
+                renderAutocomplete();
             } else if (scope === 'hashtag') {
                 form.action = 'javascript:void(0)';
                 form.method = 'get';
                 searchInput.name = 'dummy';
                 searchInput.placeholder = 'Search hashtags…';
+                await browseAllHashtags();
             }
 
             searchInput.focus();
@@ -1902,6 +2040,15 @@ const ForumTopMenuModule = (function () {
                     scopeTrigger.setAttribute('aria-expanded', String(!isOpen));
                 }
                 return;
+            }
+
+            if (!e.target.closest('.mfn-scope-dropdown')) {
+                const openScope = drawerEl.querySelector('.mfn-scope-dropdown.mfn--open');
+                if (openScope) {
+                    openScope.classList.remove(CONFIG.OPEN_CLASS);
+                    const t = openScope.querySelector('[aria-expanded="true"]');
+                    if (t) t.setAttribute('aria-expanded', 'false');
+                }
             }
 
             const bridge = e.target.closest('[data-legacy-selector]');
