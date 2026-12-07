@@ -2898,10 +2898,13 @@ function buildPollBuilder(legacyForm) {
         var _syncTimer = null;
         var _baselineHtml = null;   // doc at creation time, for the unsaved-changes check
 function syncToLegacyNow() {
-    if (syncTimer) {
-        clearTimeout(syncTimer);
-        syncTimer = null;
+    if (_syncTimer) {
+        clearTimeout(_syncTimer);
+        _syncTimer = null;
     }
+
+    var ed = editorRef.current;
+    if (!ed || ed.isDestroyed) return '';
 
     var html = ed.getHTML();
     var legacy = '';
