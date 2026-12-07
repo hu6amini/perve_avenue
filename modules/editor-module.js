@@ -1467,6 +1467,48 @@ function wrapHashtagsInSendMarkup(markup) {
     return container.innerHTML;
 }
 
+   var HASHTAG_ENTITY_RE = /(^|[\s(>])#([a-zA-Z0-9_]+)/g;
+
+function formatHashtagEntity(tagName, catId) {
+    var catClass = catId ? ' ht-entity-cat-' + String(catId) : ' ht-entity-cat-1';
+    return '<mark class="ht-entity"><mark class="ht-entity' + catClass + '">#' + tagName + '</mark></mark>';
+}
+
+function wrapHashtagsInLegacyHtml(html, defaultCatId) {
+    if (!html || html.indexOf('#') === -1) return html;
+
+    // Split on existing ht-entity mark blocks and any other HTML tags so we only
+    // rewrite plain text outside tags and already-wrapped entities.
+    var parts = html.split(/(<mark\b[^>]*class=["'][^"']*\bht-entity\b[^"']*["'][^>]*>[\s\S]*?<\/mark>|<[^>]+>)/gi);
+    var insideEntity = 0;
+
+    for (var i = 0; i < parts.length; i++) {
+        var part = parts[i];
+        if (!part) continue;
+
+        if (/^<mark\b[^>]*class=["'][^"']*\bht-entity\b/i.test(part)) {
+            insideEntity++;
+            continue;
+        }
+        if (/^<\/mark>/i.test(part) && insideEntity > 0) {
+            insideEntity--;
+            continue;
+        }
+        if (part.charAt(0) === '<') {
+            continue;
+        }
+        if (insideEntity > 0) {
+            continue;
+        }
+
+        parts[i] = part.replace(HASHTAG_ENTITY_RE, function(_, prefix, tag) {
+            return prefix + formatHashtagEntity(tag, defaultCatId || 1);
+        });
+    }
+
+    return parts.join('');
+}
+
     function highlightCode(codeText) {
         if (codeText == null) return '';
         var html = String(codeText)
@@ -2911,6 +2953,7 @@ function syncToLegacyNow() {
 
     if (!editorContentIsEmpty(html)) {
         legacy = htmlToLegacy(html);
+        legacy = wrapHashtagsInLegacyHtml(legacy, 1);
         if (document.body && document.body.id === 'send') {
             legacy = wrapHashtagsInSendMarkup(legacy);
         }
