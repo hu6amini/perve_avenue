@@ -5840,98 +5840,116 @@ host.__editorSync = function () {
         }
     }
 
-        async function buildFullEditor() {
-        var legacySend = document.querySelector('.send');
-        if (!legacySend) return;
-        if (document.getElementById('modern-editor-full')) return;
+async function buildFullEditor() {
+    var legacySend = document.querySelector('.send');
+    if (!legacySend) return;
+    if (document.getElementById('modern-editor-full')) return;
 
-        var legacyPost   = document.getElementById('Post');
-        var legacyForm   = window.REPLIER || (legacyPost ? legacyPost.form : null);
-        var legacySubmit = document.querySelector('input[name="submit_post"]');
-        var legacyHtml   = legacyPost ? legacyPost.value : '';
+    var legacyPost   = document.getElementById('Post');
+    var legacyForm   = window.REPLIER || (legacyPost ? legacyPost.form : null);
+    var legacySubmit = document.querySelector('input[name="submit_post"]');
+    var legacyHtml   = legacyPost ? legacyPost.value : '';
 
-        // Detect whether this is a topic composer (create / edit OP)
-        // versus a plain send form. #TopicTitle is unique to the topic
-        // composer; reply forms and the reply-edit form don't carry it.
-        var metaSection  = null;
-        var composerMode = null;
-        if (legacyForm && legacyForm.querySelector('#TopicTitle')) {
-            var codeInput = legacyForm.querySelector('input[name="CODE"]');
-            var codeValue = codeInput ? codeInput.value : '01';
-            composerMode = (codeValue === '09') ? 'edit' : 'create';
-            metaSection = buildTopicMetaSection({ legacyForm: legacyForm, mode: composerMode });
-        }
-
-        var container = document.createElement('div');
-        container.id = 'modern-editor-full';
-        container.className = 'modern-editor-container modern-editor-container--full';
-
-        var summary = document.getElementById('modern-summary-container');
-        var wrapper = document.getElementById('modern-forum-wrapper');
-        if (summary && summary.parentNode) {
-            summary.parentNode.insertBefore(container, summary);
-        } else if (wrapper) {
-            wrapper.appendChild(container);
-        } else {
-            document.body.appendChild(container);
-        }
-
-        var sig = document.getElementById('enablesig');
-        var trk = document.getElementById('track_topic');
-        if (sig) sig.checked = true;
-        if (trk) trk.checked = true;
-
-        try {
-            await buildEditorInto(container, {
-                mode: 'full',
-                initialHtml: await legacyToHtmlAsync(legacyHtml),
-                placeholder:
-                    composerMode === 'edit' ? 'Edit your post…' :
-                    composerMode === 'create' ? 'Write your opening post…' :
-                    'Write your post…',
-                headerLabel:
-                    composerMode === 'edit' ? 'Editing as:' :
-                    composerMode === 'create' ? 'Writing as:' :
-                    'Writing as:',
-                submitLabel:
-                    composerMode === 'edit' ? 'Save changes' :
-                    composerMode === 'create' ? 'Post new topic' :
-                    'Submit post',
-                metaSection: metaSection,
-                onCancel: composerMode ? function () { history.back(); } : null,
-                onSync: function (legacy) { if (legacyPost) legacyPost.value = legacy; },
-                onSubmit: function () {
-                    // Validate meta fields before submitting
-                    if (metaSection && typeof metaSection.validate === 'function') {
-                        if (!metaSection.validate()) return false;
-                    }
-                    if (metaSection && typeof metaSection.flush === 'function') {
-                        metaSection.flush();
-                    }
-                    var s2 = document.getElementById('enablesig');
-                    var t2 = document.getElementById('track_topic');
-                    if (s2) s2.checked = true;
-                    if (t2) t2.checked = true;
-                    if (legacySubmit) legacySubmit.disabled = false;
-                    // The page we land on after posting must not read a stale cached topic.
-                    try { if (globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.markDirty) globalThis.ForumApiPrefetch.markDirty(); } catch (e) {}
-                    if (legacyForm && legacyForm instanceof HTMLFormElement) {
-                        try { HTMLFormElement.prototype.submit.call(legacyForm); }
-                        catch (e) { legacyForm.submit(); }
-                    } else if (legacySubmit) {
-                        legacySubmit.click();
-                    }
-                }
-            });
-            console.log('[EditorModule] Full editor built' +
-                (composerMode ? ' (topic ' + composerMode + ')' : ''));
-        } catch (err) {
-            console.error('[EditorModule] Full editor build failed:', err);
-            container.innerHTML =
-                '<div style="color:red;padding:1rem;">Editor failed to load. ' +
-                '<button onclick="location.reload()">Reload</button></div>';
-        }
+    // Detect whether this is a topic composer (create / edit OP)
+    // versus a plain send form. #TopicTitle is unique to the topic
+    // composer; reply forms and the reply-edit form don't carry it.
+    var metaSection  = null;
+    var composerMode = null;
+    if (legacyForm && legacyForm.querySelector('#TopicTitle')) {
+        var codeInput = legacyForm.querySelector('input[name="CODE"]');
+        var codeValue = codeInput ? codeInput.value : '01';
+        composerMode = (codeValue === '09') ? 'edit' : 'create';
+        metaSection = buildTopicMetaSection({ legacyForm: legacyForm, mode: composerMode });
     }
+
+    var container = document.createElement('div');
+    container.id = 'modern-editor-full';
+    container.className = 'modern-editor-container modern-editor-container--full';
+
+    var summary = document.getElementById('modern-summary-container');
+    var wrapper = document.getElementById('modern-forum-wrapper');
+    if (summary && summary.parentNode) {
+        summary.parentNode.insertBefore(container, summary);
+    } else if (wrapper) {
+        wrapper.appendChild(container);
+    } else {
+        document.body.appendChild(container);
+    }
+
+    var sig = document.getElementById('enablesig');
+    var trk = document.getElementById('track_topic');
+    if (sig) sig.checked = true;
+    if (trk) trk.checked = true;
+
+    try {
+        await buildEditorInto(container, {
+            mode: 'full',
+            initialHtml: await legacyToHtmlAsync(legacyHtml),
+            placeholder:
+                composerMode === 'edit' ? 'Edit your post…' :
+                composerMode === 'create' ? 'Write your opening post…' :
+                'Write your post…',
+            headerLabel:
+                composerMode === 'edit' ? 'Editing as:' :
+                composerMode === 'create' ? 'Writing as:' :
+                'Writing as:',
+            submitLabel:
+                composerMode === 'edit' ? 'Save changes' :
+                composerMode === 'create' ? 'Post new topic' :
+                'Submit post',
+            metaSection: metaSection,
+            onCancel: composerMode ? function () { history.back(); } : null,
+            onSync: function (legacy) {
+                if (legacyPost) legacyPost.value = legacy;
+            },
+            onSubmit: function () {
+                // Validate meta fields before submitting
+                if (metaSection && typeof metaSection.validate === 'function') {
+                    if (!metaSection.validate()) return false;
+                }
+                if (metaSection && typeof metaSection.flush === 'function') {
+                    metaSection.flush();
+                }
+
+                // Ensure the latest wrapped markup is written to #Post right before submit
+                var synced = '';
+                if (typeof container.__editorSync === 'function') {
+                    synced = container.__editorSync();
+                }
+                if (legacyPost && typeof synced === 'string') {
+                    legacyPost.value = synced;
+                }
+
+                var s2 = document.getElementById('enablesig');
+                var t2 = document.getElementById('track_topic');
+                if (s2) s2.checked = true;
+                if (t2) t2.checked = true;
+                if (legacySubmit) legacySubmit.disabled = false;
+
+                // The page we land on after posting must not read a stale cached topic.
+                try {
+                    if (globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.markDirty) {
+                        globalThis.ForumApiPrefetch.markDirty();
+                    }
+                } catch (e) {}
+
+                if (legacyForm && legacyForm instanceof HTMLFormElement) {
+                    try { HTMLFormElement.prototype.submit.call(legacyForm); }
+                    catch (e) { legacyForm.submit(); }
+                } else if (legacySubmit) {
+                    legacySubmit.click();
+                }
+            }
+        });
+        console.log('[EditorModule] Full editor built' +
+            (composerMode ? ' (topic ' + composerMode + ')' : ''));
+    } catch (err) {
+        console.error('[EditorModule] Full editor build failed:', err);
+        container.innerHTML =
+            '<div style="color:red;padding:1rem;">Editor failed to load. ' +
+            '<button onclick="location.reload()">Reload</button></div>';
+    }
+}
 
     function findPostContent(scope) {
         if (!scope) return null;
