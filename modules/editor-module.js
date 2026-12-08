@@ -1393,7 +1393,7 @@ function transformLegacyEmbedLinks(html) {
 var HASHTAG_TOKEN_RE = /(?:^|[^A-Za-z0-9\u00C0-\u024F\u0400-\u04FF_./?#&-])#(?![0-9]+(?:\s|$|<|&))(?:[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF_]+(?:-[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF_]+)*)/g;
 
 function shouldSkipHashtagNode(node) {
-    var cur = node.parentNode;
+    var cur = node && node.parentNode;
     while (cur && cur.nodeType === 1) {
         if (SKIP_HASHTAG_TAGS[cur.tagName]) return true;
         if (cur.classList && (
@@ -1414,7 +1414,9 @@ function shouldSkipHashtagNode(node) {
 }
 
 function wrapHashtagsInSendMarkup(markup) {
-    if (!markup || markup.indexOf('#') === -1) return markup;
+    if (!markup || typeof markup !== 'string' || markup.indexOf('#') === -1) {
+        return markup;
+    }
 
     var container = document.createElement('div');
     container.innerHTML = markup;
@@ -1431,15 +1433,17 @@ function wrapHashtagsInSendMarkup(markup) {
     for (var i = 0; i < textNodes.length; i++) {
         var textNode = textNodes[i];
         var text = textNode.nodeValue;
-        HASHTAG_TOKEN_RE.lastIndex = 0;
+        var tokenRe = new RegExp(HASHTAG_TOKEN_RE.source, 'g');
 
         var match;
         var lastIndex = 0;
         var frag = null;
 
-        while ((match = HASHTAG_TOKEN_RE.exec(text)) !== null) {
+        while ((match = tokenRe.exec(text)) !== null) {
             var fullMatch = match[0];
             var hashOffset = fullMatch.indexOf('#');
+            if (hashOffset === -1) continue;
+
             var matchStart = match.index + hashOffset;
             var tagText = fullMatch.slice(hashOffset);
 
@@ -1460,7 +1464,9 @@ function wrapHashtagsInSendMarkup(markup) {
             if (lastIndex < text.length) {
                 frag.appendChild(document.createTextNode(text.slice(lastIndex)));
             }
-            textNode.parentNode.replaceChild(frag, textNode);
+            if (textNode.parentNode) {
+                textNode.parentNode.replaceChild(frag, textNode);
+            }
         }
     }
 
@@ -1475,10 +1481,10 @@ function formatHashtagEntity(tagName, catId) {
 }
 
 function wrapHashtagsInLegacyHtml(html, defaultCatId) {
-    if (!html || html.indexOf('#') === -1) return html;
+    if (!html || typeof html !== 'string' || html.indexOf('#') === -1) {
+        return html;
+    }
 
-    // Split on existing ht-entity mark blocks and any other HTML tags so we only
-    // rewrite plain text outside tags and already-wrapped entities.
     var parts = html.split(/(<mark\b[^>]*class=["'][^"']*\bht-entity\b[^"']*["'][^>]*>[\s\S]*?<\/mark>|<[^>]+>)/gi);
     var insideEntity = 0;
 
@@ -1494,14 +1500,12 @@ function wrapHashtagsInLegacyHtml(html, defaultCatId) {
             insideEntity--;
             continue;
         }
-        if (part.charAt(0) === '<') {
-            continue;
-        }
-        if (insideEntity > 0) {
+        if (part.charAt(0) === '<' || insideEntity > 0) {
             continue;
         }
 
-        parts[i] = part.replace(HASHTAG_ENTITY_RE, function(_, prefix, tag) {
+        var entityRe = new RegExp(HASHTAG_ENTITY_RE.source, 'g');
+        parts[i] = part.replace(entityRe, function (_, prefix, tag) {
             return prefix + formatHashtagEntity(tag, defaultCatId || 1);
         });
     }
