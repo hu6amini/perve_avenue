@@ -2140,17 +2140,11 @@ function buildTopicMetaSection(opts) {
     var hasExplicitImage  = false;
     var explicitImageData = null;
     var descTouched       = false;
-    var autoImageSrc      = null;
+    var autoImageData     = null;
     var isUploading       = false;
     var editorRef         = null;
     var sendStateUpdater  = null;
-        // ── Auto-thumbnail scanning ─────────────────────────────────────────
-    // The auto thumbnail is the first image in the post body that isn't
-    // an emoji, an emoticon, a GIF, or hidden inside a quote / spoiler.
-    // Explicit overrides (upload / URL) short-circuit this scan but the
-    // scan result is kept fresh so "Use first image from post" reverts
-    // instantly.
-    var _autoScanTimer = null;
+    var _autoScanTimer    = null;
 
     function isAutoThumbCandidate(node) {
         if (!node || node.type.name !== 'image') return false;
@@ -2159,31 +2153,18 @@ function buildTopicMetaSection(opts) {
         var alt = attrs.alt || '';
         if (!src) return false;
 
-        // Twemoji — by URL signature. Emoji nodes already have type
-        // 'emoji', but a twemoji pasted from another site can parse as
-        // an image node with a twemoji URL. Reject both.
         if (src.indexOf('twemoji') !== -1) return false;
 
-        // Forumfree legacy emoticon — lives on upload.forumfree.net and
-        // carries a :shortcode: alt. convertEmojisForEditor normally
-        // upgrades these to twemoji first, but an unmapped emoticon can
-        // still slip through as a plain image node.
         if (src.indexOf('upload.forumfree.net') !== -1 &&
             alt.charAt(0) === ':' && alt.charAt(alt.length - 1) === ':') {
             return false;
         }
 
-        // Animated GIFs make poor thumbnails — see CONFIG comment.
         if (EXCLUDE_GIF_THUMBNAILS && /\.gif(?:[?#]|$)/i.test(src)) return false;
 
         return true;
     }
 
-    // Walks the doc top-down and returns the src of the first qualifying
-    // image. Skips blockquotes and spoilers entirely at the top level —
-    // an image inside a quote is someone else's content, and an image
-    // inside a spoiler is hidden by design. Both are poor board-thumbnail
-    // candidates even if they're technically the "first" image.
     function scanForAutoImage() {
         if (!editorRef) return null;
         try {
@@ -2193,12 +2174,24 @@ function buildTopicMetaSection(opts) {
                 var topName = topNode.type.name;
                 if (topName === 'blockquote' || topName === 'spoiler') return;
                 if (isAutoThumbCandidate(topNode)) {
-                    found = topNode.attrs.src;
+                    found = {
+                        src: topNode.attrs.src,
+                        width: topNode.attrs.width ? parseInt(topNode.attrs.width, 10) : null,
+                        height: topNode.attrs.height ? parseInt(topNode.attrs.height, 10) : null,
+                        alt: topNode.attrs.alt || 'Topic thumbnail (auto)'
+                    };
                     return;
                 }
                 topNode.descendants(function (n) {
                     if (found) return;
-                    if (isAutoThumbCandidate(n)) found = n.attrs.src;
+                    if (isAutoThumbCandidate(n)) {
+                        found = {
+                            src: n.attrs.src,
+                            width: n.attrs.width ? parseInt(n.attrs.width, 10) : null,
+                            height: n.attrs.height ? parseInt(n.attrs.height, 10) : null,
+                            alt: n.attrs.alt || 'Topic thumbnail (auto)'
+                        };
+                    }
                 });
             });
             return found;
@@ -2207,7 +2200,6 @@ function buildTopicMetaSection(opts) {
         }
     }
 
-    // Parse whatever the legacy form already carried.
     if (originalDescValue) {
         var m = originalDescValue.match(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/i);
         if (m) {
@@ -2225,7 +2217,6 @@ function buildTopicMetaSection(opts) {
         }
     }
 
-    // ── DOM ──────────────────────────────────────────────────────────────
     var section = document.createElement('div');
     section.className = 'modern-topic-meta';
 
@@ -2246,7 +2237,6 @@ function buildTopicMetaSection(opts) {
     var titleInput = titleRow.querySelector('#modern-topic-title');
     var charCounter = titleRow.querySelector('.modern-char-counter');
 
-    // Thumbnail picker
     var thumbBlock = document.createElement('div');
     thumbBlock.className = 'modern-thumbnail-picker';
     thumbBlock.innerHTML =
@@ -2275,15 +2265,12 @@ function buildTopicMetaSection(opts) {
     var urlBtn       = thumbBlock.querySelector('.modern-thumb-url');
     var autoBtn      = thumbBlock.querySelector('.modern-thumb-auto');
 
-    // ── NEW: poll builder (create mode only) ────────────────────────
     var pollBuilder = null;
     if (mode === 'create') {
         pollBuilder = buildPollBuilder(legacyForm);
         if (pollBuilder) section.appendChild(pollBuilder.element);
     }
-    // ────────────────────────────────────────────────────────────────
 
-    // Edit-mode text note
     if (mode === 'edit' && originalDescValue && !hasExplicitImage) {
         var textNote = document.createElement('div');
         textNote.className = 'modern-thumb-text-note';
@@ -2293,13 +2280,11 @@ function buildTopicMetaSection(opts) {
         section.appendChild(textNote);
     }
 
-    // Prefill title
     if (legacyTitle && legacyTitle.value) {
         titleInput.value = legacyTitle.value;
     }
     updateTitleCounter();
 
-    // ── Helpers ──────────────────────────────────────────────────────────
     function updateTitleCounter() {
         var len = titleInput.value.length;
         charCounter.textContent = len + ' / ' + MAX_TITLE_LEN;
@@ -2308,10 +2293,6 @@ function buildTopicMetaSection(opts) {
     }
 
     function buildTmbImgHtml(data) {
-        // Full form first, then progressively shorter fallbacks so we
-        // stay within the legacy input's 400-char soft cap even for
-        // long URLs. The attributes that matter for CLS and a11y are
-        // tried first; a bare src-only img is the last resort.
         var variants = [
             '<img src="' + escapeHtml(data.src) + '" class="tmb"'
                 + (data.width  ? ' width="'  + data.width  + '"' : '')
@@ -2328,9 +2309,7 @@ function buildTopicMetaSection(opts) {
     }
 
     function renderPreview() {
-        var data = hasExplicitImage
-            ? explicitImageData
-            : (autoImageSrc ? { src: autoImageSrc, alt: 'Topic thumbnail (auto)' } : null);
+        var data = hasExplicitImage ? explicitImageData : autoImageData;
 
         if (data && data.src) {
             thumbPreview.innerHTML = '';
@@ -2361,7 +2340,7 @@ function buildTopicMetaSection(opts) {
         if (hasExplicitImage) {
             thumbStatus.innerHTML = '<i class="fa-regular fa-check" aria-hidden="true"></i> Custom thumbnail set';
             thumbStatus.className = 'modern-thumb-status is-explicit';
-        } else if (autoImageSrc) {
+        } else if (autoImageData && autoImageData.src) {
             thumbStatus.innerHTML = '<i class="fa-regular fa-wand-magic-sparkles" aria-hidden="true"></i> Using the first image from your post';
             thumbStatus.className = 'modern-thumb-status is-auto';
         } else {
@@ -2383,41 +2362,40 @@ function buildTopicMetaSection(opts) {
         explicitImageData = data;
         hasExplicitImage = true;
         descTouched = true;
+        if (legacyDesc) legacyDesc.value = buildTmbImgHtml(data);
         renderPreview();
         if (sendStateUpdater) sendStateUpdater();
     }
 
-        function clearExplicitImage() {
+    function clearExplicitImage() {
         hasExplicitImage = false;
         explicitImageData = null;
         descTouched = true;
-        refreshAutoImage(); // rescan body — may have changed while override was active
+        refreshAutoImage();
         if (sendStateUpdater) sendStateUpdater();
     }
 
-        function refreshAutoImage() {
-    autoImageSrc = scanForAutoImage();
+    function refreshAutoImage() {
+        autoImageData = scanForAutoImage();
 
-    // Edit-mode reconciliation. The forum server writes the auto-picked
-    // thumbnail back into #TopicDesc, so on the next edit the field
-    // carries an <img> even though the user never set one. If that
-    // image equals the first qualifying body image right now, the topic
-    // is effectively auto — downgrade so the "revert" button stays
-    // hidden and the preview tracks later body edits. descTouched is
-    // set so flush() clears #TopicDesc on save, letting the server
-    // re-pick from the current body (important when the user moves or
-    // replaces the first image during this edit).
-    if (mode === 'edit' && hasExplicitImage && explicitImageData && autoImageSrc
-        && explicitImageData.src === autoImageSrc) {
-        hasExplicitImage = false;
-        explicitImageData = null;
-        descTouched = true;
+        if (mode === 'edit' && hasExplicitImage && explicitImageData && autoImageData
+            && explicitImageData.src === autoImageData.src) {
+            hasExplicitImage = false;
+            explicitImageData = null;
+            descTouched = true;
+        }
+
+        if (!hasExplicitImage && legacyDesc) {
+            if (autoImageData && autoImageData.src) {
+                legacyDesc.value = buildTmbImgHtml(autoImageData);
+            } else if (descTouched || mode === 'create') {
+                legacyDesc.value = '';
+            }
+        }
+
+        renderPreview();
     }
 
-    renderPreview();
-}
-
-    // ── Upload ───────────────────────────────────────────────────────────
     function uploadThumbnail(file) {
         if (!file) return;
         if (file.size > MAX_UPLOAD_BYTES) {
@@ -2529,7 +2507,6 @@ function buildTopicMetaSection(opts) {
         });
     }
 
-    // ── Event wiring ─────────────────────────────────────────────────────
     titleInput.addEventListener('input', function () {
         updateTitleCounter();
         titleInput.classList.remove('has-error');
@@ -2541,7 +2518,6 @@ function buildTopicMetaSection(opts) {
     urlBtn.addEventListener('click', promptForUrl);
     autoBtn.addEventListener('click', clearExplicitImage);
 
-    // Paste an image directly onto the picker
     section.addEventListener('paste', function (e) {
         if (!e.target.closest('.modern-thumb-preview, .modern-thumb-controls')) return;
         var items = e.clipboardData && e.clipboardData.items;
@@ -2555,25 +2531,16 @@ function buildTopicMetaSection(opts) {
         }
     });
 
-    // ── Public API on the element ────────────────────────────────────────
     section.attachEditor = function (ed) {
         editorRef = ed;
         refreshAutoImage();
     };
 
-        section.onEditorUpdate = function () {
-        // Debounce — onUpdate fires on every keystroke. A full-doc scan
-        // per keystroke is wasteful on long posts, and the result only
-        // changes when an image node is added, removed, or moved.
+    section.onEditorUpdate = function () {
         if (_autoScanTimer) clearTimeout(_autoScanTimer);
         _autoScanTimer = setTimeout(function () {
             _autoScanTimer = null;
-            // Always refresh — explicit overrides suppress the render,
-            // but a fresh autoImageSrc is what makes "Use first image
-            // from post" produce the right result when clicked later.
-            autoImageSrc = scanForAutoImage();
-            if (hasExplicitImage) return;
-            renderPreview();
+            refreshAutoImage();
         }, 150);
     };
 
@@ -2583,16 +2550,14 @@ function buildTopicMetaSection(opts) {
         return titleInput.value.trim().length > 0;
     };
 
-        section.validate = function () {
+    section.validate = function () {
         if (!titleInput.value.trim()) {
             titleInput.classList.add('has-error');
             titleInput.focus();
             showToast('Please enter a topic title', 'error');
             return false;
         }
-        // ── NEW ─────────────────────────────────────────────────────
         if (pollBuilder && !pollBuilder.validate()) return false;
-        // ────────────────────────────────────────────────────────────
         return true;
     };
 
@@ -2601,14 +2566,20 @@ function buildTopicMetaSection(opts) {
         if (legacyDesc) {
             if (hasExplicitImage && explicitImageData) {
                 legacyDesc.value = buildTmbImgHtml(explicitImageData);
-            } else if (descTouched) {
+            } else if (autoImageData && autoImageData.src) {
+                legacyDesc.value = buildTmbImgHtml(autoImageData);
+            } else if (descTouched || mode === 'create') {
                 legacyDesc.value = '';
             }
         }
-        // ── NEW ─────────────────────────────────────────────────────
         if (pollBuilder) pollBuilder.flush();
-        // ────────────────────────────────────────────────────────────
     };
+
+    if (legacyForm) {
+        legacyForm.addEventListener('submit', function () {
+            section.flush();
+        });
+    }
 
     renderPreview();
     return section;
