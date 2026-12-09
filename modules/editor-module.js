@@ -6134,7 +6134,7 @@ if (submitBtn) fields[submitBtn.name] = submitBtn.value || '1';
                         submitBtn.innerHTML = '<i class="fa-regular fa-spinner fa-spin"></i> Saving…';
                     }
 
-                    var newBbcode = htmlToLegacy(editorInst.getHTML());
+                    var newBbcode = wrapHashtagsInLegacyHtml(htmlToLegacy(editorInst.getHTML()), 1);
 
                     var body = new URLSearchParams();
 Object.keys(fields).forEach(function (k) {
