@@ -5721,6 +5721,24 @@ host.__editorSync = function () {
         }, 3000);
     }
 
+    // Submits the legacy form.
+    // body#send: click the forum's own submit button, so the click/submit events
+    // fire (HashTags plugin etc.) and submit_post=<value> is part of the request.
+    // Everywhere else: unchanged behaviour (programmatic form.submit()).
+    function submitLegacyForm(form, button) {
+        if (document.body && document.body.id === 'send' && button) {
+            button.disabled = false;
+            button.click();
+            return;
+        }
+        if (form && form instanceof HTMLFormElement) {
+            try { HTMLFormElement.prototype.submit.call(form); }
+            catch (e) { form.submit(); }
+        } else if (button) {
+            button.click();
+        }
+    }
+
     async function buildFastReplyEditor() {
         var legacySend = document.querySelector('.fast.send');
         if (!legacySend) return;
@@ -5790,12 +5808,7 @@ host.__editorSync = function () {
                     if (legacySubmit) legacySubmit.disabled = false;
                     // The page we land on after posting must not read a stale cached topic.
                     try { if (globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.markDirty) globalThis.ForumApiPrefetch.markDirty(); } catch (e) {}
-                    if (legacyForm && legacyForm instanceof HTMLFormElement) {
-                        try { HTMLFormElement.prototype.submit.call(legacyForm); }
-                        catch (e) { legacyForm.submit(); }
-                    } else if (legacySubmit) {
-                        legacySubmit.click();
-                    }
+                    submitLegacyForm(legacyForm, legacySubmit);
                 }
             });
 
@@ -5819,7 +5832,8 @@ async function buildFullEditor() {
 
     var legacyPost   = document.getElementById('Post');
     var legacyForm   = window.REPLIER || (legacyPost ? legacyPost.form : null);
-    var legacySubmit = document.querySelector('input[name="submit_post"]');
+    var legacySubmit = (legacyForm && legacyForm.querySelector('input[type="submit"][name="submit_post"]')) ||
+                       document.querySelector('input[name="submit_post"]');
     var legacyHtml   = legacyPost ? legacyPost.value : '';
 
     // Detect whether this is a topic composer (create / edit OP)
@@ -5905,12 +5919,7 @@ async function buildFullEditor() {
                     }
                 } catch (e) {}
 
-                if (legacyForm && legacyForm instanceof HTMLFormElement) {
-                    try { HTMLFormElement.prototype.submit.call(legacyForm); }
-                    catch (e) { legacyForm.submit(); }
-                } else if (legacySubmit) {
-                    legacySubmit.click();
-                }
+                submitLegacyForm(legacyForm, legacySubmit);
             }
         });
         console.log('[EditorModule] Full editor built' +
