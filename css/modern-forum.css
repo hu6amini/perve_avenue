@@ -5190,6 +5190,76 @@ lite-vimeo.lite-activated > .lite-embed-playbtn { display: none; }
   }
 }
 
+/* Forum videos: <video class="forum-video" controls preload="none" playsinline src="...">
+   Framed and sized like the lite embeds above (same 560px cap, 16:9 box, border,
+   radius and spacing) so videos sit in the theme next to YouTube/Vimeo embeds.
+   Portrait clips are letterboxed inside the 16:9 box instead of growing the post. */
+video.forum-video {
+  display: block;
+  width: 100%;
+  max-width: 560px;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  margin: var(--space-md) var(--space-sm);
+  background: #000;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  box-sizing: border-box;
+}
+
+/* Editor: the node view wraps the player so it can carry a remove button */
+.modern-wysiwyg .ProseMirror .forum-video-wrap {
+  position: relative;
+  display: block;
+  width: 100%;
+  max-width: 560px;
+  margin: var(--space-md) var(--space-sm);
+  border-radius: var(--radius);
+  box-sizing: border-box;
+}
+.forum-video-wrap > video.forum-video { margin: 0; }
+.modern-wysiwyg .ProseMirror .forum-video-wrap.ProseMirror-selectednode > video.forum-video {
+  box-shadow:
+    0 0 0 2px var(--primary-color),
+    0 0 0 4px var(--focus-ring);
+}
+.ff-video-remove {
+  position: absolute;
+  top: var(--space-xs);
+  right: var(--space-xs);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, background-color 0.15s ease;
+}
+.forum-video-wrap:hover > .ff-video-remove,
+.forum-video-wrap:focus-within > .ff-video-remove,
+.forum-video-wrap.ProseMirror-selectednode > .ff-video-remove { opacity: 1; }
+.ff-video-remove:hover { background: rgba(0, 0, 0, 0.85); }
+.ff-video-remove:focus-visible {
+  outline: 2px solid var(--primary-color);
+  outline-offset: 2px;
+}
+@media (hover: none) {
+  .ff-video-remove { opacity: 1; }
+}
+@media (max-width: 680px) {
+  video.forum-video,
+  .modern-wysiwyg .ProseMirror .forum-video-wrap {
+    margin: var(--space-sm) var(--space-xs);
+  }
+}
+
 .modern-checkbox {
   display: inline-flex;
   align-items: center;
@@ -6255,20 +6325,8 @@ body#topic .post .fastedit > :not(.modern-editor-container--fastedit) {
   .modern-editor-container .modern-preview { margin: var(--space-sm) var(--pad-3); }
   .modern-editor-container--fastedit .modern-wysiwyg { max-height: 40vh; }
   .modern-editor-container--fastedit .modern-preview { margin: var(--space-sm) var(--pad-3); }
-  .modern-editor-toolbar {
-    flex-wrap: nowrap;
-    justify-content: flex-start;      /* must override the centered rule */
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    /* right-edge fade hints that there's more to scroll */
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
-            mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
-  }
-  .modern-editor-toolbar::-webkit-scrollbar { display: none; }
-  .modern-editor-toolbar > * { flex: 0 0 auto; }
-  }
+}
+
 /* ── Sticky Docked Editor ────────────────────────────────────────── */
 .modern-editor-dockable {
     transition: opacity 0.3s ease, transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
