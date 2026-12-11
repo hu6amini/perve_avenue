@@ -5202,7 +5202,6 @@ video.forum-video {
   aspect-ratio: 16 / 9;
   object-fit: contain;
   margin: var(--space-md) var(--space-sm);
-  background: #000;
   border: 1px solid var(--border-color);
   border-radius: var(--radius);
   box-sizing: border-box;
