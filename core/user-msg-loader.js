@@ -33,7 +33,7 @@ whenBodyReady(() => {
         messengerLink.rel = "preload";
         messengerLink.as = "script";
         messengerLink.crossOrigin = "anonymous";
-        messengerLink.href = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@881f66345403c55640095746a1c632c24930955f/modules/messenger.min.js";
+        messengerLink.href = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@b4b551e066cceda2436ff530f1b1243e582e803b/modules/messenger.min.js";
         document.head.appendChild(messengerLink);
 
         [
