@@ -1,124 +1,720 @@
-// Forum Modernizer - Posts Module v2.8
-//   + paragraphization: legacy content wrapped in <p>, top-level <br> removed
-//   + metadata <br> cleanup (bottomborder adjacency ordering fixed)
-//   + trailing-<br> / whitespace net
-// v2.5: lite embeds now backed by the self-hosted lite-embed.js module.
-//       transformLiteEmbeds and hydrateLiteEmbeds unchanged — they operate
-//       on the wrapper / marker level, not the custom element internals.
-// v2.7: read-receipt posts are restructured. Two independent signals
-//       are required — the ".mback .mtitle" header starting with
-//       "Read Receipt:" and the post body ending with a lone <b>
-//       containing "<name> has read this message" — before the
-//       transform fires. Either alone produces false positives; both
-//       together are unambiguous. On match, the original message is
-//       wrapped in .modern-quote.long-quote.read-receipt-original
-//       (so long originals collapse exactly like any other quote)
-//       and the "has read" line becomes a .read-receipt-notice
-//       banner. The article picks up .is-read-receipt so the styles
-//       stay scoped. Disagreements between the two signals log a
-//       warning and skip the transform — user prose that happens to
-//       end with "has read this message" no longer restructures.
-// v2.8: the modern edit button now proxies through the legacy
-//       ".fastedit_button" so in-place editing is available without
-//       leaving the topic page. If .fastedit appears within the
-//       CONFIG.FAST_EDIT_TIMEOUT window, the future editor module
-//       mounts TipTap over the textarea; the header button itself
-//       is unchanged. If .fastedit doesn't appear — blocked script,
-//       silent error, forum maintenance — the handler navigates to
-//       the full-page editor (CODE=08) as a fallback, matching the
-//       prior behaviour. getAvailableActions now treats
-//       .fastedit_button OR CODE=08 as evidence that edit is
-//       available, so the button renders when only fast edit
-//       survives a maintenance pass. The reply `<a>` fix and the
-//       confirm dialog from v2.7.1 are preserved.
-// v2.9: delete-post handling rewritten.
-//       - handleDelete suppresses delete_post()'s internal confirm()
-//         for the duration of the call so the modern dialog is the
-//         only prompt the user sees (fixes the double-confirm bug).
-//       - The corresponding modern card is removed the moment the
-//         legacy AJAX detaches the .post element, via the shared
-//         forumObserver.watchForRemoval API, with a local MutationObserver
-//         safety net that also catches the "hidden via display:none" case.
-//       - The delete-link fallback selector now also matches
-//         href="javascript:delete_post(...)" (previously only
-//         onclick was covered).
-// v3.0: post-build hash navigation. A fresh page load with
-//       #entry<postId>, #lastpost, or #newpost in the URL lands on
-//       the hidden legacy anchor — the browser's first-paint
-//       fragment scroll fires before the modern cards exist. Once
-//       conversion completes, scrollToHashAfterBuild retargets the
-//       scroll to the correct modern card. A hashchange listener
-//       handles in-page hash changes for the same three anchors.
-// v3.1: #entry<postId> retargeting fixed. Two elements carried the
-//       same id — the legacy <a id="entry<postId>"> inside .anchor
-//       and the modern card — and getElementById returned the legacy
-//       anchor (first in document order), which sat inside the
-//       rebuilt container, so the contains() fallback never fired
-//       and no scroll movement was visible. scrollToHashAfterBuild
-//       now resolves every case via data-post-id, and
-//       stripLegacyEntryAnchors removes the duplicate id from the
-//       legacy anchor so the modern card is the sole canonical
-//       fragment target (same shape as the send-page summary cards).
-//       The hashchange listener was also fixed: it looked for
-//       #modern-posts-container, which getPostsContainer never
-//       creates — the real id is #posts-container — so in-page hash
-//       changes were a silent no-op.
-// v3.2: canonical anchor element inside the modern card. The v3.1
-//       fix relied on the <article> itself carrying the id, which
-//       coupled scroll-target semantics to the visual container and
-//       meant scroll-margin/sticky-header offset had to be applied
-//       to the whole card. Instead, the modern card now contains its
-//       own <div class="anchor"><a id="entry<postId>"></a></div> as
-//       the first child — mirroring the legacy markup exactly. This
-//       gives a dedicated zero-size scroll target, lets scroll-
-//       margin-top be scoped to .anchor, restores native fragment
-//       navigation for #entry<postId> (since the id now resolves to
-//       the modern anchor, not the legacy one), and lets
-//       scrollToHashAfterBuild go back to a plain getElementById.
-//       The broken aria-labelledby="post-title-<id>" (which pointed
-//       at nothing) is removed. scrollToHashAfterBuild also gains a
-//       post-image-settle correction pass so late lazy-load layout
-//       shifts don't strand the smooth scroll mid-flight.
-// v3.3: fast edit is now owned entirely by EditorModule. handleEdit
-//       hands off via EditorModule.startFastEdit(postEl), which
-//       fetches ?act=Post&CODE=08 to get BBCode + hidden fields and
-//       POSTs CODE=09 to save — no .fastedit, .fastedit_button,
-//       .fastedit_text, .fastedit_send, or .fastedit_canc. The
-//       focusFastEditEditor helper (a MutationObserver waiting for
-//       the legacy textarea) is gone; EditorModule focuses the
-//       ProseMirror surface directly via mode:'fastedit' onCreate.
-//       getAvailableActions checks only the CODE=08 link — the
-//       .fastedit_button signal is no longer needed. The
-//       CODE=08→full-editor fallback survives only for the case
-//       where EditorModule failed to load.
+/* ============================================================
+   EditorModule – Modern editor for forum post / reply / fast-edit
+   ============================================================ */
 'use strict';
 
-const ForumPostsModule = (function () {
-    console.log('🔥 ForumPostsModule v2.8 loaded');
+var EditorModule = (function (Utils, EventBus) {
+    'use strict';
 
-    // ===== USER TIMING: mark script start =====
-    if (typeof performance !== 'undefined' && performance.mark) {
-        performance.mark('posts-module-start');
+    var isInitialized = false;
+    var _boundHandlers = [];
+    var _dropdownBackdrop = null;
+    var _currentUserCache = null;
+    var _activeFastEdits = new Map();
+    var _observerIds = [];
+    var _mentionSearchAbort = null;
+    var _quoteQueue = Promise.resolve();
+    var _tiptapDepsPromise = null;
+
+    var CONFIG = {
+        OG_FETCH_TIMEOUT: 8000,
+        UPLOAD_WORKER_URL: 'https://imgbb-upload-proxy.nhristakiev.workers.dev/',
+        OG_WORKER_URL: 'https://og-worker.nhristakiev.workers.dev/?url=',
+        TWEMOJI_BASE: 'https://twemoji.maxcdn.com/v/latest/svg/',
+        MAX_UPLOAD_BYTES: 32 * 1024 * 1024,
+        IMAGE_URL_EXTENSIONS: /\.(?:jpe?g|png|gif|webp|svg|bmp|avif|ico)(?:[?#]|$)/i,
+        VIDEO_URL_EXTENSIONS: /\.(?:mp4|m4v|webm|mov|ogv)(?:[?#]|$)/i,
+        IMAGE_URL_HOSTS: [
+            'i.imgur.com', 'i.ibb.co', 'i.postimg.cc',
+            'cdn.discordapp.com', 'media.discordapp.net',
+            'pbs.twimg.com', 'i.redd.it', 'lh3.googleusercontent.com'
+        ],
+        MAX_MESSAGE_LENGTH: 0,
+        LIVE_PREVIEW_DEBOUNCE_MS: 800,
+        // Auto-thumbnail scanning: reject animated GIFs. Animated images
+        // in a board listing are distracting and rarely represent the
+        // user's intended preview. Flip to false if that ever changes.
+        EXCLUDE_GIF_THUMBNAILS: true
+    };
+
+    var MAX_MESSAGE_LENGTH   = CONFIG.MAX_MESSAGE_LENGTH;
+    var OG_FETCH_TIMEOUT     = CONFIG.OG_FETCH_TIMEOUT;
+    var UPLOAD_WORKER_URL    = CONFIG.UPLOAD_WORKER_URL;
+    var OG_WORKER_URL        = CONFIG.OG_WORKER_URL;
+    var TWEMOJI_BASE         = CONFIG.TWEMOJI_BASE;
+    var MAX_UPLOAD_BYTES     = CONFIG.MAX_UPLOAD_BYTES;
+    var IMAGE_URL_EXTENSIONS = CONFIG.IMAGE_URL_EXTENSIONS;
+    var VIDEO_URL_EXTENSIONS = CONFIG.VIDEO_URL_EXTENSIONS;
+    var IMAGE_URL_HOSTS      = CONFIG.IMAGE_URL_HOSTS;
+    var MAX_MESSAGE_LENGTH   = CONFIG.MAX_MESSAGE_LENGTH;
+    var EXCLUDE_GIF_THUMBNAILS = CONFIG.EXCLUDE_GIF_THUMBNAILS;
+
+    function escapeHtml(str) {
+        if (!str) return '';
+        return String(str).replace(/[&<>"']/g, function (m) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m];
+        });
     }
-    // ==========================================
 
-    // ============================================================================
-    // CONFIGURATION
-    // ============================================================================
-    const CONFIG = Object.freeze({
-        POST_SELECTOR: '.post',
-        POST_ID_PREFIX: 'ee',
-        CONTAINER_ID: 'modern-posts-container',
-        REACTION_DELAY: 500,
-        AVATAR_SIZE: 60,
-        WESERV_CDN: 'https://images.weserv.nl/',
-        CACHE: '1y',
-        QUALITY: 80
+    function decodeHtmlEntities(str) {
+        if (!str || typeof str !== 'string') return str;
+        if (str.indexOf('&') === -1) return str;
+        var txt = document.createElement('textarea');
+        txt.innerHTML = str;
+        return txt.value;
+    }
+
+    function decodeTextNodesInPlace(node) {
+        if (!node) return;
+        if (node.nodeType === 3) {
+            node.nodeValue = decodeHtmlEntities(node.nodeValue || '');
+            return;
+        }
+        if (node.nodeType === 1) {
+            Array.from(node.childNodes).forEach(decodeTextNodesInPlace);
+        }
+    }
+
+    function addGlobalListener(el, type, handler, opts) {
+        el.addEventListener(type, handler, opts);
+        _boundHandlers.push({ el: el, type: type, handler: handler, opts: opts });
+    }
+
+    function fetchWithTimeout(url, opts, timeoutMs) {
+        var controller = new AbortController();
+        var timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+        var merged = Object.assign({}, opts || {}, { signal: controller.signal });
+        return fetch(url, merged).finally(function () { clearTimeout(timer); });
+    }
+
+    var _W1252_REVERSE = {
+        0x20AC: 0x80, 0x201A: 0x82, 0x0192: 0x83, 0x201E: 0x84,
+        0x2026: 0x85, 0x2020: 0x86, 0x2021: 0x87, 0x02C6: 0x88,
+        0x2030: 0x89, 0x0160: 0x8A, 0x2039: 0x8B, 0x0152: 0x8C,
+        0x017D: 0x8E, 0x2018: 0x91, 0x2019: 0x92, 0x201C: 0x93,
+        0x201D: 0x94, 0x2022: 0x95, 0x2013: 0x96, 0x2014: 0x97,
+        0x02DC: 0x98, 0x2122: 0x99, 0x0161: 0x9A, 0x203A: 0x9B,
+        0x0153: 0x9C, 0x017E: 0x9E, 0x0178: 0x9F
+    };
+
+    function normalizeCharsetLabel(cs) {
+        if (!cs) return null;
+        cs = String(cs).trim().replace(/^["']|["']$/g, '').toLowerCase();
+        if (cs === 'iso-8859-1' || cs === 'iso8859-1' ||
+            cs === 'latin1' || cs === 'latin-1' || cs === 'us-ascii' || cs === 'ascii') {
+            return 'windows-1252';
+        }
+        if (cs === 'utf8' || cs === 'utf-8' || cs === 'unicode-1-1-utf-8') {
+            return 'utf-8';
+        }
+        return cs;
+    }
+
+    async function fetchHtmlDecoded(url, opts) {
+        var resp = await fetch(url, opts);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        var buf = await resp.arrayBuffer();
+        return decodeHtmlBuffer(buf, resp.headers.get('content-type') || '');
+    }
+
+    function decodeHtmlBuffer(arrayBuffer, contentType) {
+        var bytes = new Uint8Array(arrayBuffer);
+
+        if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+            return { text: new TextDecoder('utf-8').decode(arrayBuffer.slice(3)), charset: 'utf-8' };
+        }
+        if (bytes.length >= 2) {
+            if (bytes[0] === 0xFF && bytes[1] === 0xFE) {
+                return { text: new TextDecoder('utf-16le').decode(arrayBuffer.slice(2)), charset: 'utf-16le' };
+            }
+            if (bytes[0] === 0xFE && bytes[1] === 0xFF) {
+                return { text: new TextDecoder('utf-16be').decode(arrayBuffer.slice(2)), charset: 'utf-16be' };
+            }
+        }
+
+        var peek = new TextDecoder('windows-1252').decode(bytes.slice(0, 2048));
+        var metaMatch =
+            peek.match(/<meta[^>]+charset\s*=\s*["']?\s*([^"'\s>\/]+)/i) ||
+            peek.match(/<meta[^>]+content\s*=\s*["'][^"']*charset\s*=\s*([^"'\s;]+)/i) ||
+            peek.match(/<\?xml[^>]+encoding\s*=\s*["']([^"']+)["']/i);
+        var metaCharset = normalizeCharsetLabel(metaMatch && metaMatch[1]);
+
+        var headerMatch = contentType.match(/charset\s*=\s*["']?\s*([^;"'\s]+)/i);
+        var headerCharset = normalizeCharsetLabel(headerMatch && headerMatch[1]);
+
+        var chosen = headerCharset || metaCharset;
+
+        if (chosen) {
+            try {
+                return { text: new TextDecoder(chosen).decode(arrayBuffer), charset: chosen };
+            } catch (e) {}
+        }
+
+        try {
+            var utf8Strict = new TextDecoder('utf-8', { fatal: true }).decode(arrayBuffer);
+            return { text: utf8Strict, charset: 'utf-8' };
+        } catch (e) {}
+
+        return { text: new TextDecoder('windows-1252').decode(arrayBuffer), charset: 'windows-1252' };
+    }
+
+    function buildFormBody(pairs, charset) {
+        var isUtf8 = normalizeCharsetLabel(charset) === 'utf-8';
+        var encoder = isUtf8 ? null : (function () {
+            return function (str) {
+                var out = [];
+                for (var i = 0; i < str.length; i++) {
+                    var cp = str.charCodeAt(i);
+                    if (cp < 0x80 || (cp >= 0xA0 && cp <= 0xFF)) {
+                        out.push(cp);
+                    } else if (_W1252_REVERSE[cp] !== undefined) {
+                        out.push(_W1252_REVERSE[cp]);
+                    } else {
+                        out.push(0x3F);
+                    }
+                }
+                return new Uint8Array(out);
+            };
+        })();
+
+        var percentEncode = function (bytes) {
+            var s = '';
+            for (var i = 0; i < bytes.length; i++) {
+                var b = bytes[i];
+                if (b === 0x20) { s += '+'; }
+                else if (
+                    (b >= 0x41 && b <= 0x5A) ||
+                    (b >= 0x61 && b <= 0x7A) ||
+                    (b >= 0x30 && b <= 0x39) ||
+                    b === 0x2D || b === 0x2E || b === 0x5F || b === 0x7E || b === 0x2A
+                ) { s += String.fromCharCode(b); }
+                else { s += '%' + (b < 16 ? '0' : '') + b.toString(16).toUpperCase(); }
+            }
+            return s;
+        };
+
+        var encodePart = function (str) {
+            if (isUtf8) {
+                return encodeURIComponent(str).replace(/%20/g, '+');
+            }
+            return percentEncode(encoder(str));
+        };
+
+        var parts = [];
+        for (var i = 0; i < pairs.length; i++) {
+            parts.push(encodePart(String(pairs[i][0])) + '=' + encodePart(String(pairs[i][1])));
+        }
+        return parts.join('&');
+    }
+
+    function isImageUrl(url) {
+        if (!url || typeof url !== 'string') return false;
+        if (IMAGE_URL_EXTENSIONS.test(url)) return true;
+        try {
+            var host = new URL(url).hostname.toLowerCase();
+            for (var i = 0; i < IMAGE_URL_HOSTS.length; i++) {
+                var known = IMAGE_URL_HOSTS[i];
+                if (host === known || host.endsWith('.' + known)) return true;
+            }
+        } catch (e) {}
+        return false;
+    }
+
+    // Direct links to a video file (http/https only). Page links such as
+    // YouTube/Vimeo are handled separately by the lite embeds.
+    function isVideoUrl(url) {
+        if (!url || typeof url !== 'string') return false;
+        if (!/^https?:\/\//i.test(url)) return false;
+        return VIDEO_URL_EXTENSIONS.test(url);
+    }
+
+    function editorContentIsEmpty(html) {
+        if (!html || typeof html !== 'string') return true;
+        var text = html
+            .replace(/<[^>]*>/g, '')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&zeroWidthSpace;/gi, '')
+            .replace(/[\p{Cc}\p{Cf}]/gu, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (text.length > 0) return false;
+        if (/<img[^>]+src\s*=/i.test(html)) return false;
+        if (/<hr\b/i.test(html)) return false;
+        if (/<(video|audio|iframe)\b/i.test(html)) return false;
+        return true;
+    }
+
+    function ensureTrailingParagraphInHtml(html) {
+        if (!html || typeof html !== 'string') return html;
+        var d = document.createElement('div');
+        d.innerHTML = html;
+        var last = d.lastElementChild;
+        if (!last) return html;
+        if (last.tagName === 'P') return html;
+        d.appendChild(document.createElement('p'));
+        return d.innerHTML;
+    }
+
+    function parseTimeString(t) {
+        if (t == null) return null;
+        var s = String(t).trim().toLowerCase();
+        if (!s) return null;
+        if (/^\d+$/.test(s)) {
+            var n = parseInt(s, 10);
+            return n > 0 ? n : null;
+        }
+        var m = s.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+        if (!m || (!m[1] && !m[2] && !m[3])) return null;
+        return (parseInt(m[1] || '0', 10) * 3600) +
+               (parseInt(m[2] || '0', 10) * 60) +
+               parseInt(m[3] || '0', 10);
+    }
+
+    function formatBytes(bytes) {
+        if (!bytes || bytes < 0) return '0 B';
+        var units = ['B', 'KB', 'MB', 'GB'];
+        var i = 0;
+        var n = bytes;
+        while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+        return n.toFixed(n >= 10 || i === 0 ? 0 : 2) + ' ' + units[i];
+    }
+
+    function getInitialFromName(name) {
+        if (!name || typeof name !== 'string') return '?';
+        var match = name.match(/[\p{L}\p{N}]/u);
+        if (!match) return '?';
+        return match[0].toUpperCase();
+    }
+
+    function parseYouTubeUrl(url) {
+        if (!url || typeof url !== 'string') return null;
+        var m = url.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+        if (!m) return null;
+        var videoid = m[1];
+        var start = null;
+        var end = null;
+        var qIndex = url.indexOf('?');
+        if (qIndex >= 0) {
+            var hashIndex = url.indexOf('#', qIndex);
+            var queryStr = url.slice(qIndex + 1, hashIndex >= 0 ? hashIndex : undefined);
+            try {
+                var params = new URLSearchParams(queryStr);
+                var t = params.get('t') || params.get('start');
+                if (t) {
+                    var parsed = parseTimeString(t);
+                    if (parsed != null) start = parsed;
+                }
+                var e = params.get('end');
+                if (e) {
+                    var parsedEnd = parseInt(e, 10);
+                    if (!isNaN(parsedEnd) && parsedEnd > 0) end = parsedEnd;
+                }
+            } catch (err) {}
+        }
+        return { videoid: videoid, start: start, end: end };
+    }
+
+    function parseVimeoUrl(url) {
+        if (!url || typeof url !== 'string') return null;
+        var m = url.match(/vimeo\.com\/(?:[^\/\s]+\/)*?(\d+)/);
+        if (!m) return null;
+        var videoid = m[1];
+        var start = null;
+        try {
+            var hashIndex = url.indexOf('#');
+            if (hashIndex >= 0) {
+                var frag = url.slice(hashIndex + 1);
+                var fragMatch = frag.match(/^t=(.+)$/);
+                if (fragMatch) {
+                    var parsed = parseTimeString(fragMatch[1]);
+                    if (parsed != null) start = parsed;
+                }
+            }
+            if (start == null) {
+                var qIndex = url.indexOf('?');
+                if (qIndex >= 0) {
+                    var hashIndex2 = url.indexOf('#', qIndex);
+                    var queryStr = url.slice(qIndex + 1, hashIndex2 >= 0 ? hashIndex2 : undefined);
+                    var params = new URLSearchParams(queryStr);
+                    var t = params.get('t');
+                    if (t) {
+                        var parsed2 = parseTimeString(t);
+                        if (parsed2 != null) start = parsed2;
+                    }
+                }
+            }
+        } catch (err) {}
+        return { videoid: videoid, start: start };
+    }
+
+    function parseLegacyIframeProvider(src) {
+        if (!src) return null;
+
+        let m = src.match(/(?:youtube(?:-nocookie)?\.com\/(?:embed\/|v\/)|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+        if (m) {
+            const result = { kind: 'youtube', videoid: m[1], start: null, end: null };
+            try {
+                const qIndex = src.indexOf('?');
+                if (qIndex >= 0) {
+                    const hashIndex = src.indexOf('#', qIndex);
+                    const queryStr = src.slice(qIndex + 1, hashIndex >= 0 ? hashIndex : undefined);
+                    const params = new URLSearchParams(queryStr);
+                    const start = params.get('start');
+                    const end   = params.get('end');
+                    if (start) {
+                        const parsed = parseTimeString(start);
+                        if (parsed != null) result.start = parsed;
+                    }
+                    if (end) {
+                        const parsed = parseInt(end, 10);
+                        if (!isNaN(parsed) && parsed > 0) result.end = parsed;
+                    }
+                }
+            } catch (e) {}
+            return result;
+        }
+
+        m = src.match(/player\.vimeo\.com\/video\/(\d+)/);
+        if (m) {
+            const result = { kind: 'vimeo', videoid: m[1], start: null };
+            try {
+                const hashIndex = src.indexOf('#');
+                if (hashIndex >= 0) {
+                    const frag = src.slice(hashIndex + 1);
+                    const fragMatch = frag.match(/^t=(.+)$/);
+                    if (fragMatch) {
+                        const parsed = parseTimeString(fragMatch[1]);
+                        if (parsed != null) result.start = parsed;
+                    }
+                }
+            } catch (e) {}
+            return result;
+        }
+
+        return null;
+    }
+
+    function transformLegacyIframes(htmlContent) {
+        if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+        if (htmlContent.indexOf('<iframe') === -1) return htmlContent;
+
+        const tempDiv = document.createElement('div');
+        tempDiv.innerHTML = htmlContent;
+
+        const iframes = tempDiv.querySelectorAll('iframe[src]');
+        iframes.forEach(iframe => {
+            const src = iframe.getAttribute('src') || '';
+            const parsed = parseLegacyIframeProvider(src);
+            if (!parsed) return;
+
+            const wrapper = document.createElement('div');
+            wrapper.className = 'lite-embed-wrapper';
+            wrapper.setAttribute('data-videoid', parsed.videoid);
+            if (parsed.start != null) wrapper.setAttribute('data-start', String(parsed.start));
+            if (parsed.end   != null) wrapper.setAttribute('data-end',   String(parsed.end));
+
+            const lite = document.createElement(
+                parsed.kind === 'youtube' ? 'lite-youtube' : 'lite-vimeo'
+            );
+            lite.setAttribute('videoid', parsed.videoid);
+            if (parsed.start != null) lite.setAttribute('start', String(parsed.start));
+            if (parsed.end   != null) lite.setAttribute('end',   String(parsed.end));
+            wrapper.appendChild(lite);
+
+            const parent = iframe.parentNode;
+            const target = (
+                parent && parent.tagName === 'DIV' &&
+                parent.getAttribute('align') === 'center' &&
+                parent.children.length === 1
+            ) ? parent : iframe;
+
+            target.parentNode.replaceChild(wrapper, target);
+        });
+
+        return tempDiv.innerHTML;
+    }
+
+    function isYouTubeHostname(url) {
+        try {
+            var h = new URL(url).hostname.toLowerCase();
+            return h === 'youtube.com' || h === 'www.youtube.com' ||
+                   h === 'm.youtube.com' || h === 'youtu.be';
+        } catch (e) { return false; }
+    }
+
+    function isVimeoHostname(url) {
+        try {
+            var h = new URL(url).hostname.toLowerCase();
+            return h === 'vimeo.com' || h === 'www.vimeo.com';
+        } catch (e) { return false; }
+    }
+
+    function transformBareVideoUrls(html) {
+        if (!html || typeof html !== 'string') return html;
+        if (html.indexOf('http') === -1) return html;
+
+        var tempDiv = document.createElement('div');
+        tempDiv.innerHTML = html;
+
+        var paragraphs = tempDiv.querySelectorAll('p');
+        paragraphs.forEach(function (p) {
+            var text = (p.textContent || '').trim();
+            if (!/^https?:\/\/\S+$/.test(text)) return;
+
+            if (isYouTubeHostname(text)) {
+                var yt = parseYouTubeUrl(text);
+                if (!yt || !yt.videoid) return;
+
+                var wrapper = document.createElement('div');
+                wrapper.className = 'lite-embed-wrapper';
+                wrapper.setAttribute('data-videoid', yt.videoid);
+                if (yt.start != null) wrapper.setAttribute('data-start', String(yt.start));
+                if (yt.end   != null) wrapper.setAttribute('data-end',   String(yt.end));
+
+                var lite = document.createElement('lite-youtube');
+                lite.setAttribute('videoid', yt.videoid);
+                if (yt.start != null) lite.setAttribute('start', String(yt.start));
+                if (yt.end   != null) lite.setAttribute('end',   String(yt.end));
+                wrapper.appendChild(lite);
+
+                p.parentNode.replaceChild(wrapper, p);
+                return;
+            }
+
+            if (isVimeoHostname(text)) {
+                var vm = parseVimeoUrl(text);
+                if (!vm || !vm.videoid) return;
+
+                var wrapper2 = document.createElement('div');
+                wrapper2.className = 'lite-embed-wrapper';
+                wrapper2.setAttribute('data-videoid', vm.videoid);
+                if (vm.start != null) wrapper2.setAttribute('data-start', String(vm.start));
+
+                var lite2 = document.createElement('lite-vimeo');
+                lite2.setAttribute('videoid', vm.videoid);
+                if (vm.start != null) lite2.setAttribute('start', String(vm.start));
+                wrapper2.appendChild(lite2);
+
+                p.parentNode.replaceChild(wrapper2, p);
+            }
+        });
+
+        return tempDiv.innerHTML;
+    }
+
+   function convertEmojisForEditor(html) {
+    if (!html || typeof html !== 'string') return html;
+    if (html.indexOf('<img') === -1 && html.search(/[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{FE0F}]/u) === -1) {
+        return html;
+    }
+
+    var tempDiv = document.createElement('div');
+    tempDiv.innerHTML = html;
+
+    // 1. Forumfree emoticon URLs → twemoji URLs. Reads the map exposed
+    //    by twemoji.js at module load; skips silently if that module
+    //    hasn't loaded yet (it'd be rare — both are in the same boot
+    //    phase — but the guard keeps the editor functional).
+    if (window.FF_EMOJI_MAP && typeof window.FF_EMOJI_MAP.get === 'function') {
+        tempDiv.querySelectorAll('img').forEach(function (img) {
+            var src = img.getAttribute('src') || '';
+            var filename = window.FF_EMOJI_MAP.get(src);
+            if (!filename) return;
+            img.setAttribute('src', TWEMOJI_BASE + filename);
+            if (!img.classList.contains('twemoji')) img.classList.add('twemoji');
+        });
+    }
+
+    // 2. Existing twemoji imgs from previous saves — normalise size.
+    //    These already have correct srcs; they just lack dimensions if
+    //    they came from the reader side (where twemoji.parse runs
+    //    without width/height). Setting the attributes here means
+    //    CustomImage's parseHTML reads a definite size and the CSS
+    //    fix has a defined baseline.
+    tempDiv.querySelectorAll('img[src*="twemoji"]').forEach(function (img) {
+        if (!img.getAttribute('width')) img.setAttribute('width', '24');
+        if (!img.getAttribute('height')) img.setAttribute('height', '24');
+        if (!img.classList.contains('twemoji')) img.classList.add('twemoji');
     });
 
-    const OG_WORKER_URL = 'https://og-worker.nhristakiev.workers.dev/?url=';
+    // 3. Unicode emojis → twemoji imgs. twemoji.parse skips code, pre,
+    //    script, style, textarea and similar — so [code]😀[/code]
+    //    survives untouched, which is what we want (an <img> inside a
+    //    code block would break the CodeBlock node).
+    if (window.twemoji && typeof window.twemoji.parse === 'function') {
+        try {
+            window.twemoji.parse(tempDiv, {
+                base: 'https://twemoji.maxcdn.com/v/latest/',
+                folder: 'svg',
+                ext: '.svg',
+                className: 'twemoji'
+            });
+            // twemoji.parse produces imgs without width/height.
+            tempDiv.querySelectorAll('img.twemoji').forEach(function (img) {
+                if (!img.getAttribute('width')) img.setAttribute('width', '24');
+                if (!img.getAttribute('height')) img.setAttribute('height', '24');
+            });
+        } catch (e) {
+            console.warn('[EditorModule] twemoji.parse failed:', e);
+        }
+    }
 
-    const AVATAR_COLORS = [
+    return tempDiv.innerHTML;
+}
+
+   function buildLinkPreviewSpan(url, title, description, imageSrc) {
+    if (!url) return null;
+    var span = document.createElement('span');
+    span.setAttribute('data-type', 'link-preview');
+    span.setAttribute('data-href', url);
+    if (title) span.setAttribute('data-title', title);
+    if (description) span.setAttribute('data-description', description);
+    if (imageSrc) span.setAttribute('data-image-src', imageSrc);
+    return span;
+}
+
+function parseEmbedContainerForEditor(container) {
+    // .ffb_embedlink format: children[0] = hidden favicon div,
+    // children[1] = visible part with [previewDiv, contentDiv]
+    try {
+        var visiblePart = container.children[1];
+        if (!visiblePart) return null;
+        var previewDiv = visiblePart.children[0];
+        var contentDiv = visiblePart.children[1] || visiblePart.children[0];
+        if (!contentDiv) return null;
+
+        var imageSrc = '';
+        if (previewDiv) {
+            var previewImg = previewDiv.querySelector('img');
+            if (previewImg) imageSrc = previewImg.getAttribute('src') || '';
+        }
+
+        var titleLink = contentDiv.querySelector('a');
+        var title = titleLink ? titleLink.textContent.trim() : '';
+        var url = titleLink ? titleLink.getAttribute('href') : '';
+        if (!url) return null;
+
+        var clone = contentDiv.cloneNode(true);
+        clone.querySelectorAll('a').forEach(function (a) { a.remove(); });
+        var description = clone.textContent.trim()
+            .replace(/\s*Leggi altro su\s*/gi, '')
+            .replace(/\s*[>›]\s*$/, '')
+            .trim();
+
+        return buildLinkPreviewSpan(url, title, description, imageSrc);
+    } catch (e) {
+        return null;
+    }
+}
+
+function transformLegacyEmbedLinks(html) {
+    if (!html || typeof html !== 'string') return html;
+    if (html.indexOf('ffb_embedlink') === -1 &&
+        !/Leggi altro su|Read more on|Continua a leggere/i.test(html)) return html;
+
+    var tempDiv = document.createElement('div');
+    tempDiv.innerHTML = html;
+
+    // --- Strategy 1: .ffb_embedlink containers (posts.js format) ---
+    tempDiv.querySelectorAll('.ffb_embedlink').forEach(function (container) {
+        var span = parseEmbedContainerForEditor(container);
+        if (span) container.parentNode.replaceChild(span, container);
+    });
+
+    // --- Strategy 2: flat 3-paragraph form (what your DOM shows) ---
+    tempDiv.querySelectorAll('a.ffb_embedlink_preview').forEach(function (previewAnchor) {
+        if (previewAnchor.closest('[data-type="link-preview"]')) return;
+
+        var url = previewAnchor.getAttribute('href') || '';
+        if (!url) return;
+
+        var previewImg = previewAnchor.querySelector('img');
+        var imageSrc = previewImg ? (previewImg.getAttribute('src') || '') : '';
+
+        var imagePara = previewAnchor.closest('p');
+        if (!imagePara) return;
+
+        var faviconPara = imagePara.previousElementSibling;
+        var infoPara = imagePara.nextElementSibling;
+
+        // favicon paragraph: <p> with an <img> and an <a> (the domain)
+        var faviconValid = false;
+        if (faviconPara && faviconPara.tagName === 'P' &&
+            faviconPara.querySelector('img') && faviconPara.querySelector('a')) {
+            faviconValid = true;
+        }
+
+        // info paragraph: <p> with title <a>, description, and "Leggi altro su"
+        var infoValid = false;
+        var title = '';
+        var description = '';
+        if (infoPara && infoPara.tagName === 'P') {
+            var infoText = infoPara.textContent || '';
+            var hasReadMore = /Leggi altro su|Read more on|Continua a leggere/i.test(infoText);
+            var endsWithArrow = /[>›]\s*$/.test(infoText.trim());
+
+            if (hasReadMore || endsWithArrow) {
+                infoValid = true;
+                var infoLinks = infoPara.querySelectorAll('a');
+                if (infoLinks.length >= 1) title = infoLinks[0].textContent.trim();
+
+                description = infoText;
+                if (title) description = description.replace(title, '');
+                description = description
+                    .replace(/\s*Leggi altro su\s+[\w.]+\s*[>›]?\s*$/i, '')
+                    .replace(/\s*Read more on\s+[\w.]+\s*[>›]?\s*$/i, '')
+                    .replace(/\s*Continua a leggere\s+[\w.]+\s*[>›]?\s*$/i, '')
+                    .trim();
+            }
+        }
+
+        if (!title) title = previewAnchor.getAttribute('title') || '';
+
+        var span = buildLinkPreviewSpan(url, title, description, imageSrc);
+        if (!span) return;
+
+        var insertBefore = faviconValid ? faviconPara : imagePara;
+        insertBefore.parentNode.insertBefore(span, insertBefore);
+        if (faviconValid) faviconPara.remove();
+        imagePara.remove();
+        if (infoValid) infoPara.remove();
+    });
+
+    return tempDiv.innerHTML;
+}
+
+    function searchMentions(query) {
+        if (!query || query.length < 1) return Promise.resolve([]);
+        if (_mentionSearchAbort) {
+            try { _mentionSearchAbort.abort(); } catch (e) {}
+        }
+        _mentionSearchAbort = new AbortController();
+        var url = '/api.php?search&name=' + encodeURIComponent(query) + '&n=10&cookie=1';
+        return fetch(url, {
+            credentials: 'include',
+            signal: _mentionSearchAbort.signal
+        })
+        .then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+        })
+        .then(function (data) {
+            var users = (data && Array.isArray(data.users)) ? data.users : [];
+            return users.slice(0, 8).map(function (u) {
+                if (u && typeof u.name === 'string') {
+                    u = Object.assign({}, u, { name: decodeHtmlEntities(u.name) });
+                }
+                return u;
+            });
+        })
+        .catch(function (err) {
+            if (err && err.name === 'AbortError') return [];
+            console.warn('[EditorModule] Search failed:', err);
+            return [];
+        });
+    }
+
+    var AVATAR_COLORS = [
         '059669', '10B981', '34D399', '6EE7B7', 'A7F3D0',
         '0D9488', '14B8A6', '2DD4BF', '5EEAD4', '99F6E4',
         '3B82F6', '60A5FA', '93C5FD', '2563EB', '1D4ED8',
@@ -128,152 +724,231 @@ const ForumPostsModule = (function () {
         '64748B', '94A3B8', 'CBD5E1', '475569', '334155'
     ];
 
-    let convertedPostIds = new Set();
-    let isInitialized = false;
-    const postReactions = new Map();
-    let activePopup = null;
-    let conversionInProgress = false;
-    let conversionPending = false;
-    const userDataCache = new Map();
-    let currentAbortController = null;
-    let _relativeTimeTicker = null; 
-    let _forceBustOnNextFetch = false;
-
-    // ============================================================================
-    // BASIC HTML ESCAPE
-    // ============================================================================
-    const escapeHtml = (str) => {
-        if (str == null) return '';
-        return String(str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-    };
-
-    const decodeHtmlEntities = (str) => {
-    if (!str || typeof str !== 'string') return str;
-    if (str.indexOf('&') === -1) return str;
-    const ta = document.createElement('textarea');
-    ta.innerHTML = str;
-    return ta.value;
-};
-
-    const decodeTextNodesInPlace = (node) => {
-    if (!node) return;
-    if (node.nodeType === 3) {
-        node.nodeValue = decodeHtmlEntities(node.nodeValue || '');
-        return;
+    function getColorFromNickname(nickname, userId) {
+        var hash = 0;
+        var str = nickname || userId || 'user';
+        for (var i = 0; i < str.length; i++) {
+            hash = ((hash << 5) - hash) + str.charCodeAt(i);
+            hash = hash & hash;
+        }
+        return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
     }
-    if (node.nodeType === 1) {
-        Array.from(node.childNodes).forEach(decodeTextNodesInPlace);
-    }
-};
 
-    // Normalise a YouTube/Vimeo time value into seconds.
-// Handles "90", "90s", "1m30s", "1h2m3s".
-// Returns null if the input is empty, malformed, or resolves to 0.
-function parseTimeString(t) {
-    if (t == null) return null;
-    const s = String(t).trim().toLowerCase();
-    if (!s) return null;
-    if (/^\d+$/.test(s)) {
-        const n = parseInt(s, 10);
-        return n > 0 ? n : null;
+    function optimizeAvatarUrl(url, width, height) {
+        if (!url || typeof url !== 'string') return null;
+        var trimmed = url.trim();
+        if (!/^(https?:)?\/\//i.test(trimmed)) return null;
+        if (trimmed === 'http' || trimmed === 'https' || trimmed === '//') return null;
+        if (trimmed.indexOf('weserv.nl') !== -1 || trimmed.indexOf('data:') === 0) return trimmed;
+        if (trimmed.charAt(0) === '/' && trimmed.charAt(1) === '/') trimmed = 'https:' + trimmed;
+        if (trimmed.indexOf('http://') === 0 && window.location.protocol === 'https:') {
+            trimmed = trimmed.replace('http://', 'https://');
+        }
+        return 'https://images.weserv.nl/?url=' + encodeURIComponent(trimmed) +
+            '&output=webp&maxage=1y&q=85&w=' + width + '&h=' + height +
+            '&fit=cover&a=attention&il';
     }
-    const m = s.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
-    if (!m || (!m[1] && !m[2] && !m[3])) return null;
-    const h  = parseInt(m[1] || '0', 10);
-    const mn = parseInt(m[2] || '0', 10);
-    const sc = parseInt(m[3] || '0', 10);
-    const total = h * 3600 + mn * 60 + sc;
-    return total > 0 ? total : null;
+
+    function shouldUseInitialAvatar(avatarUrl) {
+        if (!avatarUrl || typeof avatarUrl !== 'string') return true;
+        var lower = avatarUrl.toLowerCase();
+        return lower.indexOf('img.forumfree.net') !== -1 ||
+               lower.indexOf('style_images/default_avatar.png') !== -1 ||
+               lower.indexOf('default_avatar') !== -1;
+    }
+
+    function sanitizeGroupName(name) {
+        if (!name) return 'member';
+        return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'member';
+    }
+
+    function getGroupClass(user) {
+    if (!user || !user.group) return 'group-member';
+
+    var name = (user.group.name       || '').toLowerCase();
+    var cls  = (user.group.class      || '').toLowerCase();
+    var body = (user.group.bodyclass  || '').toLowerCase();
+    var all  = name + ' ' + cls + ' ' + body;
+
+    if (all.indexOf('founder') !== -1) return 'group-founder';
+
+    var isGlobal = /\bglobal\b/.test(all)
+                || all.indexOf('globalmod') !== -1
+                || /\bgmod\b/.test(all);
+    var isMod    = /\bmod(erator)?s?\b/.test(all)
+                || /\bmoderat/.test(all)
+                || all.indexOf('globalmod') !== -1;
+    if (isGlobal && isMod) return 'group-global-moderator';
+
+    if (/\badmin(istrator)?s?\b/.test(all)
+        || all.indexOf('amministrat') !== -1) {
+        return 'group-administrator';
+    }
+
+    if (isMod) return 'group-moderator';
+
+    if (all.indexOf('developer') !== -1) return 'group-developer';
+    if (all.indexOf('game dev') !== -1 || all.indexOf('game_dev') !== -1) return 'group-game-dev';
+    if (/\bfan(s)?\b/.test(all)) return 'group-fan';
+
+    return 'group-member';
 }
-    // ----------------------------------------------------------------------------
-// SYNTAX HIGHLIGHTING
-// A deliberately small generic tokenizer. Handles the shapes common to every
-// language in the reader-side pipeline — line/block comments, strings,
-// numbers, and a curated keyword union. Not a real parser; produces a
-// visual hint, not a correctness guarantee. Kept identical to the version
-// in the messenger so preview and reader output match.
-// ----------------------------------------------------------------------------
-const CODE_HIGHLIGHT_KEYWORDS = [
-    'abstract','as','assert','async','await','bool','break','case','catch','class','const','continue',
-    'def','default','del','delete','do','elif','else','enum','except','export','extends','False','false',
-    'final','finally','float','for','from','func','function','global','goto','if','import','in',
-    'int','interface','is','lambda','let','match','module','new','None','null','not','or','pass','print',
-    'private','protected','public','raise','return','self','static','str','super','switch','this','throw',
-    'True','true','try','typeof','var','void','while','with','yield'
-].join('|');
 
-const highlightCode = (codeText) => {
-    if (codeText == null) return '';
-    let html = String(codeText)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+        function getCurrentUserId() {
+        // Priority order — most reliable to least:
+        //
+        // 1. .menuwrap a[href*="MID="] — the desktop menu shows the
+        //    current user's profile link. This is what the forum's own
+        //    JS updates on AJAX login/logout, so it's the freshest MID
+        //    on the page. Desktop only; the mobile menu drops the MID=
+        //    parameter from its UserCP links.
+        //
+        // 2. .menuwrap .avatar img → fc<MID> in the upload path.
+        //    Forumfree stores each user's avatar under
+        //    /i/fc<MID>/avatar/, and the menu avatar is uploaded by the
+        //    current user. Works on mobile when the user has a custom
+        //    avatar. The src is weserv-wrapped (%2F-encoded), so we
+        //    read data-original first (un-encoded) and fall back to a
+        //    plain fc<digits> substring on src.
+        //
+        // 3. body.className a{mid} — the server writes this at page
+        //    render time and never updates it after an AJAX session
+        //    change, so it can be stale from a prior account. Last
+        //    resort only.
+        var menuLink = document.querySelector('.menuwrap a[href*="MID="]');
+        if (menuLink) {
+            var m = menuLink.getAttribute('href').match(/MID=(\d+)/);
+            if (m) return m[1];
+        }
 
-    const stash = [];
-    const keep = (htmlStr) => {
-        const key = '\uE000A' + stash.length.toString(36) + 'Z\uE001';
-        stash.push(htmlStr);
-        return key;
-    };
+        var avatarImg = document.querySelector('.menuwrap .avatar img');
+        if (avatarImg) {
+            var orig = avatarImg.getAttribute('data-original') || '';
+            var om = orig.match(/\/fc(\d{5,})\//);
+            if (om) return om[1];
 
-    // Block comments
-    html = html.replace(/\/\*[\s\S]*?\*\//g, m => keep('<span class="code-comment">' + m + '</span>'));
+            var src = avatarImg.getAttribute('src') || '';
+            var sm = src.match(/fc(\d{5,})/);
+            if (sm) return sm[1];
+        }
 
-    // // line comments (not part of URLs)
-    html = html.replace(/(^|[^:\w])(\/\/[^\n]*)/g, (m, pre, com) => pre + keep('<span class="code-comment">' + com + '</span>'));
+        var bodyMatch = document.body.className.match(/\ba(\d{5,})\b/);
+        if (bodyMatch) return bodyMatch[1];
+        return null;
+    }
 
-    // # line comments at line start (Python). Guard against hex colors.
-    html = html.replace(/^(\s*)(#[^\n]*)/gm, (m, ws, com) => {
-        if (/^#[0-9a-fA-F]{3,8}$/.test(com.trim())) return m;
-        return ws + keep('<span class="code-comment">' + com + '</span>');
-    });
+    function getCurrentUserSync() {
+        var mid = getCurrentUserId();
+        if (!mid) return null;
+        var username = null;
+        var avatarUrl = null;
+        var menu = document.querySelector('.menuwrap');
+        if (menu) {
+            var nick = menu.querySelector('.nick');
+            if (nick) username = decodeHtmlEntities(nick.textContent.trim());
+            var img = menu.querySelector('.avatar img');
+            if (img && img.src) avatarUrl = img.src;
+        }
+        return { mid: mid, nickname: username || null, avatar: avatarUrl || null };
+    }
 
-    // Strings
-    html = html.replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/g, m => keep('<span class="code-string">' + m + '</span>'));
+    function fetchCurrentUserData() {
+    var mid = getCurrentUserId();
+    if (!mid) return Promise.resolve(null);
 
-    // Numbers
-    html = html.replace(/\b\d+(?:\.\d+)?\b/g, '<span class="code-number">$&</span>');
+    // Serve from cache only when the cached MID matches the CURRENT
+    // body/menu MID. Without this check, switching accounts in the same
+    // tab (AJAX login, SPA navigation, bfcache restore) leaves
+    // _currentUserCache holding the previous account's data, and the
+    // editor header + profile tooltip render the wrong user.
+    if (_currentUserCache && String(_currentUserCache.mid) === String(mid)) {
+        return Promise.resolve(_currentUserCache);
+    }
 
-    // Keywords
-    html = html.replace(new RegExp('\\b(' + CODE_HIGHLIGHT_KEYWORDS + ')\\b', 'g'), '<span class="code-keyword">$1</span>');
+    return fetch('/api.php?mid=' + mid)
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+            var user = data && (data['m' + mid] || data.info);
+            if (user) {
+                user.mid = mid;
+                if (typeof user.nickname === 'string') user.nickname = decodeHtmlEntities(user.nickname);
+                if (typeof user.name === 'string') user.name = decodeHtmlEntities(user.name);
+                _currentUserCache = user;
+            }
+            return user || null;
+        })
+        .catch(function () { return null; });
+}
 
-    // Restore
-    html = html.replace(/\uE000A([0-9a-z]+)Z\uE001/g, (m, idx) => stash[parseInt(idx, 36)]);
+    function buildUserHeader(user, label) {
+        if (!user) return null;
+        var username = decodeHtmlEntities(user.nickname) || 'You';
+        var mid = user.mid;
+        var profileUrl = '/?act=Profile&MID=' + mid;
+        var avatarUrl = optimizeAvatarUrl(user.avatar, 36, 36);
+        var groupClass = getGroupClass(user);
 
-    return html;
-};
+        var header = document.createElement('div');
+        header.className = 'modern-replying-as ' + groupClass;
 
-    // ============================================================================
-    // PARAGRAPHIZATION
-    // Converts legacy HTML that relies on <br> for structure into modern
-    // block-level HTML wrapped in <p>. Every top-level <br> acts as a
-    // paragraph boundary; runs of text between boundaries become <p>
-    // elements. Block-level elements (divs from transforms, headings,
-    // tables, lists) pass through untouched. Standalone post images are
-    // treated as block-level so the CLS wrapper produces a block later.
-    // Twemoji images stay inline.
-    //
-    // Recurses into .quote-content and .spoiler-content-inner, whose
-    // bodies are cloned from legacy HTML and may carry their own <br>
-    // structure.
-    // ============================================================================
-    function paragraphizeHtml(html) {
+        var avatarHtml;
+        if (avatarUrl) {
+            avatarHtml = '<img class="modern-replying-avatar" src="' + escapeHtml(avatarUrl) +
+                '" alt="" width="36" height="36" loading="lazy" decoding="async">';
+        } else {
+            avatarHtml = '<span class="modern-replying-avatar modern-replying-avatar--initial" ' +
+                'style="background-color:#' + getColorFromNickname(username, mid) + ';">' +
+                escapeHtml(getInitialFromName(username)) + '</span>';
+        }
+
+        header.innerHTML =
+            '<span class="modern-replying-label">' + escapeHtml(label || 'Replying as:') + '</span>' +
+            '<a href="' + escapeHtml(profileUrl) + '" class="modern-replying-user" rel="nofollow">' +
+                avatarHtml +
+                '<span class="modern-replying-name">' + escapeHtml(username) + '</span>' +
+            '</a>';
+        return header;
+    }
+
+    function attachProfileTip(header, user) {
+        if (!header || !user) return;
+        var tryAttach = function () {
+            if (!window.ForumPostsModule ||
+                typeof window.ForumPostsModule.attachProfileTip !== 'function') {
+                return false;
+            }
+            var username = decodeHtmlEntities(user.nickname) || 'You';
+            var data = {
+                mid: user.mid,
+                username: username,
+                apiUser: user,
+                groupText: (user.group && user.group.name) || 'Member',
+                postCount: user.messages != null ? user.messages : 0,
+                reputation: user.reputation != null ? user.reputation : 0,
+                isOnline: user.status === 'online'
+            };
+            var userLink = header.querySelector('.modern-replying-user');
+            if (userLink) window.ForumPostsModule.attachProfileTip(userLink, data);
+            return true;
+        };
+        if (tryAttach()) return;
+        setTimeout(tryAttach, 200);
+    }
+
+    function paragraphizeLegacyHtml(html) {
         if (!html || typeof html !== 'string') return html;
         try {
             const BLOCK_TAGS = new Set([
-                'H1','H2','H3','H4','H5','H6',
-                'DIV','P','UL','OL','LI',
-                'BLOCKQUOTE','PRE','TABLE','HR',
-                'SECTION','ARTICLE','FIGURE',
-                'HEADER','FOOTER','ASIDE','NAV',
-                'DL','DT','DD','FORM'
+                'H1','H2','H3','H4','H5','H6','DIV','P','UL','OL','LI',
+                'BLOCKQUOTE','PRE','TABLE','HR','SECTION','ARTICLE','FIGURE',
+                'HEADER','FOOTER','ASIDE','NAV','DL','DT','DD','FORM'
             ]);
 
             const container = document.createElement('div');
             container.innerHTML = html;
-
             const newChildren = [];
             let inlineBuffer = [];
+            let pendingBreaks = 0;
 
             function hasVisibleContent(nodes) {
                 return nodes.some(n => {
@@ -284,6 +959,12 @@ const highlightCode = (codeText) => {
             }
 
             function flushBuffer() {
+                while (inlineBuffer.length > 0 && inlineBuffer[0].nodeType === 1 && inlineBuffer[0].tagName === 'BR') {
+                    inlineBuffer.shift();
+                }
+                while (inlineBuffer.length > 0 && inlineBuffer[inlineBuffer.length - 1].nodeType === 1 && inlineBuffer[inlineBuffer.length - 1].tagName === 'BR') {
+                    inlineBuffer.pop();
+                }
                 if (!hasVisibleContent(inlineBuffer)) {
                     inlineBuffer = [];
                     return;
@@ -295,27 +976,26 @@ const highlightCode = (codeText) => {
             }
 
             Array.from(container.childNodes).forEach(child => {
-                // <br> = paragraph separator
                 if (child.nodeType === 1 && child.tagName === 'BR') {
-                    flushBuffer();
+                    pendingBreaks++;
+                    if (pendingBreaks >= 2) {
+                        flushBuffer();
+                        pendingBreaks = 0;
+                    }
                     return;
                 }
 
-                // Block-level element — pass through
+                if (child.nodeType === 3 && !child.nodeValue.trim() && pendingBreaks > 0) {
+                    return;
+                }
+
+                if (pendingBreaks === 1) {
+                    inlineBuffer.push(document.createElement('br'));
+                }
+                pendingBreaks = 0;
+
                 if (child.nodeType === 1 && BLOCK_TAGS.has(child.tagName)) {
                     flushBuffer();
-                    newChildren.push(child);
-                    return;
-                }
-
-                // Standalone post image (non-twemoji) with no preceding
-                // visible content — treat as block so it isn't trapped
-                // inside a <p> that later gets a div wrapper inside it.
-                if (child.nodeType === 1 &&
-                    child.tagName === 'IMG' &&
-                    !isTwemojiLike(child) &&
-                    !hasVisibleContent(inlineBuffer)) {
-                    inlineBuffer = [];
                     newChildren.push(child);
                     return;
                 }
@@ -323,3333 +1003,670 @@ const highlightCode = (codeText) => {
                 inlineBuffer.push(child);
             });
 
+            if (pendingBreaks === 1) {
+                inlineBuffer.push(document.createElement('br'));
+            }
+
             flushBuffer();
 
             container.innerHTML = '';
             newChildren.forEach(n => container.appendChild(n));
 
-            // Recurse into quote / spoiler bodies. Their content is user
-            // content cloned from legacy markup and can carry its own
-            // <br> structure. :scope-agnostic — nested quotes recurse
-            // naturally, and re-paragraphizing already-<p>-wrapped
-            // content is a no-op.
-            Array.from(container.querySelectorAll('.quote-content, .spoiler-content-inner')).forEach(el => {
-                el.innerHTML = paragraphizeHtml(el.innerHTML);
+            Array.from(container.querySelectorAll('blockquote, .quote-content, .spoiler-content-inner')).forEach(el => {
+                el.innerHTML = paragraphizeLegacyHtml(el.innerHTML);
             });
 
             return container.innerHTML;
         } catch (e) {
-            console.warn('[PostsModule] paragraphizeHtml failed:', e);
+            console.warn('[EditorModule] paragraphizeLegacyHtml failed:', e);
             return html;
         }
     }
 
-    // ============================================================================
-    // HTML SANITIZER
-    // ============================================================================
-    const sanitizeHTML = (dirty) => {
-        if (!dirty || typeof dirty !== 'string') return '';
-        const template = document.createElement('template');
-        template.innerHTML = dirty;
-        const doc = template.content;
-        const walker = document.createTreeWalker(doc, NodeFilter.SHOW_ELEMENT, null);
-        const toRemove = [];
-        let node;
-        while ((node = walker.nextNode())) {
-            if (node.tagName === 'SCRIPT' || node.tagName === 'IFRAME') {
-                toRemove.push(node);
-                continue;
+    function legacyToHtml(legacy) {
+        if (!legacy) return '';
+        var html = legacy;
+
+        html = html.replace(
+            /<span[^>]*\bff-spoiler-title\b[^>]*>([\s\S]*?)<\/span>\s*(?:<br\s*\/?>)*\s*\[spoiler\]([\s\S]*?)\[\/spoiler\]/gis,
+            function (_, title, body) {
+                var decoded = decodeHtmlEntities(title.replace(/<[^>]*>/g, '')).trim();
+                return '<div class="spoiler" data-title="' + escapeHtml(decoded) + '">' + body + '</div>';
             }
-            const attrs = node.attributes;
-            for (let i = attrs.length - 1; i >= 0; i--) {
-                const attr = attrs[i];
-                if (attr.name.startsWith('on') || (attr.name === 'href' && /^\s*javascript\s*:/i.test(attr.value))) {
-                    node.removeAttribute(attr.name);
-                }
+        );
+
+        html = html.replace(
+            /<span[^>]*\bff-code-lang\b[^>]*>([\s\S]*?)<\/span>\s*(?:<br\s*\/?>)*\s*\[code\]([\s\S]*?)\[\/code\]/gis,
+            function (_, lang, body) {
+                var decoded = decodeHtmlEntities(lang.replace(/<[^>]*>/g, '')).trim();
+                return '<pre data-language="' + escapeHtml(decoded) + '"><code>' + body + '</code></pre>';
             }
-        }
-        toRemove.forEach(el => el.remove());
-        return template.innerHTML;
-    };
+        );
 
-    const setSanitizedHTML = (element, htmlString) => {
-        element.innerHTML = sanitizeHTML(htmlString);
-    };
-
-    const createElementFromHTML = (htmlString) => {
-        const div = document.createElement('div');
-        setSanitizedHTML(div, htmlString);
-        return div.firstElementChild;
-    };
-
-    // ============================================================================
-    // PAGE VALIDATION
-    // ============================================================================
-    function isValidPage() {
-        const bodyId = document.body.id;
-        if (bodyId === 'topic' || bodyId === 'send' || bodyId === 'blog' || bodyId === 'msg') return true;
-        if (bodyId === 'search') return document.querySelector('.topic.member_posts') !== null;
-        return false;
-    }
-
-    // ============================================================================
-    // RELATIVE TIME & DATE PARSING
-    // ============================================================================
-function getBodyLanguage() {
-    const classList = document.body.className.split(/\s+/);
-    const lastClass = classList[classList.length - 1];
-    const european = ['it', 'es', 'fr', 'de', 'pt', 'nl', 'sv', 'no', 'da', 'fi', 'pl', 'hu', 'cs', 'ro', 'bg', 'el'];
-    if (european.includes(lastClass)) return 'eu';
-    if (lastClass === 'en') return 'us';
-    return null; // unknown
-}
-
-function parseDateFromTitle(title) {
-    if (!title) return null;
-    title = title.replace(/(\d{1,2}):(\d{2})\s*(AM|PM)?:(\d+)/i, '$1:$2 $3');
-    const nums = title.match(/\d+/g);
-    if (!nums || nums.length < 3) return null;
-
-    let year, month, day, hour = 0, minute = 0, second = 0;
-    const format = getBodyLanguage();
-
-    // Determine date order
-    let isUS = false;
-    if (format === 'us') isUS = true;
-    else if (format === 'eu') isUS = false;
-    else {
-        // Fallback: AM/PM detection for date order
-        const hasMeridiem = /[ap]m/i.test(title);
-        isUS = hasMeridiem;
-    }
-
-    if (isUS) {
-        month = parseInt(nums[0], 10) - 1;
-        day = parseInt(nums[1], 10);
-        year = parseInt(nums[2], 10);
-    } else {
-        day = parseInt(nums[0], 10);
-        month = parseInt(nums[1], 10) - 1;
-        year = parseInt(nums[2], 10);
-    }
-
-    // Time parts
-    if (nums.length >= 4) {
-        hour = parseInt(nums[3], 10);
-        minute = parseInt(nums[4] || 0, 10);
-        second = parseInt(nums[5] || 0, 10);
-    }
-
-    // ---- FIX: ALWAYS adjust for AM/PM if present ----
-    const hasMeridiem = /[ap]m/i.test(title);
-    if (hasMeridiem) {
-        if (/pm/i.test(title) && hour < 12) hour += 12;
-        if (/am/i.test(title) && hour === 12) hour = 0;
-    }
-
-    return new Date(year, month, day, hour, minute, second);
-}
-
-        function getRelativeTimeString(date) {
-        if (!date || isNaN(date.getTime())) return 'Unknown';
-        const now = new Date();
-        const diff = date - now;
-        const absDiff = Math.abs(diff) / 1000;
-        const rtf = new Intl.RelativeTimeFormat(document.documentElement.lang || 'en', { numeric: 'auto' });
-        // Math.trunc truncates toward zero: -1.185 → -1. Math.floor on
-        // negative values rounds away from zero (-1.185 → -2), inflating
-        // every "N hours/minutes ago" by 1 whenever the elapsed count
-        // isn't an exact integer. Same fix as boards.js.
-        if (absDiff < 60)       return rtf.format(Math.trunc(diff / 1000), 'second');
-        if (absDiff < 3600)     return rtf.format(Math.trunc(diff / 60000), 'minute');
-        if (absDiff < 86400)    return rtf.format(Math.trunc(diff / 3600000), 'hour');
-        if (absDiff < 2592000)  return rtf.format(Math.trunc(diff / 86400000), 'day');
-        if (absDiff < 31536000) return rtf.format(Math.trunc(diff / 2592000000), 'month');
-        return rtf.format(Math.trunc(diff / 31536000000), 'year');
-    }
-    
-    // ============================================================================
-    // API USER DATA FETCHING
-    // ============================================================================
-    async function fetchUserData(mid, signal) {
-    if (mid == null) return null;
-    const key = String(mid);                                  // ← normalize
-    if (userDataCache.has(key)) return userDataCache.get(key);
-    try {
-        const response = await fetch('/api.php?mid=' + key + '&_=' + Date.now(), { signal, credentials: 'same-origin', cache: 'no-store' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        const data = await response.json();
-        const user = data['m' + key] || data.info;
-        if (user && user.id) {
-            userDataCache.set(key, user);                     // ← normalized
-            return user;
-        }
-        return null;
-    } catch (e) {
-        if (e.name !== 'AbortError') console.error('[PostsModule] API error for MID', mid, e);
-        return null;
-    }
-}
-
-    // Authors on a topic page are fetched fresh (cache-busted) but in ONE
-    // request — /api.php?mid=a,b,c (the same comma form modals.js uses) — instead
-    // of one request per author. Ids the batch does not return are fetched
-    // individually, exactly as before.
-    async function fetchUserBatch(mids, signal) {
-        let leftover = mids;
-        try {
-            const response = await fetch('/api.php?mid=' + mids.join(',') + '&_=' + Date.now(),
-                { signal, credentials: 'same-origin', cache: 'no-store' });
-            if (response.ok) {
-                const data = await response.json();
-                leftover = [];
-                mids.forEach(function (mid) {
-                    const user = data && data['m' + mid];
-                    if (user && user.id) userDataCache.set(mid, user);
-                    else leftover.push(mid);
-                });
+        html = html.replace(
+            /<span\b[^>]*\bff-lite-youtube\b[^>]*>([\s\S]*?)<\/span>/gis,
+            function (match) {
+                var idMatch = match.match(/data-videoid="([^"]*)"/);
+                var videoid = idMatch ? decodeHtmlEntities(idMatch[1]) : '';
+                if (!videoid) return '';
+                var t = match.match(/data-title="([^"]*)"/);
+                var a = match.match(/data-author="([^"]*)"/);
+                var s = match.match(/data-start="([^"]*)"/);
+                var e = match.match(/data-end="([^"]*)"/);
+                var attrs = 'videoid="' + escapeHtml(videoid) + '"';
+                if (t) attrs += ' data-title="' + escapeHtml(decodeHtmlEntities(t[1])) + '"';
+                if (a) attrs += ' data-author="' + escapeHtml(decodeHtmlEntities(a[1])) + '"';
+                if (s) attrs += ' start="' + escapeHtml(s[1]) + '"';
+                if (e) attrs += ' end="' + escapeHtml(e[1]) + '"';
+                return '<lite-youtube ' + attrs + '></lite-youtube>';
             }
-        } catch (e) {
-            if (e && e.name === 'AbortError') return;
-        }
-        if (leftover.length) await Promise.all(leftover.map(mid => fetchUserData(mid, signal)));
-    }
-
-    async function fetchMultipleUsers(midList) {
-        const uniqueMids = [...new Set(midList.filter(Boolean).map(String))]
-            .filter(mid => !userDataCache.has(mid));
-        if (uniqueMids.length === 0) return;
-        currentAbortController?.abort();
-        currentAbortController = new AbortController();
-        const signal = currentAbortController.signal;
-        try {
-            if (uniqueMids.length === 1) {
-                await fetchUserData(uniqueMids[0], signal);
-                return;
+        );
+        html = html.replace(
+            /<span\b[^>]*\bff-lite-vimeo\b[^>]*>([\s\S]*?)<\/span>/gis,
+            function (match) {
+                var idMatch = match.match(/data-videoid="([^"]*)"/);
+                var videoid = idMatch ? decodeHtmlEntities(idMatch[1]) : '';
+                if (!videoid) return '';
+                var t = match.match(/data-title="([^"]*)"/);
+                var a = match.match(/data-author="([^"]*)"/);
+                var s = match.match(/data-start="([^"]*)"/);
+                var attrs = 'videoid="' + escapeHtml(videoid) + '"';
+                if (t) attrs += ' data-title="' + escapeHtml(decodeHtmlEntities(t[1])) + '"';
+                if (a) attrs += ' data-author="' + escapeHtml(decodeHtmlEntities(a[1])) + '"';
+                if (s) attrs += ' start="' + escapeHtml(s[1]) + '"';
+                return '<lite-vimeo ' + attrs + '></lite-vimeo>';
             }
-            const BATCH_MAX = 20;
-            const jobs = [];
-            for (let i = 0; i < uniqueMids.length; i += BATCH_MAX) {
-                jobs.push(fetchUserBatch(uniqueMids.slice(i, i + BATCH_MAX), signal));
-            }
-            await Promise.all(jobs);
-        } catch (e) {}
-    }
-
-    // ============================================================================
-    // AVATAR HANDLING
-    // ============================================================================
-    function isValidAvatarUrl(url) {
-        if (!url || typeof url !== 'string') return false;
-        const trimmed = url.trim();
-        if (!/^(https?:)?\/\//i.test(trimmed)) return false;
-        if (trimmed === 'http' || trimmed === 'https' || trimmed === '//') return false;
-        return true;
-    }
-
-    function getColorFromNickname(nickname, userId) {
-        let hash = 0;
-        const str = nickname || userId || 'user';
-        for (let i = 0; i < str.length; i++) {
-            hash = ((hash << 5) - hash) + str.charCodeAt(i);
-            hash = hash & hash;
-        }
-        const colorIndex = Math.abs(hash) % AVATAR_COLORS.length;
-        return AVATAR_COLORS[colorIndex];
-    }
-
-    function optimizeImageUrl(url, width, height) {
-        if (!isValidAvatarUrl(url)) return null;
-        const lowerUrl = url.toLowerCase();
-        if (lowerUrl.indexOf('weserv.nl') !== -1 || lowerUrl.indexOf('data:') === 0) return url;
-        const targetWidth = width || CONFIG.AVATAR_SIZE;
-        const targetHeight = height || CONFIG.AVATAR_SIZE;
-        const isGif = (lowerUrl.indexOf('.gif') !== -1 || /\.gif($|\?|#)/i.test(lowerUrl));
-        const outputFormat = 'webp';
-        const quality = CONFIG.QUALITY;
-        const encodedUrl = encodeURIComponent(url);
-        let optimizedUrl = CONFIG.WESERV_CDN + '?url=' + encodedUrl +
-            '&output=' + outputFormat +
-            '&maxage=' + CONFIG.CACHE +
-            '&q=' + quality +
-            '&w=' + targetWidth +
-            '&h=' + targetHeight +
-            '&fit=cover' +
-            '&a=attention' +
-            '&il';
-        if (isGif) optimizedUrl += '&n=-1&lossless=true';
-        return optimizedUrl;
-    }
-
-    function getUserAvatarData(user, username, userId) {
-        function isDefaultAvatarUrl(url) {
-            if (!url) return false;
-            return url.includes('style_images/default_avatar.png');
-        }
-        if (user?.avatar && isValidAvatarUrl(user.avatar) && !isDefaultAvatarUrl(user.avatar)) {
-            let avatarUrl = user.avatar;
-            if (avatarUrl.startsWith('//')) avatarUrl = 'https:' + avatarUrl;
-            if (avatarUrl.startsWith('http://') && window.location.protocol === 'https:') {
-                avatarUrl = avatarUrl.replace('http://', 'https://');
-            }
-            const optimized = optimizeImageUrl(avatarUrl, CONFIG.AVATAR_SIZE, CONFIG.AVATAR_SIZE);
-            if (optimized) return { type: 'img', url: optimized };
-        }
-        const initial = username ? username.charAt(0).toUpperCase() : '?';
-        const safeInitial = (/[A-Z0-9]/i.test(initial)) ? initial : '?';
-        const bgColor = getColorFromNickname(username, userId);
-        return { type: 'initial', initial: safeInitial, bgColor: bgColor };
-    }
-
-    // ============================================================================
-    // HELPERS
-    // ============================================================================
-    function getPostsContainer() {
-    // The enhancer pre-creates the wrapper and its slots. If we're
-    // somehow running outside that flow (defensive), fall back to
-    // a minimal wrapper so the module doesn't crash.
-    var wrapper = document.getElementById('modern-forum-wrapper');
-    if (!wrapper) {
-        wrapper = document.createElement('div');
-        wrapper.id = 'modern-forum-wrapper';
-        wrapper.className = 'modern-forum-wrapper';
-        var carousel = document.querySelector('.carousel-wrapper');
-        if (carousel && carousel.parentNode) {
-            carousel.parentNode.insertBefore(wrapper, carousel.nextSibling);
-        } else {
-            document.body.insertBefore(wrapper, document.body.firstChild);
-        }
-    }
-
-    var container = document.getElementById(CONFIG.CONTAINER_ID);
-    if (container) return container;
-
-    // Slot missing (older enhancer build) — create it at the correct
-    // position within the wrapper: after topic-header if present,
-    // else at the top.
-    container = document.createElement('div');
-    container.id = CONFIG.CONTAINER_ID;
-    container.className = 'modern-posts-container';
-    var header = wrapper.querySelector('#modern-topic-header');
-    if (header) {
-        header.parentNode.insertBefore(container, header.nextSibling);
-    } else {
-        wrapper.appendChild(container);
-    }
-    return container;
-}
-
-    function isValidPost(postEl) {
-        if (!postEl) return false;
-        const id = postEl.getAttribute('id');
-        if (id && id.startsWith(CONFIG.POST_ID_PREFIX)) return true;
-        if (document.body.id === 'msg') return getMsidFromPost(postEl) !== null;
-        return false;
-    }
-
-    function getPostId($post) {
-        const fullId = $post.getAttribute('id');
-        if (fullId && fullId.startsWith(CONFIG.POST_ID_PREFIX)) return fullId.replace(CONFIG.POST_ID_PREFIX, '');
-        if (document.body.id === 'msg') return getMsidFromPost($post);
-        return null;
-    }
-
-    function getMsidFromPost($post) {
-        const deleteLink = $post.querySelector('a[onclick*="CODE=05"]');
-        if (deleteLink) {
-            const match = deleteLink.getAttribute('onclick').match(/MSID=(\d+)/);
-            if (match) return match[1];
-        }
-        const replyLink = $post.querySelector('a[href*="CODE=04"]');
-        if (replyLink) {
-            const match = replyLink.href.match(/MSID=(\d+)/);
-            if (match) return match[1];
-        }
-        return null;
-    }
-
-    function getMidFromPost($post) {
-        const nickLink = $post.querySelector('.nick a');
-        if (nickLink) {
-            const match = nickLink.href.match(/MID=(\d+)/);
-            if (match) return match[1];
-        }
-        const avatarLink = $post.querySelector('.avatar a');
-        if (avatarLink) {
-            const match = avatarLink.href.match(/MID=(\d+)/);
-            if (match) return match[1];
-        }
-        return null;
-    }
-
-    // ============================================================================
-    // DATA EXTRACTION (topics)
-    // ============================================================================
-    function getUsername($post) {
-        const nickLink = $post.querySelector('.nick a');
-        return nickLink ? nickLink.textContent.trim() : 'Unknown';
-    }
-
-    function getGroupText($post) {
-        const groupDd = $post.querySelector('.u_group dd');
-        return groupDd ? groupDd.textContent.trim() : '';
-    }
-
-    function getPostCount($post) {
-        const postsLink = $post.querySelector('.u_posts dd a');
-        return postsLink ? postsLink.textContent.trim() : '0';
-    }
-
-    function getReputation($post) {
-        const repLink = $post.querySelector('.u_reputation dd a');
-        if (!repLink) return '0';
-        return repLink.textContent.trim().replace('+', '');
-    }
-
-    function getIsOnline($post) {
-        const statusTitle = $post.querySelector('.u_status');
-        if (!statusTitle) return false;
-        const title = statusTitle.getAttribute('title') || '';
-        return title.toLowerCase().includes('online');
-    }
-
-    function getUserTitleAndIcon($post) {
-        const uRankSpan = $post.querySelector('.u_rank');
-        if (!uRankSpan) return { title: 'Member', iconClass: 'fa-medal fa-regular' };
-        const icon = uRankSpan.querySelector('i');
-        let iconClass = '';
-        if (icon) {
-            let classAttr = icon.getAttribute('class') || '';
-            if (classAttr.includes('fa-solid')) classAttr = classAttr.replace('fa-solid', 'fa-regular');
-            iconClass = classAttr;
-        } else {
-            iconClass = 'fa-medal fa-regular';
-        }
-        const rankSpan = uRankSpan.querySelector('span');
-        let title = rankSpan ? rankSpan.textContent.trim() : uRankSpan.textContent.trim();
-        if (title === 'Member') {
-            const stars = $post.querySelectorAll('.u_rank i.fa-star').length;
-            if (stars === 3) title = 'Famous';
-            else if (stars === 2) title = 'Senior';
-            else if (stars === 1) title = 'Junior';
-        }
-        return { title: title || 'Member', iconClass: iconClass };
-    }
-
-    function getCleanContent($post) {
-        let contentTable = $post.querySelector('.right.Item table.color');
-        if (!contentTable) contentTable = $post.querySelector('td.Item table.color');
-        if (!contentTable) return '';
-        const contentClone = contentTable.cloneNode(true);
-
-        // Strip <br>s that sit immediately before the .edit marker. These
-        // separated the body from the edit note and have no purpose once
-        // the note is removed.
-        const editSpans = contentClone.querySelectorAll('.edit');
-        editSpans.forEach(edit => {
-            let prev = edit.previousSibling;
-            while (prev && prev.nodeType === Node.ELEMENT_NODE && prev.tagName === 'BR') {
-                const toRemove = prev;
-                prev = prev.previousSibling;
-                toRemove.remove();
-            }
-        });
-
-        contentClone.querySelectorAll('.signature, .edit').forEach(el => el.remove());
-
-        // Strip <br>s adjacent to .bottomborder. Runs BEFORE the
-        // .bottomborder elements themselves are removed — otherwise the
-        // adjacency check has nothing to match against and orphan <br>s
-        // survive at the end of the content.
-        contentClone.querySelectorAll('br').forEach(br => {
-            const prev = br.previousElementSibling;
-            const next = br.nextElementSibling;
-            if ((next?.classList?.contains('bottomborder')) ||
-                (prev?.classList?.contains('bottomborder'))) {
-                br.remove();
-            }
-        });
-
-        contentClone.querySelectorAll('.bottomborder').forEach(el => el.remove());
-
-        // Trailing net. Any <br> or whitespace-only text node left at the
-        // very end is orphaned metadata residue.
-        let last = contentClone.lastChild;
-        while (last) {
-            if (last.nodeType === Node.TEXT_NODE && !last.nodeValue.trim()) {
-                contentClone.removeChild(last);
-            } else if (last.nodeType === Node.ELEMENT_NODE && last.tagName === 'BR') {
-                contentClone.removeChild(last);
-            } else {
-                break;
-            }
-            last = contentClone.lastChild;
-        }
-
-        let html = contentClone.innerHTML || '';
-        html = html.replace(/<p>\s*<\/p>/g, '');
-        html = html.trim();
-        html = transformEmbeddedLinks(html);
-        html = transformLegacyVideos(html);
-        html = transformLegacyQuotesAndSpoilers(html);
-        html = transformLegacyAttachments(html);
-        html = transformLegacyCodeBlocks(html);
-        html = transformLegacyIframes(html);
-        html = transformLiteEmbeds(html);
-        html = transformLegacySocialEmbeds(html);
-        html = transformUserTags(html);
-        html = transformNSFWTags(html);
-        html = paragraphizeHtml(html);
-        return html;
-    }
-
-    // posts.js — inside the IIFE, near getCleanContent
-function transformContentHtmlString(html) {
-    if (!html || typeof html !== 'string') return '';
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = html;
-
-    // Strip the same metadata markers getCleanContent strips on the
-    // legacy DOM — this is why the "Edited by …" line leaks through
-    // today: nothing on the API-response side removes it.
-    tempDiv.querySelectorAll('.signature, .edit').forEach(el => el.remove());
-
-    tempDiv.querySelectorAll('br').forEach(br => {
-        const prev = br.previousElementSibling;
-        const next = br.nextElementSibling;
-        if (next?.classList?.contains('bottomborder') ||
-            prev?.classList?.contains('bottomborder')) {
-            br.remove();
-        }
-    });
-    tempDiv.querySelectorAll('.bottomborder').forEach(el => el.remove());
-
-    let last = tempDiv.lastChild;
-    while (last) {
-        if (last.nodeType === Node.TEXT_NODE && !last.nodeValue.trim()) {
-            tempDiv.removeChild(last);
-        } else if (last.nodeType === Node.ELEMENT_NODE && last.tagName === 'BR') {
-            tempDiv.removeChild(last);
-        } else {
-            break;
-        }
-        last = tempDiv.lastChild;
-    }
-
-    let out = tempDiv.innerHTML.trim();
-    out = transformEmbeddedLinks(out);
-    out = transformLegacyVideos(out);
-    out = transformLegacyQuotesAndSpoilers(out);
-    out = transformLegacyAttachments(out);
-    out = transformLegacyCodeBlocks(out);
-    out = transformLegacyIframes(out);
-    out = transformLiteEmbeds(out);
-    out = transformLegacySocialEmbeds(out);
-    out = transformUserTags(out);
-    out = transformNSFWTags(out);
-    out = paragraphizeHtml(out);
-    return out;
-}
-
-function postProcessPreviewContent(el) {
-    if (!el) return Promise.resolve();
-
-    fixMissingImageDimensions(el);
-    applyFaviconsToMessageLinks(el);
-    wrapImagesWithDimensions(el);
-
-    // Collapsed previews clip content to height 0, which prevents
-    // loading="lazy" images from ever entering the viewport — and
-    // therefore from ever firing `load`. Force eager loading so the
-    // settle promise below actually settles.
-    el.querySelectorAll('img[loading="lazy"]').forEach(img => {
-        img.loading = 'eager';
-    });
-
-    return new Promise(resolve => {
-        const imgs = el.querySelectorAll('img');
-        let pending = 0;
-        const settle = () => {
-            if (pending > 0) return;
-            initQuotesAndSpoilers();
-            try { hydrateSocialEmbeds(el); } catch (e) {}
-            try { hydrateLiteEmbeds(el);   } catch (e) {}
-            whenTippyReady(() => autoTippyFromTitle(el));
-            resolve();
-        };
-        imgs.forEach(img => {
-            if (img.classList.contains('twemoji')) return;
-            if (img.complete && img.naturalWidth > 0) return;
-            pending++;
-            img.addEventListener('load',  () => { pending--; settle(); }, { once: true });
-            img.addEventListener('error', () => { pending--; settle(); }, { once: true });
-        });
-        if (pending === 0) settle();
-    });
-}
-
-    function getSignatureHtml($post) {
-        const signature = $post.querySelector('.signature');
-        if (!signature) return '';
-        return paragraphizeHtml(signature.innerHTML);
-    }
-
-    function getEditInfo($post) {
-        const editSpan = $post.querySelector('.edit');
-        if (!editSpan) return null;
-        const fullText = editSpan.textContent.trim();
-        const parts = fullText.split(' - ');
-        if (parts.length < 2) return null;
-        const editorPart = parts.slice(0, -1).join(' - ');
-        const dateStr = parts[parts.length - 1].trim();
-        const date = parseDateFromTitle(dateStr);
-        if (!date || isNaN(date.getTime())) return null;
-        return { editor: editorPart, relative: getRelativeTimeString(date), rawDate: date };
-    }
-
-    function getLikes($post) {
-        const pointsPos = $post.querySelector('.points .points_pos');
-        return pointsPos ? parseInt(pointsPos.textContent) || 0 : 0;
-    }
-
-    function getReactionData($post) {
-        let hasReactions = false, reactionCount = 0, reactions = [];
-        const allContainers = $post.querySelectorAll('.st-emoji-container');
-        allContainers.forEach(container => {
-            const counters = container.querySelectorAll('.st-emoji-counter');
-            counters.forEach(counter => {
-                const count = parseInt(counter.getAttribute('data-count') || counter.textContent || 0);
-                if (count > 0) { hasReactions = true; reactionCount += count; }
-            });
-        });
-        let widgetContainer = null;
-        const widget = $post.querySelector('.st-emoji-widget');
-        if (widget) widgetContainer = widget.querySelector('.st-emoji-container');
-        if (widgetContainer) {
-            const items = widgetContainer.querySelectorAll('.st-emoji-info');
-            items.forEach(item => {
-                const counterEl = item.querySelector('.st-emoji-counter');
-                if (!counterEl) return;
-                const count = parseInt(counterEl.getAttribute('data-count') || counterEl.textContent || 0);
-                if (count <= 0) return;
-                const contentEl = item.querySelector('.st-emoji-content');
-                if (!contentEl) return;
-                const img = contentEl.querySelector('img');
-                if (!img) return;
-                const src = img.getAttribute('src') || '';
-                const alt = img.getAttribute('alt') || '';
-                if (src) reactions.push({ name: alt.replace(/:/g, ''), alt, src, rid: contentEl.getAttribute('data-rid'), count });
-            });
-        } else {
-            const previewContainer = $post.querySelector('.st-emoji-container');
-            if (previewContainer) {
-                const previewDiv = previewContainer.querySelector('.st-emoji-preview');
-                if (previewDiv) {
-                    const images = previewDiv.querySelectorAll('img');
-                    images.forEach(img => {
-                        const src = img.getAttribute('src') || '';
-                        const alt = img.getAttribute('alt') || '';
-                        if (src) reactions.push({ name: alt.replace(/:/g, ''), alt, src, count: reactionCount });
-                    });
-                }
-            }
-        }
-        return { hasReactions, reactionCount, reactions };
-    }
-
-    // Staff-only IP (the server only includes it for admins and moderators).
-    // Returns { ip, href } or null. href is the forum's own lookup link when it
-    // has one, otherwise a RIPE lookup for the address.
-    function getPostIpInfo($post) {
-        const link = $post.querySelector('.ip_address dd a');
-        if (!link) return null;
-        const ip = link.textContent.trim();
-        // IPv4 or IPv6 only; anything else is not an address and is not shown
-        if (!/^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:]+:[0-9a-f:.]*)$/i.test(ip)) return null;
-        let href = link.getAttribute('href') || '';
-        if (!/^https?:\/\//i.test(href)) href = 'https://apps.db.ripe.net/db-web-ui/#/query?searchtext=' + encodeURIComponent(ip);
-        return { ip: ip, href: href };
-    }
-
-    // The address itself is not in the card until the button is pressed.
-    function buildPostIpHtml(info) {
-        if (!info) return '';
-        return '<div class="post-ip">' +
-            '<button type="button" class="post-ip-toggle" aria-expanded="false" aria-label="Show IP address"' +
-            ' data-ip="' + escapeHtml(info.ip) + '" data-ip-href="' + escapeHtml(info.href) + '">' +
-            '<i class="fa-regular fa-eye" aria-hidden="true"></i> IP</button></div>';
-    }
-
-    const IP_TIP_HTML = '<div class="tip-info"><div class="tip-info-title">IP address</div><div class="tip-info-text">Visible to staff only. Click to show or hide.</div></div>';
-
-    function toggleIp(btn) {
-        const box = btn.closest('.post-ip');
-        if (!box) return;
-        let detail = box.querySelector('.post-ip-detail');
-        if (btn.getAttribute('aria-expanded') === 'true') {
-            if (detail) detail.hidden = true;
-            btn.setAttribute('aria-expanded', 'false');
-            btn.setAttribute('aria-label', 'Show IP address');
-            return;
-        }
-        if (!detail) {
-            detail = document.createElement('span');
-            detail.className = 'post-ip-detail';
-            const val = document.createElement('span');
-            val.className = 'post-ip-value';
-            val.textContent = btn.getAttribute('data-ip') || '';
-            const a = document.createElement('a');
-            a.className = 'post-ip-lookup';
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
-            a.textContent = 'Look up';
-            const href = btn.getAttribute('data-ip-href') || '';
-            a.href = /^https?:\/\//i.test(href) ? href
-                : 'https://apps.db.ripe.net/db-web-ui/#/query?searchtext=' + encodeURIComponent(val.textContent);
-            detail.appendChild(val);
-            detail.appendChild(a);
-            box.appendChild(detail);
-        }
-        detail.hidden = false;
-        btn.setAttribute('aria-expanded', 'true');
-        btn.setAttribute('aria-label', 'Hide IP address');
-    }
-
-    function getAvailableActions($post, postId) {
-        const actions = { quote: false, edit: false, delete: false, report: Boolean(window.ModernReport?.openReportDialog), share: true };
-        if ($post.querySelector('a[href*="CODE=02"]')) actions.quote = true;
-        // Edit is available through EITHER the standard full-page
-        // editor (CODE=08) OR the in-place fast-edit button. Checking
-        // both keeps the modern edit button visible during forum
-        // maintenance windows where only one of the two paths
-        // survives. handleEdit() proxies through .fastedit_button
-        // first and falls back to CODE=08, so the click always
-        // resolves to a working editor.
-                if ($post.querySelector('a[href*="CODE=08"]')) {
-            actions.edit = true;
-        }
-        if ($post.querySelector('a[onclick*="delete_post"], a[href*="delete_post"], .deletepost, a[href*="CODE=09"]')) actions.delete = true;
-        return actions;
-    }
-
-    function getMemberPostLinks($post) {
-        const rtSub = $post.querySelector('.rt.Sub');
-        if (!rtSub) return { topicLink: null, topicTitle: null, forumLink: null, forumName: null };
-        const links = rtSub.querySelectorAll('a');
-        let topicLink = null, forumLink = null, topicTitle = '', forumName = '';
-        if (links.length >= 1) { topicLink = links[0].getAttribute('href'); topicTitle = links[0].textContent.trim(); }
-        if (links.length >= 2) { forumLink = links[1].getAttribute('href'); forumName = links[1].textContent.trim(); }
-        return { topicLink, topicTitle, forumLink, forumName };
-    }
-
-    // ============================================================================
-    // MESSAGE DATA EXTRACTION
-    // ============================================================================
-    function getMessageUsername($post) {
-        const nickLink = $post.querySelector('.nick a');
-        return nickLink ? nickLink.textContent.trim() : 'Unknown';
-    }
-    function getMessageGroup($post) {
-        const groupDd = $post.querySelector('.u_group dd');
-        return groupDd ? groupDd.textContent.trim() : 'Member';
-    }
-    function getMessagePostCount($post) {
-        const dd = $post.querySelector('.u_posts dd');
-        if (!dd) return '0';
-        const text = dd.textContent.trim();
-        return text.replace(/[^0-9]/g, '') || '0';
-    }
-    function getMessageJoinDate($post) {
-        const dd = $post.querySelector('.u_joined dd');
-        return dd ? dd.textContent.trim() : 'Unknown';
-    }
-
-    // ------------------------------------------------------------------------
-    // READ RECEIPT DETECTION
-    //
-    // Two independent signals combine to identify a read receipt:
-    //
-    //   1. Structural — the .mback .mtitle header immediately preceding
-    //      the message body starts with "Read Receipt:". The title is a
-    //      sibling of the post's ancestor chain (both under .skin_tbl),
-    //      so it isn't reachable from $post.querySelector; it needs to
-    //      be located via $post.closest('.skin_tbl').
-    //
-    //   2. Content — the post body's last block is a lone <b> element
-    //      (or <strong>, depending on forum version) whose text matches
-    //      "<name> has read this message". The <b> marker is where the
-    //      original message ends and the system notification begins,
-    //      so it defines the split point.
-    //
-    // Both must be present. Either alone produces false positives:
-    //   - Title alone can't tell us where to split the body.
-    //   - Body alone matches user prose that happens to end with the
-    //     same sentence.
-    // The decision matrix and skip+warn behaviour for disagreements
-    // live in extractReceipt below.
-    // ------------------------------------------------------------------------
-
-    var RECEIPT_LINE_RE = /^(.+?)\s+has read (?:this|the|your)?\s*message\.?\s*$/i;
-    var RECEIPT_TITLE_RE = /^Read Receipt:/i;
-
-    function detectReceiptTitle($post) {
-        if (!$post) return null;
-        // Title sits under .skin_tbl, alongside the .mainbg that wraps
-        // the post. Fall back to parentElement if .skin_tbl is missing
-        // (defensive against future markup shifts).
-        var scope = $post.closest('.skin_tbl') || $post.parentElement;
-        if (!scope) return null;
-        var titleEl = scope.querySelector('.mback .mtitle');
-        if (!titleEl) return null;
-        var text = (titleEl.textContent || '').trim();
-        if (!RECEIPT_TITLE_RE.test(text)) return null;
-        return { titleText: text };
-    }
-
-    function detectReceiptBody(html) {
-        if (!html || typeof html !== 'string') {
-            return { bodyMatch: null };
-        }
-        var tempDiv = document.createElement('div');
-        tempDiv.innerHTML = html;
-
-        var lastP = tempDiv.lastElementChild;
-        if (!lastP || lastP.tagName !== 'P') {
-            return { bodyMatch: null };
-        }
-
-        // The last paragraph must contain exactly one element child (a
-        // <b> or <strong>) and nothing else meaningful — no surrounding
-        // text, no inline siblings. This rejects replies whose body is
-        // just a quote of a receipt: the "has read" line lives inside
-        // the .modern-quote wrapper, so the outer message's last <p>
-        // is the reply text, not the marker.
-        var meaningful = Array.from(lastP.childNodes).filter(function (n) {
-            if (n.nodeType === 1) return true;
-            if (n.nodeType === 3 && n.nodeValue.trim()) return true;
-            return false;
-        });
-        if (meaningful.length !== 1) return { bodyMatch: null };
-
-        var firstEl = meaningful[0];
-        if (firstEl.nodeType !== 1) return { bodyMatch: null };
-        if (firstEl.tagName !== 'B' && firstEl.tagName !== 'STRONG') {
-            return { bodyMatch: null };
-        }
-
-        var boldText = firstEl.textContent.trim();
-        var m = boldText.match(RECEIPT_LINE_RE);
-        if (!m) return { bodyMatch: null };
-
-        return {
-            bodyMatch: {
-                readerName: m[1].trim(),
-                lastP: lastP
-            }
-        };
-    }
-
-    function extractReceipt(html, $post) {
-        var titleSignal = detectReceiptTitle($post);
-        var bodySignal = detectReceiptBody(html);
-        var titleMatches = titleSignal !== null;
-        var bodyMatch = bodySignal.bodyMatch;
-        var bodyMatches = bodyMatch !== null;
-
-        // Neither — the common case. Skip silently.
-        if (!titleMatches && !bodyMatches) {
-            return { html: html, isReadReceipt: false };
-        }
-
-        // Title says receipt, body doesn't match. Two explanations:
-        // (a) user edited the receipt and removed the bold line, or
-        // (b) the forum changed its body marker format. We can't
-        //     split reliably, so skip. Log so the maintainer sees it.
-        if (titleMatches && !bodyMatches) {
-            console.warn(
-                '[PostsModule] Read Receipt title found but body marker missing — ' +
-                'skipping transform. Title:', titleSignal.titleText
-            );
-            return { html: html, isReadReceipt: false };
-        }
-
-        // Body says receipt, title doesn't. Most likely a user wrote
-        // "Alice has read this message" in a normal post. Skip rather
-        // than restructure unrelated content. Log so we notice if the
-        // title format ever changes.
-        if (!titleMatches && bodyMatches) {
-            console.warn(
-                '[PostsModule] Receipt body marker found but no Read Receipt title — ' +
-                'assuming user prose, skipping transform. Reader name was:',
-                bodyMatch.readerName
-            );
-            return { html: html, isReadReceipt: false };
-        }
-
-        // Both matched — build the quote + notice structure.
-        try {
-            var tempDiv = document.createElement('div');
-            tempDiv.innerHTML = html;
-            var lastP = tempDiv.lastElementChild;
-            if (!lastP || lastP.tagName !== 'P') {
-                return { html: html, isReadReceipt: false };
-            }
-
-            // Move everything before the receipt line into the quote.
-            var quote = document.createElement('div');
-            quote.className = 'modern-quote long-quote read-receipt-original';
-            quote.innerHTML =
-                '<div class="quote-header">' +
-                    '<div class="quote-meta">' +
-                        '<div class="quote-icon"><i class="fa-regular fa-message" aria-hidden="true"></i></div>' +
-                        '<div class="quote-info"><span class="quote-author">Original message</span></div>' +
-                    '</div>' +
-                '</div>';
-
-            var content = document.createElement('div');
-            content.className = 'quote-content';
-            while (tempDiv.firstElementChild && tempDiv.firstElementChild !== lastP) {
-                content.appendChild(tempDiv.firstElementChild);
-            }
-
-            // Empty original — happens when the receipt was generated
-            // against a body that was already empty, or when the user
-            // opens a receipt whose original they've since deleted.
-            // Skip the quote entirely and render only the notice.
-            var hasContent = Array.from(content.childNodes).some(function (n) {
-                if (n.nodeType === 1) return true;
-                if (n.nodeType === 3 && n.nodeValue.trim()) return true;
-                return false;
-            });
-
-            if (hasContent) {
-                quote.appendChild(content);
-                quote.insertAdjacentHTML(
-                    'beforeend',
-                    '<button class="quote-expand-btn" type="button" aria-expanded="false" aria-label="Show full quote">' +
-                        '<i class="fa-regular fa-angle-down" aria-hidden="true"></i> <span class="expand-text">Show more</span>' +
-                    '</button>'
-                );
-            }
-
-            var notice = document.createElement('p');
-            notice.className = 'read-receipt-notice';
-            notice.innerHTML =
-                '<i class="fa-regular fa-circle-check" aria-hidden="true"></i>' +
-                '<span><strong>' + escapeHtml(bodyMatch.readerName) + '</strong> has read this message</span>';
-
-            tempDiv.innerHTML = '';
-            if (hasContent) tempDiv.appendChild(quote);
-            tempDiv.appendChild(notice);
-
-            return { html: tempDiv.innerHTML, isReadReceipt: true };
-        } catch (e) {
-            console.warn('[PostsModule] Receipt transform failed:', e);
-            return { html: html, isReadReceipt: false };
-        }
-    }
-
-    function getMessageContent($post) {
-        const contentTable = $post.querySelector('td.right.Item table.color');
-        if (!contentTable) return { html: '', isReadReceipt: false };
-        const clone = contentTable.cloneNode(true);
-        const allBolds = clone.querySelectorAll('b');
-        for (const bold of allBolds) {
-            if (bold.textContent.includes('Original message sent on')) {
-                bold.remove();
-                const nextBr = bold.nextElementSibling;
-                if (nextBr && nextBr.tagName === 'BR') nextBr.remove();
-                break;
-            }
-        }
-        let html = clone.innerHTML || '';
-        html = html.trim();
-        html = transformEmbeddedLinks(html);
-        html = transformLegacyVideos(html);
-        html = transformLegacyQuotesAndSpoilers(html);
-        html = transformLegacyAttachments(html);
-        html = transformLegacyCodeBlocks(html);
-        html = transformLegacyIframes(html);
-        html = transformLiteEmbeds(html);
-        html = transformLegacySocialEmbeds(html);
-        html = transformUserTags(html);
-        html = transformNSFWTags(html);
-        html = paragraphizeHtml(html);
-        return extractReceipt(html, $post);
-    }
-    function getMessagePostDate($post) {
-        const whenSpan = $post.querySelector('.when');
-        if (!whenSpan) return null;
-        let dateText = whenSpan.textContent.trim();
-        dateText = dateText.replace(/^Sent\s+on\s*/i, '');
-        return parseDateFromTitle(dateText);
-    }
-
-    // ============================================================================
-    // BLOG DATA EXTRACTION
-    // ============================================================================
-    function getBlogArticleData(articleLi) {
-        const postId = getPostId(articleLi);
-        let mid = null;
-        const userLink = articleLi.querySelector('.who a[href*="MID="]');
-        if (userLink) {
-            const match = userLink.href.match(/MID=(\d+)/);
-            if (match) mid = match[1];
-        }
-        const username = userLink ? userLink.textContent.trim() : 'Unknown';
-        const titleLink = articleLi.querySelector('.btitle a');
-        const title = titleLink ? titleLink.textContent.trim() : '';
-        const permalink = titleLink ? titleLink.getAttribute('href') : '';
-        const whenSpan = articleLi.querySelector('.when');
-        const rawDate = whenSpan ? whenSpan.getAttribute('title') : null;
-        const postDate = parseDateFromTitle(rawDate);
-        const absoluteDate = postDate ? postDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'Unknown';
-        const editInfo = getEditInfo(articleLi);
-        const contentDiv = articleLi.querySelector('.center .color');
-        let contentHtml = '';
-        if (contentDiv) {
-            const clone = contentDiv.cloneNode(true);
-            const reactionWidget = clone.querySelector('.st-emoji-widget');
-            if (reactionWidget) {
-                let prev = reactionWidget.previousSibling;
-                while (prev && prev.nodeType === Node.ELEMENT_NODE && prev.tagName === 'BR') {
-                    const toRemove = prev;
-                    prev = prev.previousSibling;
-                    toRemove.remove();
-                }
-                reactionWidget.remove();
-            }
-            const editSpan = clone.querySelector('.edit');
-            if (editSpan) {
-                let prev = editSpan.previousSibling;
-                while (prev && prev.nodeType === Node.ELEMENT_NODE && prev.tagName === 'BR') {
-                    const toRemove = prev;
-                    prev = prev.previousSibling;
-                    toRemove.remove();
-                }
-                editSpan.remove();
-            }
-            while (clone.lastChild && clone.lastChild.nodeType === Node.ELEMENT_NODE && clone.lastChild.tagName === 'BR') clone.removeChild(clone.lastChild);
-            contentHtml = clone.innerHTML.trim();
-            contentHtml = transformEmbeddedLinks(contentHtml);
-            contentHtml = transformLegacyVideos(contentHtml);
-            contentHtml = transformLegacyQuotesAndSpoilers(contentHtml);
-            contentHtml = transformLegacyAttachments(contentHtml);
-            contentHtml = transformLegacyCodeBlocks(contentHtml);
-            contentHtml = transformLegacyIframes(contentHtml);
-            contentHtml = transformLiteEmbeds(contentHtml);
-            contentHtml = transformLegacySocialEmbeds(contentHtml);
-            contentHtml = transformUserTags(contentHtml);
-            contentHtml = transformNSFWTags(contentHtml);
-            contentHtml = paragraphizeHtml(contentHtml);
-        }
-        const pointsPos = articleLi.querySelector('.points_pos');
-        const likes = pointsPos ? parseInt(pointsPos.textContent.replace(/[^0-9]/g, '')) || 0 : 0;
-        const reactionData = getReactionData(articleLi);
-        const commentsEm = articleLi.querySelector('.replies em');
-        const commentsCount = commentsEm ? parseInt(commentsEm.textContent) || 0 : 0;
-        const viewsEm = articleLi.querySelector('.views em');
-        const viewsCount = viewsEm ? parseInt(viewsEm.textContent) || 0 : 0;
-        const availableActions = getAvailableActions(articleLi, postId);
-        return {
-            postId, mid, username, title, permalink, postDate, absoluteDate,
-            contentHtml, editInfo, likes,
-            hasReactions: reactionData.hasReactions,
-            reactionCount: reactionData.reactionCount,
-            reactions: reactionData.reactions,
-            commentsCount, viewsCount, availableActions,
-            originalPost: articleLi
-        };
-    }
-
-    // ============================================================================
-    // GENERATE MODERN BLOG CARD
-    // ============================================================================
-    function generateBlogPost(data, apiUser) {
-        const user = apiUser || {};
-        const username = data.username;
-        const userId = data.mid;
-        const isOnline = (user.status === 'online');
-        const statusClass = isOnline ? 'online' : 'offline';
-        const statusText = isOnline ? 'Online' : 'Offline';
-        const profileUrl = userId ? '/?act=Profile&MID=' + userId : '#';
-        const avatarData = getUserAvatarData(user, username, userId);
-        let avatarHtml = '';
-        if (avatarData.type === 'img') {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><img class="avatar-circle" src="' + escapeHtml(avatarData.url) + '" alt="Avatar of ' + escapeHtml(username) + '" width="' + CONFIG.AVATAR_SIZE + '" height="' + CONFIG.AVATAR_SIZE + '" loading="lazy"></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
-        } else {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><div class="initial-avatar" style="background-color: #' + avatarData.bgColor + ';" data-initial="' + escapeHtml(avatarData.initial) + '">' + escapeHtml(avatarData.initial) + '</div></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
-        }
-
-        let groupName = user?.group?.name || 'Member';
-                let roleClass = 'role-badge';
-        const isFounder = user?.group && ((user.group.class?.includes('founder')) || (user.group.bodyclass?.includes('founder')));
-        const groupKey = groupName.toLowerCase();
-        if (isFounder) { roleClass += ' founder'; groupName = 'Founder'; }
-        else if (groupKey === 'administrator') roleClass += ' admin';
-        else if (groupKey === 'global moderator') roleClass += ' global-moderator';
-        else if (groupKey === 'moderator') roleClass += ' moderator';
-        else if (groupKey === 'developer') roleClass += ' developer';
-        else if (groupKey === 'game dev') roleClass += ' game-dev';
-        else if (groupKey === 'fan') roleClass += ' fan';
-        else roleClass += ' member';
-        const groupCssClass = 'group-' + sanitizeGroupName(groupName);
-
-        const postCount = (user.messages !== undefined) ? user.messages : 0;
-        const reputation = (user.reputation !== undefined) ? user.reputation : 0;
-        let joinDateFormatted = 'Unknown join date';
-        if (user.registration) {
-            const joinDate = new Date(user.registration);
-            joinDateFormatted = joinDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-        }
-
-        let editHtml = '';
-        if (data.editInfo?.relative) {
-            const editDate = data.editInfo.rawDate;
-            const isoEdit = editDate ? editDate.toISOString() : '';
-            const titleEdit = editDate ? editDate.toLocaleString() : '';
-            editHtml = '<div class="post-edit-info"><i class="fa-regular fa-pen-to-square" aria-hidden="true"></i> Edited <time datetime="' + isoEdit + '" title="' + escapeHtml(titleEdit) + '">' + escapeHtml(data.editInfo.relative) + '</time></div>';
-        }
-
-        let likeButton = '<button class="reaction-btn like-btn" aria-label="Like this post" data-pid="' + data.postId + '"><i class="fa-regular fa-thumbs-up like-icon" aria-hidden="true"></i>';
-        if (data.likes > 0) likeButton += '<span class="like-count like-count-display">' + data.likes + '</span>';
-        likeButton += '</button>';
-        const reactionsHtml = generateReactionButtons({ postId: data.postId, hasReactions: data.hasReactions, reactionCount: data.reactionCount, reactions: data.reactions });
-
-        let actionsHtml = '';
-        if (data.availableActions.quote) actionsHtml += '<button class="action-icon" title="Quote" aria-label="Quote this post" data-action="quote" data-pid="' + data.postId + '"><i class="fa-regular fa-quote-left"></i></button>';
-        if (data.availableActions.edit) actionsHtml += '<button class="action-icon" title="Edit" aria-label="Edit this post" data-action="edit" data-pid="' + data.postId + '"><i class="fa-regular fa-pen-to-square"></i></button>';
-        if (data.availableActions.share) actionsHtml += '<button class="action-icon" title="Share" aria-label="Share this post" data-action="share" data-pid="' + data.postId + '"><i class="fa-regular fa-share-nodes"></i></button>';
-        if (data.availableActions.delete) actionsHtml += '<button class="action-icon delete-action" title="Delete" aria-label="Delete this post" data-action="delete" data-pid="' + data.postId + '"><i class="fa-regular fa-trash-can"></i></button>';
-
-        return '<article class="post-card post-card--blog ' + groupCssClass + '" data-original-id="' + CONFIG.POST_ID_PREFIX + data.postId + '" data-post-id="' + data.postId + '">' +
-            '<div class="anchor"><a id="entry' + data.postId + '"></a></div>' +
-            '<header class="blog-card-header"><h1 class="blog-title"><a href="' + escapeHtml(data.permalink) + '">' + escapeHtml(data.title) + '</a></h1><div class="blog-meta"><span class="blog-date">' + data.absoluteDate + '</span>' + (actionsHtml ? '<div class="blog-actions top-actions">' + actionsHtml + '</div>' : '') + '</div></header>' +
-            '<div class="post-card-body"><div class="avatar-modern">' + avatarHtml + '</div>' +
-            '<div class="post-user-info"><div class="user-name"><a href="' + profileUrl + '" class="user-profile-link">' + escapeHtml(username) + '</a></div>' +
-            '<div class="user-group"><span class="' + roleClass + '">' + escapeHtml(groupName) + '</span></div>' +
-            '<div class="user-stats"><div class="user-rank"><i class="fa-regular fa-medal"></i> ' + escapeHtml(data.userTitle || 'Member') + '</div>' +
-            '<div class="user-posts"><i class="fa-regular fa-message"></i> ' + formatNumber(postCount) + ' posts</div>' +
-            '<div class="user-reputation"><i class="fa-regular fa-thumbs-up"></i> ' + formatNumber(reputation) + ' rep</div>' +
-            '<div class="user-joined"><i class="fa-regular fa-user-plus"></i> ' + joinDateFormatted + '</div></div>' +
-            '</div></div>' +
-            '<div class="post-content"><div class="post-message">' + data.contentHtml + editHtml + '</div></div>' +
-            '<footer class="post-footer"><div class="post-reactions">' + likeButton + reactionsHtml + '</div></footer></article>';
-    }
-
-    // ============================================================================
-    // EMBEDDED LINK TRANSFORMATION
-    // ============================================================================
-    function transformEmbeddedLinks(htmlContent) {
-        if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = htmlContent;
-        const embedContainers = tempDiv.querySelectorAll('.ffb_embedlink');
-        for (const container of embedContainers) {
-            const modernEmbed = convertToModernEmbed(container);
-            if (modernEmbed) container.parentNode.replaceChild(modernEmbed, container);
-        }
-        return tempDiv.innerHTML;
-    }
-
-    function convertToModernEmbed(originalContainer) {
-        try {
-            const hiddenDiv = originalContainer.querySelector('div[style="display:none"]');
-            let faviconUrl = null;
-            if (hiddenDiv) {
-                const favImg = hiddenDiv.querySelector('img');
-                if (favImg) faviconUrl = favImg.getAttribute('src');
-            }
-            const visiblePart = originalContainer.children[1];
-            if (!visiblePart) return null;
-            const contentDiv = visiblePart.children[1] || visiblePart.children[0];
-            if (!contentDiv) return null;
-            const previewDiv = visiblePart.children[0];
-            let imageUrl = null;
-            if (previewDiv) {
-                const previewImg = previewDiv.querySelector('img');
-                if (previewImg) imageUrl = previewImg.getAttribute('src');
-            }
-            const titleLink = contentDiv.querySelector('a');
-            const title = titleLink ? titleLink.textContent.trim() : '';
-            const mainUrl = titleLink ? titleLink.getAttribute('href') : '';
-            const clone = contentDiv.cloneNode(true);
-            clone.querySelectorAll('a').forEach(a => a.remove());
-            let rawDescription = clone.textContent.trim()
-                .replace(/\s*Leggi altro su\s*/gi, '')
-                .replace(/\s*[>›]\s*$/, '')
-                .trim();
-            const allLinksInContent = contentDiv.querySelectorAll('a');
-            const domainLink = allLinksInContent.length >= 2 ? allLinksInContent[allLinksInContent.length - 1] : null;
-            let domainText = '';
-            if (domainLink) {
-                domainText = domainLink.textContent.trim();
-                if (!domainText) domainText = extractDomain(domainLink.getAttribute('href') || '');
-            } else {
-                domainText = extractDomain(mainUrl);
-            }
-            if (!faviconUrl) {
-                const fallbackDomain = domainLink ? extractDomain(domainLink.getAttribute('href') || '') : extractDomain(mainUrl);
-                if (fallbackDomain) faviconUrl = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(fallbackDomain) + '&sz=32';
-            }
-            const siteName = domainText.replace(/^www\./i, '').split('.')[0];
-            let modernHtml = '<div class="modern-embedded-link"><a href="' + escapeHtml(mainUrl) + '" class="embedded-link-container" target="_blank" rel="noopener noreferrer" title="' + escapeHtml(title) + '">';
-            if (imageUrl) modernHtml += '<div class="embedded-link-image"><img src="' + imageUrl + '" alt="' + escapeHtml(title) + '" loading="lazy" decoding="async" style="max-width:100%;object-fit:cover;display:block;"></div>';
-            modernHtml += '<div class="embedded-link-content"><h3 class="embedded-link-title">' + escapeHtml(title) + '</h3>';
-            if (rawDescription) modernHtml += '<p class="embedded-link-description">' + escapeHtml(rawDescription) + '</p>';
-            modernHtml += '<div class="embedded-link-meta"><span class="embedded-link-read-more" style="background-image:url(' + faviconUrl + ');background-repeat:no-repeat;background-position:left center;background-size:16px 16px;padding-left:22px;display:inline;">' + escapeHtml(siteName) + '</span></div>';
-            modernHtml += '</div></a></div>';
-            return createElementFromHTML(modernHtml);
-        } catch (e) { return null; }
-    }
-
-    const SHORTENER_MAP = {
-    // --- Social Media & Platform Shorteners ---
-    't.co': 'twitter.com',
-    'pic.twitter.com': 'twitter.com',
-    'youtu.be': 'youtube.com',
-    'amzn.to': 'amazon.com',        // Amazon short links
-    'dis.gd': 'discord.com',        // Discord marketing links
-    'fb.me': 'facebook.com',        // Facebook short links
-    'l.facebook.com': 'facebook.com', // Facebook link tracking
-    'lm.facebook.com': 'facebook.com', // Facebook link tracking
-    'm.me': 'messenger.com',        // Facebook Messenger
-    'ig.me': 'instagram.com',       // Instagram DM links
-    'tiktok.com': 'tiktok.com',     // Standard, but useful for consistency
-    'vmn.to': 'vimeo.com',          // Vimeo short links
-
-    // --- Major General Shorteners ---
-    'bit.ly': 'bitly.com',
-    'goo.gl': 'google.com',
-    'tinyurl.com': 'tinyurl.com',
-    'tiny.cc': 'tiny.cc',
-    'is.gd': 'is.gd',
-    'v.gd': 'v.gd',
-    'ow.ly': 'hootsuite.com',
-    'buff.ly': 'buffer.com',
-    'rebrand.ly': 'rebrandly.com',
-    'cutt.ly': 'cutt.ly',
-    'shorte.st': 'shorte.st',
-    'adf.ly': 'adf.ly',
-    's.id': 's.id',
-    'bl.ink': 'bl.ink',
-    'po.st': 'po.st',
-    'qrco.de': 'qrco.de',
-    't.ly': 't.ly',
-    'trib.al': 'trib.al',           // Used by major news outlets
-    'geni.us': 'geniuslink.com',    // Used for affiliate links
-
-    // --- Email Marketing (Often seen in forum notifications) ---
-    'eepurl.com': 'mailchimp.com',
-    'mailchi.mp': 'mailchimp.com',
-    'sgiz.mobi': 'surveymonkey.com',
-    'sgiz.eu': 'surveymonkey.com'
-};
-
-    const MULTI_TENANT_DOMAINS = [
-    'forumcommunity.net',
-    'forumfree.it',
-    'blogfree.net',
-    'tapatalk.com',
-    'altervista.org',
-    'blogspot.com',
-    'wordpress.com',
-    'github.io',
-    'netlify.app',
-    'vercel.app'
-];
-
-function extractDomain(url) {
-    try {
-        const a = document.createElement('a');
-        a.href = url;
-        let hostname = a.hostname;
-        if (SHORTENER_MAP[hostname]) {
-            hostname = SHORTENER_MAP[hostname];
-        }
-        if (hostname.startsWith('www.')) hostname = hostname.substring(4);
-        return hostname;
-    } catch (e) { 
-        return url.split('/')[2] || url; 
-    }
-}
-
-    // ============================================================================
-    // USER TAG TRANSFORMATION (replaces legacy <mark data-uid>)
-    // ============================================================================
-    function transformUserTags(htmlContent) {
-        if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-        if (htmlContent.indexOf('<mark') === -1) return htmlContent;
-
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = htmlContent;
-        const marks = tempDiv.querySelectorAll('mark[data-uid]');
-        marks.forEach(mark => {
-            const uid = (mark.getAttribute('data-uid') || '').trim();
-            if (!uid || !/^\d+$/.test(uid)) return;
-            const username = mark.textContent.trim();
-            if (!username) return;
-
-            const a = document.createElement('a');
-            a.className = 'user-tag';
-            a.href = '/?act=Profile&MID=' + uid;
-            a.setAttribute('data-uid', uid);
-            a.setAttribute('data-username', username);
-            a.textContent = '@' + username;
-            mark.parentNode.replaceChild(a, mark);
-        });
-        return tempDiv.innerHTML;
-    }
-
-function transformNSFWTags(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    if (htmlContent.indexOf('ff-nsfw') === -1) return htmlContent;
-
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-    const tags = tempDiv.querySelectorAll('span.ff-nsfw');
-    tags.forEach(tag => {
-        // Pull any non-emoji images out of the text span. They're marked
-        // with data-nsfw="true" and moved out as siblings; the image
-        // wrapper pass further down the pipeline turns them into
-        // .nsfw-image wrappers.
-        const images = Array.from(tag.querySelectorAll('img'));
-        const extracted = [];
-        images.forEach(img => {
-            if (img.classList.contains('twemoji')) return;
-            const alt = img.getAttribute('alt') || '';
-            if (alt.startsWith(':') && alt.endsWith(':')) return;
-            img.setAttribute('data-nsfw', 'true');
-            extracted.push(img);
-        });
-
-        let insertAfter = tag;
-        extracted.forEach(img => {
-            if (img.parentNode) img.parentNode.removeChild(img);
-            insertAfter.parentNode.insertBefore(img, insertAfter.nextSibling);
-            insertAfter = img;
-        });
-
-        const replacement = document.createElement('span');
-        replacement.className = 'nsfw-tag';
-        replacement.setAttribute('role', 'button');
-        replacement.setAttribute('tabindex', '0');
-        replacement.setAttribute('aria-pressed', 'false');
-        replacement.setAttribute('aria-label', 'Hidden content, click to reveal');
-        replacement.innerHTML = tag.innerHTML;
-        decodeTextNodesInPlace(replacement);
-        tag.parentNode.replaceChild(replacement, tag);
-    });
-    return tempDiv.innerHTML;
-}
-
-    // ============================================================================
-// LITE EMBED TRANSFORMATION
-// The messenger serialises TipTap's liteYouTube / liteVimeo nodes as
-// <span class="ff-lite-youtube" data-videoid data-title data-author>. This
-// reverses that on the reader side, building the same wrapper structure
-// the composer's renderHTML produces so the caption and facade styling in
-// the stylesheet applies. The custom element itself is upgraded by the
-// self-hosted lite-embed.js module loaded in Phase C.
-// ============================================================================
-// ---------------------------------------------------------------------------
-// Videos
-//   1. Existing <video> tags are normalised: preload="none" (nothing is fetched
-//      until play is pressed), class "forum-video" (theme sizing), controls and
-//      playsinline present, width/height dropped so the CSS sizes the player.
-//   2. A direct link to a video file that sits on a line of its own becomes the
-//      same player. Links inside a sentence, links with their own label, and
-//      links inside quotes stay as links.
-// Runs right after transformEmbeddedLinks in every chain, as a string-to-string
-// step, so the markup is normalised before any later step parses it.
-// ---------------------------------------------------------------------------
-function transformLegacyVideos(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    const VIDEO_URL_RE = /^https?:\/\/[^\s"'<>]+\.(?:mp4|m4v|webm|mov|ogv)(?:[?#][^\s"'<>]*)?$/i;
-    const BLOCKISH = /^(?:BR|DIV|P|BLOCKQUOTE|UL|OL|LI|PRE|TABLE|HR|H[1-6])$/;
-    let out = htmlContent;
-
-    // 1. normalise existing players
-    if (/<video\b/i.test(out)) {
-        out = out.replace(/<video\b([^>]*)>/gi, function (m, attrs) {
-            attrs = attrs.replace(/\s*\/\s*$/, '');
-            attrs = attrs
-                .replace(/\s(?:preload|width|height)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-                .replace(/\s(?:preload|width|height)(?=\s|$)/gi, '');
-            let hasClass = false;
-            attrs = attrs.replace(/(\sclass\s*=\s*)(?:"([^"]*)"|'([^']*)')/i, function (mm, pre, dq, sq) {
-                hasClass = true;
-                const cls = (dq != null ? dq : sq) || '';
-                return pre + '"' + (/(^|\s)forum-video(\s|$)/.test(cls) ? cls : (cls ? cls + ' ' : '') + 'forum-video') + '"';
-            });
-            if (!hasClass) attrs += ' class="forum-video"';
-            if (!/\scontrols(?=[\s=]|$)/i.test(attrs) && !/\sautoplay(?=[\s=]|$)/i.test(attrs)) attrs += ' controls';
-            if (!/\splaysinline(?=[\s=]|$)/i.test(attrs)) attrs += ' playsinline';
-            return '<video' + attrs + ' preload="none">';
-        });
-    }
-
-    // 2. bare links to video files, alone on their line
-    if (!/<a\b[^>]*href\s*=\s*["']https?:[^"']*\.(?:mp4|m4v|webm|mov|ogv)/i.test(out)) return out;
-
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = out;
-
-    function standsAlone(a, dir) {
-        let n = a[dir];
-        while (n) {
-            if (n.nodeType === 3) {
-                if (n.textContent.trim()) return false;
-            } else if (n.nodeType === 1) {
-                return BLOCKISH.test(n.tagName);
-            }
-            n = n[dir];
-        }
-        const p = a.parentNode;
-        return !p || p === tempDiv || (p.nodeType === 1 && /^(?:DIV|P|LI|BLOCKQUOTE)$/.test(p.tagName));
-    }
-
-    let changed = false;
-    tempDiv.querySelectorAll('a[href]').forEach(function (a) {
-        const href = a.getAttribute('href') || '';
-        if (!VIDEO_URL_RE.test(href)) return;
-        if (a.closest('video, blockquote, [class*="quote"], .lite-embed-wrapper, .modern-embedded-link')) return;
-        if (a.querySelector('img')) return;
-        const label = a.textContent.trim();
-        if (label && !/^https?:\/\//i.test(label)) return; // custom label: keep as a link
-        if (!standsAlone(a, 'previousSibling') || !standsAlone(a, 'nextSibling')) return;
-
-        const v = document.createElement('video');
-        v.className = 'forum-video';
-        v.setAttribute('controls', '');
-        v.setAttribute('preload', 'none');
-        v.setAttribute('playsinline', '');
-        v.setAttribute('src', href);
-        a.replaceWith(v);
-        changed = true;
-    });
-    return changed ? tempDiv.innerHTML : out;
-}
-
-function transformLiteEmbeds(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    if (htmlContent.indexOf('ff-lite-') === -1) return htmlContent;
-
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-
-    function buildWrapper(kind, marker) {
-        const videoid = marker.getAttribute('data-videoid') || '';
-        if (!videoid) { marker.remove(); return; }
-        const title  = marker.getAttribute('data-title')  || '';
-        const author = marker.getAttribute('data-author') || '';
-        const start  = marker.getAttribute('data-start')  || '';
-        const end    = marker.getAttribute('data-end')    || '';
-
-        const wrapper = document.createElement('div');
-        wrapper.className = 'lite-embed-wrapper';
-        wrapper.setAttribute('data-videoid', videoid);
-        if (title)  wrapper.setAttribute('data-title', title);
-        if (author) wrapper.setAttribute('data-author', author);
-        if (start)  wrapper.setAttribute('data-start', start);
-        if (end)    wrapper.setAttribute('data-end', end);
-
-        const lite = document.createElement(kind === 'youtube' ? 'lite-youtube' : 'lite-vimeo');
-        lite.setAttribute('videoid', videoid);
-        if (title) lite.setAttribute('data-title', title);
-        if (start) lite.setAttribute('start', start);
-        if (end)   lite.setAttribute('end', end);
-        wrapper.appendChild(lite);
-
-        if (title || author) {
-            const caption = document.createElement('div');
-            caption.className = 'lite-embed-caption';
-            if (title) {
-                const t = document.createElement('span');
-                t.className = 'lite-embed-title';
-                t.textContent = title;
-                caption.appendChild(t);
-            }
-            if (author) {
-                const a = document.createElement('span');
-                a.className = 'lite-embed-author';
-                a.textContent = author;
-                caption.appendChild(a);
-            }
-            wrapper.appendChild(caption);
-        }
-
-        marker.parentNode.replaceChild(wrapper, marker);
-    }
-
-    tempDiv.querySelectorAll('span.ff-lite-youtube').forEach(span => buildWrapper('youtube', span));
-    tempDiv.querySelectorAll('span.ff-lite-vimeo').forEach(span => buildWrapper('vimeo', span));
-
-    return tempDiv.innerHTML;
-}
-
-    // ============================================================================
-    // LEGACY QUOTE & SPOILER CONVERSION (FIXED AUTHOR EXTRACTION)
-    // ============================================================================
-function transformLegacyQuotesAndSpoilers(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-
-    const quoteWrappers = tempDiv.querySelectorAll('div[align="center"]:has(> .quote_top)');
-    quoteWrappers.forEach(wrapper => {
-        const quoteTop = wrapper.querySelector('.quote_top');
-        const quoteBody = wrapper.querySelector('.quote');
-        if (!quoteTop || !quoteBody) return;
-        const modernQuote = convertLegacyQuote(quoteTop, quoteBody);
-        if (modernQuote) wrapper.parentNode.replaceChild(modernQuote, wrapper);
-    });
-
-    // Extract spoiler title markers before converting spoilers. The
-    // marker span sits immediately before the legacy .spoiler div, with
-    // optional <br>s between them; its text becomes the modern spoiler's
-    // data-title attribute.
-    const titleMarkers = tempDiv.querySelectorAll('.ff-spoiler-title');
-    titleMarkers.forEach(marker => {
-        let next = marker.nextElementSibling;
-        while (next && next.tagName === 'BR') next = next.nextElementSibling;
-        if (next && next.classList && next.classList.contains('spoiler')) {
-            const title = (marker.textContent || '').trim();
-            if (title) next.setAttribute('data-title', title);
-        }
-        marker.remove();
-    });
-
-    const spoilerDivs = tempDiv.querySelectorAll('div.spoiler[align="center"]');
-    spoilerDivs.forEach(spoiler => {
-        const codeTop = spoiler.querySelector('.code_top');
-        const codeBody = spoiler.querySelector('.code');
-        if (!codeTop || !codeBody) return;
-        const title = spoiler.getAttribute('data-title') || 'Spoiler';
-        const modernSpoiler = convertLegacySpoiler(codeTop, codeBody, title);
-        if (modernSpoiler) spoiler.parentNode.replaceChild(modernSpoiler, spoiler);
-    });
-
-    return tempDiv.innerHTML;
-}
-
-    function convertLegacyQuote(quoteTopElem, quoteBodyElem) {
-    try {
-        const fullText = quoteTopElem.textContent || '';
-
-        // Strip the leading marker so we can tell "QUOTE" (no author)
-        // apart from "QUOTE (Author @ Date)".
-        const strippedText = fullText.replace(/^QUOTE\s*/i, '').trim();
-
-        let author = null;                 // null = no author
-        if (strippedText) {
-            const match = fullText.match(/\(([^@]+?)@/);
-            if (match && match[1]) {
-                author = match[1].trim();
-            } else {
-                const fallbackMatch = fullText.match(/QUOTE\s*\(([^)]+)/i);
-                if (fallbackMatch && fallbackMatch[1]) {
-                    author = fallbackMatch[1].trim();
-                } else {
-                    // Anchored on "QUOTE\s+" so it cannot backtrack
-                    // into the marker itself.
-                    const simpleMatch = fullText.match(/^QUOTE\s+(.+?)(?:\s+@|\s+said:|$)/i);
-                    if (simpleMatch && simpleMatch[1]) {
-                        author = simpleMatch[1].trim();
-                    }
-                }
-            }
-            if (author) {
-                author = author.replace(/^QUOTE\s*/i, '').trim();
-                if (author === '') author = null;
-            }
-        }
-
-        const jumpLink   = quoteTopElem.querySelector('a');
-        const targetUrl  = jumpLink ? jumpLink.getAttribute('href') : '';
-        let   anchorId   = '';
-        if (targetUrl) {
-            const m = targetUrl.match(/#entry(\d+)/);
-            if (m) anchorId = m[1];
-        }
-
-        const contentClone = quoteBodyElem.cloneNode(true);
-        contentClone.querySelectorAll('div[align="center"], .quote_top, .quote').forEach(el => el.remove());
-        const innerHtml = contentClone.innerHTML;
-
-        const quoteInfoHtml = author
-            ? `<span class="quote-author">${escapeHtml(author)} <span class="quote-said">said:</span></span>`
-            : `<span class="quote-author">Quote</span>`;
-
-        let quoteHtml = `<div class="modern-quote long-quote">
-            <div class="quote-header">
-                <div class="quote-meta">
-                    <div class="quote-icon"><i class="fa-regular fa-quote-left"></i></div>
-                    <div class="quote-info">${quoteInfoHtml}</div>
-                </div>`;
-        if (targetUrl && anchorId) {
-            quoteHtml += `<button class="quote-jump-btn" data-anchor-id="${anchorId}" data-is-cross-page="false" data-target-url="${escapeHtml(targetUrl)}" title="Jump to quoted post" aria-label="Jump to quoted post" type="button"><i class="fa-regular fa-angle-up"></i></button>`;
-        }
-        quoteHtml += `</div><div class="quote-content">${innerHtml}</div>`;
-        quoteHtml += `<button class="quote-expand-btn" type="button" aria-expanded="false" aria-label="Show full quote">
-            <i class="fa-regular fa-angle-down"></i> <span class="expand-text">Show more</span>
-        </button></div>`;
-        return createElementFromHTML(quoteHtml);
-    } catch (e) { return null; }
-}
-
-function convertLegacySpoiler(codeTopElem, codeBodyElem, title) {
-    try {
-        const spoilerTitle = decodeHtmlEntities(title) || 'Spoiler';
-        const contentClone = codeBodyElem.cloneNode(true);
-        contentClone.querySelectorAll('.code_top, .code').forEach(el => el.remove());
-        const innerHtml = contentClone.innerHTML;
-        const spoilerId = 'spoiler-' + Date.now() + '-' + Math.floor(Math.random() * 10000);
-        const spoilerHtml = `<div class="modern-spoiler">
-            <div class="spoiler-header" role="button" tabindex="0" aria-expanded="false">
-                <div class="spoiler-icon"><i class="fa-regular fa-square-caret-down"></i></div>
-                <div class="spoiler-info"><span class="spoiler-title">${escapeHtml(spoilerTitle)}</span></div>
-                <button class="spoiler-toggle" type="button" aria-expanded="false" aria-controls="${spoilerId}">
-                    <i class="fa-regular fa-angle-down"></i>
-                </button>
-            </div>
-            <div id="${spoilerId}" class="spoiler-content" aria-hidden="true">
-                <div class="spoiler-content-inner">${innerHtml}</div>
-            </div>
-        </div>`;
-        return createElementFromHTML(spoilerHtml);
-    } catch (e) { return null; }
-}
-
-    // ============================================================================
-    // POST-PROCESSING: remove expand button if content fits (image-aware)
-    // ============================================================================
-    function initQuotesAndSpoilers() {
-        const quotes = document.querySelectorAll('.modern-quote.long-quote');
-
-        const checkQuote = (quote) => {
-            const content = quote.querySelector('.quote-content');
-            const expandBtn = quote.querySelector('.quote-expand-btn');
-            if (!content || !expandBtn) return;
-
-            const maxHeight = parseFloat(getComputedStyle(content).maxHeight);
-            if (isNaN(maxHeight)) return;
-
-            const actualHeight = content.getBoundingClientRect().height;
-            let anyImageTall = false;
-            const images = content.querySelectorAll('img');
-            images.forEach(img => {
-                const imgHeight = img.getBoundingClientRect().height;
-                if (imgHeight > maxHeight + 2) anyImageTall = true;
-            });
-
-            const overflows = (content.scrollHeight > maxHeight + 2) || (actualHeight > maxHeight + 2) || anyImageTall;
-
-            if (!overflows) {
-                expandBtn.remove();
-                quote.classList.remove('long-quote');
-            } else {
-                let icon = expandBtn.querySelector('i');
-                if (!icon) {
-                    icon = document.createElement('i');
-                    icon.className = 'fa-regular fa-angle-down';
-                    expandBtn.prepend(icon);
-                }
-                let textSpan = expandBtn.querySelector('.expand-text');
-                if (!textSpan) {
-                    textSpan = document.createElement('span');
-                    textSpan.className = 'expand-text';
-                    expandBtn.appendChild(textSpan);
-                }
-                textSpan.textContent = 'Show more';
-
-                if (quote.classList.contains('expanded')) {
-                    quote.classList.remove('expanded');
-                    expandBtn.setAttribute('aria-expanded', 'false');
-                }
-            }
-        };
-
-        quotes.forEach(quote => {
-            const content = quote.querySelector('.quote-content');
-            if (!content) return;
-
-            const images = content.querySelectorAll('img');
-            if (images.length === 0) {
-                checkQuote(quote);
-            } else {
-                let pending = images.length;
-                const onLoadOrError = () => {
-                    pending--;
-                    if (pending === 0) {
-                        requestAnimationFrame(() => {
-                            setTimeout(() => checkQuote(quote), 50);
-                        });
-                    }
-                };
-                images.forEach(img => {
-                    if (img.complete && img.naturalHeight !== 0) {
-                        onLoadOrError();
+        );
+
+        html = html.replace(/\[b\](.*?)\[\/b\]/gi, '<strong>$1</strong>');
+        html = html.replace(/\[i\](.*?)\[\/i\]/gi, '<em>$1</em>');
+        html = html.replace(/\[u\](.*?)\[\/u\]/gi, '<u>$1</u>');
+        html = html.replace(/\[s\](.*?)\[\/s\]/gi, '<s>$1</s>');
+        html = html.replace(/\[list\](.*?)\[\/list\]/gis, '<ul>$1</ul>');
+        html = html.replace(/\[\*\](.*?)(?=\n|$)/gi, '<li>$1</li>');
+        html = html.replace(/\[list=1\](.*?)\[\/list\]/gis, '<ol>$1</ol>');
+        html = html.replace(/\[url=([^\]]+)\](.*?)\[\/url\]/gi, '<a href="$1" target="_blank">$2</a>');
+        html = html.replace(/\[img\](.*?)\[\/img\]/gi, '<img src="$1" alt="image" loading="lazy" decoding="async">');
+
+        // -----------------------------------------------------------------
+        // [QUOTE=...] parser
+        //
+        // Legacy format: [QUOTE=Author,Date, Time URL]
+        //
+        //   - Author, Date, and the whole "Time URL" tail are comma-separated.
+        //   - The tail after the second comma can contain ANOTHER comma
+        //     (inside the time: "11:25 PM"), so a naive split loses it.
+        //   - The URL, when present, is a whitespace-delimited token at the
+        //     end that starts with ?, /, #, or http(s)://.
+        //
+        // Strategy:
+        //   1. Split on the FIRST comma (author) and SECOND comma (date).
+        //   2. Everything after the second comma is one blob that may or may
+        //      not contain a trailing URL.
+        //   3. Look for whitespace followed by a URL-prefixed token; if
+        //      found, split there. Otherwise the whole blob is the time.
+        // -----------------------------------------------------------------
+        html = html.replace(/\[QUOTE(?:=([^\]]+))?\]([\s\S]*?)\[\/QUOTE\]/gi, function (match, params, body) {
+            var author = '';
+            var timestamp = '';
+            var url = '';
+
+            if (params) {
+                var parts = params.split(',');
+
+                if (parts.length >= 1) author = parts[0].trim();
+
+                if (parts.length >= 2) {
+                    var date = parts[1].trim();
+                    var tail = parts.slice(2).join(',').trim();
+
+                    // The URL is the last whitespace-delimited token in the
+                    // tail that starts with ?, /, #, or http(s)://. Splitting
+                    // on whitespace is safe because the time part never
+                    // contains one.
+                    var urlMatch = tail.match(/^(.*?)\s+([?#\/]\S*$|https?:\/\/\S+$)/);
+                    if (urlMatch) {
+                        var timePart = urlMatch[1].trim();
+                        timestamp = date + (timePart ? ', ' + timePart : '');
+                        url = urlMatch[2].trim();
                     } else {
-                        img.addEventListener('load', onLoadOrError);
-                        img.addEventListener('error', onLoadOrError);
+                        // No URL — whole tail is the time part.
+                        timestamp = date + (tail ? ', ' + tail : '');
                     }
-                });
+
+                    // The forum hands us a bare query string (?t=…&st=…#entry…).
+                    // Normalize to a same-origin path so it resolves correctly
+                    // from any page.
+                    if (url && url.charAt(0) === '?') url = '/' + url;
+                }
             }
+
+            var attrs = '';
+            if (author)    attrs += ' data-author="' + escapeHtml(author) + '"';
+            if (timestamp) attrs += ' data-timestamp="' + escapeHtml(timestamp) + '"';
+            if (url)       attrs += ' data-url="' + escapeHtml(url) + '"';
+
+            return '<blockquote' + attrs + '>' + body + '</blockquote>';
         });
 
-        // Code blocks: measure after layout and strip the collapse UI
-        // when the content fits inside the collapsed max-height.
-        requestAnimationFrame(() => {
-            document.querySelectorAll('.modern-code').forEach(codeBlock => {
-                const content = codeBlock.querySelector('.code-content.collapsible-content');
-                const expandBtn = codeBlock.querySelector('.code-expand-btn');
-                if (!content || !expandBtn) return;
+        html = html.replace(/\[code\](.*?)\[\/code\]/gis, '<pre><code>$1</code></pre>');
+        html = html.replace(/\[spoiler\](.*?)\[\/spoiler\]/gis, '<div class="spoiler">$1</div>');
+        html = html.replace(/\[CENTER\](.*?)\[\/CENTER\]/gis, '<div style="text-align:center">$1</div>');
+        html = html.replace(/\[font=([^\]]+)\](.*?)\[\/font\]/gis, '$2');
 
-                const maxHeight = parseFloat(getComputedStyle(content).maxHeight);
-                if (isNaN(maxHeight)) return;
-
-                const actualHeight = content.scrollHeight;
-                if (actualHeight <= maxHeight + 2) {
-                    content.classList.remove('collapsible-content');
-                    expandBtn.remove();
-                }
-            });
-        });
-    }
-
-    // ============================================================================
-    // FIX MISSING IMAGE DIMENSIONS
-    // ============================================================================
-    function fixMissingImageDimensions(container) {
-        if (!container) return;
-        const images = container.querySelectorAll('img:not([width]):not([height])');
-        images.forEach(img => {
-            if (img.complete && img.naturalWidth) {
-                img.setAttribute('width', img.naturalWidth);
-                img.setAttribute('height', img.naturalHeight);
-                img.style.aspectRatio = img.naturalWidth + '/' + img.naturalHeight;
-            } else {
-                img.addEventListener('load', () => {
-                    img.setAttribute('width', img.naturalWidth);
-                    img.setAttribute('height', img.naturalHeight);
-                    img.style.aspectRatio = img.naturalWidth + '/' + img.naturalHeight;
-                }, { once: true });
-            }
-        });
-    }
-
-    // ============================================================================
-    // WRAP IMAGES WITH DIMENSIONS TO PREVENT CLS + BROKEN IMAGE FALLBACK
-    // ============================================================================
-function wrapImagesWithDimensions(container) {
-    if (!container) return;
-    const images = container.querySelectorAll('.post-message img, .post-signature img, .attachment-preview img');
-    images.forEach(img => attemptWrapImage(img));
-}
-
-function isTwemojiLike(img) {
-    if (!img || img.tagName !== 'IMG') return false;
-
-    if (img.classList.contains('twemoji')) return true;
-
-    const alt = img.getAttribute('alt') || '';
-// Colon-wrapped shortcode: :smile:
-if (/^:[a-z0-9_]+:$/i.test(alt)) return true;
-// ASCII smiley: :), ;), :(, :D, :P, :O, :3, :/, :\, :|, :-
-if (/^[:;=]-?[)(DPpOo3\/\\|]$/.test(alt)) return true;
-// Heart
-if (alt === '<3') return true;
-
-    // src may be weserv-proxied (encoded) — data-original is the real URL.
-    // Check both, lowercased, so host/path matching is uniform.
-    const urls = [
-        img.getAttribute('src') || '',
-        img.getAttribute('data-original') || ''
-    ].join(' ').toLowerCase();
-
-    return /twemoji\.maxcdn\.com|twemoji\.jsdelivr\.net|twemoji\.jdecked\.com|cdn\.jsdelivr\.net\/(?:gh\/jdecked\/twemoji|emojione)|forumfree\.net\/(?:html\/emoticons|i\/[^/]*\/emojis)\//.test(urls);
-}
-
-function attemptWrapImage(img) {
-    if (!img || !img.parentNode) return;
-
-    // Skip if already wrapped or inside an embed / wrapper
-    if (img.closest('.modern-embedded-link, .image-wrapper, .nsfw-image')) return;
-    if (isTwemojiLike(img)) return;
-
-    const isNSFW = img.getAttribute('data-nsfw') === 'true';
-    const dataSize = img.getAttribute('data-size');
-
-    const width = img.getAttribute('width');
-    const height = img.getAttribute('height');
-    const hasDimensions = width && height && !isNaN(width) && !isNaN(height) && parseInt(width) > 0 && parseInt(height) > 0;
-
-    // NSFW images without dimensions still need to be hidden — wrap
-    // them in a bare .nsfw-image span immediately. Hiding takes
-    // priority over CLS prevention for hidden content, so no deferral.
-    if (isNSFW && !hasDimensions) {
-        const wrapper = document.createElement('span');
-        wrapper.className = 'nsfw-image';
-        wrapper.setAttribute('role', 'button');
-        wrapper.setAttribute('tabindex', '0');
-        wrapper.setAttribute('aria-pressed', 'false');
-        wrapper.setAttribute('aria-label', 'Hidden image, click to reveal');
-        if (dataSize === 'small') wrapper.style.maxWidth = '25%';
-        else if (dataSize === 'medium') wrapper.style.maxWidth = '50%';
-        else if (dataSize === 'large') wrapper.style.maxWidth = '75%';
-        img.parentNode.insertBefore(wrapper, img);
-        wrapper.appendChild(img);
-        return;
-    }
-
-    // No dimensions yet. The image is probably still loading. Defer
-    // the wrap to a load listener; fixMissingImageDimensions registers
-    // its listener first, so its callback fires before ours and sets
-    // width/height on the element.
-    if (!hasDimensions) {
-        if (img.complete && img.naturalWidth > 0) {
-            // Already loaded but dimensions never landed on the element.
-            // Set them synchronously and retry.
-            img.setAttribute('width', img.naturalWidth);
-            img.setAttribute('height', img.naturalHeight);
-            img.style.aspectRatio = img.naturalWidth + '/' + img.naturalHeight;
-            return attemptWrapImage(img);
-        }
-        // Guard against stacking listeners if attemptWrapImage is
-        // called more than once for the same image.
-        if (!img._wrapPending) {
-            img._wrapPending = true;
-            img.addEventListener('load', function onLoad() {
-                img.removeEventListener('load', onLoad);
-                img._wrapPending = false;
-                attemptWrapImage(img);
-            }, { once: true });
-        }
-        return;
-    }
-
-    // --- Dimensions present. Proceed with the wrap. ---
-
-    const currentSrc = img.src;
-    const isWeserv = currentSrc.indexOf('weserv.nl') !== -1 || currentSrc.indexOf('wsrv.nl') !== -1;
-
-    let originalSrc = img.getAttribute('data-original');
-    if (!originalSrc && isWeserv) {
-        try {
-            const url = new URL(currentSrc);
-            const param = url.searchParams.get('url');
-            if (param) originalSrc = decodeURIComponent(param);
-        } catch (e) {}
-    }
-    if (!originalSrc) originalSrc = currentSrc;
-
-    // Broken weserv image that hasn't reverted yet — revert and stop.
-    // Wrapping a broken image would give the wrapper a bogus
-    // aspect-ratio. The revert changes img.src, which will trigger a
-    // fresh load event; on that pass the source is the original and
-    // the wrap proceeds normally.
-    if (isWeserv && img.complete && img.naturalWidth === 0) {
-        if (originalSrc && originalSrc !== currentSrc) {
-            img.src = originalSrc;
-            img.setAttribute('data-optimized', 'failed');
-            img.onerror = null;
-        }
-        return;
-    }
-
-    // --- Wrap in a div for CLS prevention ---
-    const wrapper = document.createElement('div');
-    wrapper.className = 'image-wrapper' + (isNSFW ? ' nsfw-image' : '');
-    if (isNSFW) {
-        wrapper.setAttribute('role', 'button');
-        wrapper.setAttribute('tabindex', '0');
-        wrapper.setAttribute('aria-pressed', 'false');
-        wrapper.setAttribute('aria-label', 'Hidden image, click to reveal');
-    }
-    wrapper.style.width = width + 'px';
-    wrapper.style.aspectRatio = width + '/' + height;
-    wrapper.style.maxWidth = '100%';
-    if (dataSize === 'small') wrapper.style.maxWidth = '25%';
-    else if (dataSize === 'medium') wrapper.style.maxWidth = '50%';
-    else if (dataSize === 'large') wrapper.style.maxWidth = '75%';
-    wrapper.style.position = 'relative';
-    wrapper.style.overflow = 'hidden';
-    img.style.width = '100%';
-    img.style.height = '100%';
-    img.style.objectFit = 'contain';
-    img.parentNode.insertBefore(wrapper, img);
-    wrapper.appendChild(img);
-
-    // Fallback for images that fail later. Only needed when the src
-    // was swapped to weserv.
-    if (isWeserv && originalSrc && originalSrc !== currentSrc) {
-        const fallbackHandler = function() {
-            if (this.src !== originalSrc) {
-                this.src = originalSrc;
-                this.setAttribute('data-optimized', 'failed');
-                this.onerror = null;
-                this.removeEventListener('error', fallbackHandler);
-            }
-        };
-        img.onerror = fallbackHandler;
-        img.addEventListener('error', fallbackHandler);
-    }
-}
-
-    // ============================================================================
-    // GLOBAL BROKEN IMAGE FIXER (runs after page load)
-    // ============================================================================
-    function fixBrokenWeservImages() {
-        const images = document.querySelectorAll('img');
-        let fixed = 0;
-        images.forEach(img => {
-            const src = img.src;
-            if (!src || (src.indexOf('weserv.nl') === -1 && src.indexOf('wsrv.nl') === -1)) return;
-            if (img.complete && img.naturalWidth === 0) {
-                // Extract original
-                let originalSrc = img.getAttribute('data-original');
-                if (!originalSrc) {
-                    try {
-                        const url = new URL(src);
-                        const param = url.searchParams.get('url');
-                        if (param) originalSrc = decodeURIComponent(param);
-                    } catch (e) {}
-                }
-                if (originalSrc && originalSrc !== src) {
-                    img.src = originalSrc;
-                    img.setAttribute('data-optimized', 'failed');
-                    img.onerror = null;
-                    fixed++;
-                }
-            }
-        });
-        if (fixed > 0) console.log('[PostsModule] Fixed ' + fixed + ' broken weserv images on page load.');
-    }
-
-    // ============================================================================
-    // GLOBAL ERROR LISTENER FOR LAZY‑LOADED IMAGES
-    // ============================================================================
-    function setupGlobalImageErrorHandler() {
-        document.addEventListener('error', function(e) {
-            const target = e.target;
-            if (target.tagName !== 'IMG') return;
-            const src = target.src;
-            if (!src || (src.indexOf('weserv.nl') === -1 && src.indexOf('wsrv.nl') === -1)) return;
-            // Check if already failed
-            if (target.complete && target.naturalWidth === 0) {
-                let originalSrc = target.getAttribute('data-original');
-                if (!originalSrc) {
-                    try {
-                        const url = new URL(src);
-                        const param = url.searchParams.get('url');
-                        if (param) originalSrc = decodeURIComponent(param);
-                    } catch (e) {}
-                }
-                if (originalSrc && originalSrc !== src) {
-                    target.src = originalSrc;
-                    target.setAttribute('data-optimized', 'failed');
-                    target.onerror = null;
-                    console.log('[PostsModule] Global error handler fixed lazy image:', originalSrc);
-                }
-            }
-        }, true); // Use capture phase to catch errors early
-    }
-
-    // ============================================================================
-    // TOOLTIPS (data-tippy-content + polling + mutation observer + auto title conversion)
-    // ============================================================================
-    function isGuest() {
-        return document.body.classList.contains('guest');
-    }
-
-    function isTippyAvailable() {
-        return typeof window.tippy === 'function';
-    }
-
-    let tippyReadyCallbacks = [];
-    let tippyPollTimer = null;
-    function whenTippyReady(cb) {
-        if (isGuest()) return;
-        if (isTippyAvailable()) { cb(); return; }
-        tippyReadyCallbacks.push(cb);
-        if (tippyPollTimer) return;
-        const start = Date.now();
-        tippyPollTimer = setInterval(function () {
-            if (isTippyAvailable()) {
-                clearInterval(tippyPollTimer);
-                tippyPollTimer = null;
-                const cbs = tippyReadyCallbacks.slice();
-                tippyReadyCallbacks = [];
-                cbs.forEach(function (fn) { try { fn(); } catch (e) {} });
-            } else if (Date.now() - start > 8000) {
-                clearInterval(tippyPollTimer);
-                tippyPollTimer = null;
-                tippyReadyCallbacks = [];
-            }
-        }, 50);
-    }
-
-    function initTippyOn(el, opts) {
-        if (!el || el._tippy || !isTippyAvailable()) return;
-        try {
-            window.tippy(el, Object.assign({
-                allowHTML: true,
-                theme: 'emerald',
-                animation: 'fade',
-                placement: 'top',
-                offset: [0, 8],
-                arrow: true,
-                appendTo: document.body,
-                delay: [200, 80],
-                touch: false
-            }, opts || {}));
-        } catch (e) { /* silent */ }
-    }
-
-    function autoTippyFromTitle(root) {
-    if (isGuest() || !isTippyAvailable()) return;
-    const scope = root || document.body;
-    const els = scope.querySelectorAll('[title]');
-    els.forEach(function (el) {
-        if (el.closest('.tippy-box')) return;
-        if (el.tagName === 'HTML' || el.tagName === 'BODY' || el.tagName === 'IFRAME') return;
-
-        const text = (el.getAttribute('title') || '').trim();
-        if (!text) return;
-
-        const tipHtml = '<div class="tip-plain">' + escapeHtml(text) + '</div>';
-
-        // Element already carries tippy content — most likely a tooltip
-        // was initialised earlier from a different title, then another
-        // module (EditorModule, etc.) updated the title attribute. The
-        // title is the fresher label, so sync tippy to match and drop
-        // the competing attribute so browsers don't also show a native
-        // tooltip underneath.
-        if (el.hasAttribute('data-tippy-content')) {
-    if (el.getAttribute('data-tippy-content') !== tipHtml) {
-        el.setAttribute('data-tippy-content', tipHtml);
-        if (el._tippy && typeof el._tippy.setContent === 'function') {
-            el._tippy.setContent(tipHtml);
-        }
-    }
-    if (!el._tippy) initTippyOn(el);   // ← fallback attach
-    el.removeAttribute('title');
-    return;
-}
-
-        if (el._tippy) return;
-
-        el.setAttribute('data-tippy-content', tipHtml);
-        el.removeAttribute('title');
-        initTippyOn(el);
-    });
-}
-
-    function initAllTippys(root) {
-        if (isGuest() || !isTippyAvailable()) return;
-        (root || document).querySelectorAll('[data-tippy-content]').forEach(function (el) {
-            initTippyOn(el);
-        });
-        autoTippyFromTitle(root);
-    }
-
-    function applyTip(el, htmlContent, options) {
-        if (!el || el._tippy) return;
-        options = options || {};
-
-        if (isGuest() || !htmlContent) {
-            if (!el.hasAttribute('title')) {
-                const text = String(htmlContent || '')
-                    .replace(/<[^>]*>/g, ' ')
-                    .replace(/\s+/g, ' ')
-                    .trim();
-                if (text) el.setAttribute('title', text);
-            }
-            return;
-        }
-
-        el.setAttribute('data-tippy-content', htmlContent);
-        if (options.placement) el.setAttribute('data-tippy-placement', options.placement);
-        if (options.interactive) el.setAttribute('data-tippy-interactive', 'true');
-        if (options.maxWidth) el.setAttribute('data-tippy-maxwidth', String(options.maxWidth));
-        if (options.hideOnClick === false) el.setAttribute('data-tippy-hideonclick', 'false');
-
-        if (isTippyAvailable()) {
-            initTippyOn(el, {
-                placement: el.getAttribute('data-tippy-placement') || 'top',
-                interactive: el.getAttribute('data-tippy-interactive') === 'true',
-                maxWidth: el.getAttribute('data-tippy-maxwidth') ? parseInt(el.getAttribute('data-tippy-maxwidth'), 10) : 320,
-                hideOnClick: el.getAttribute('data-tippy-hideonclick') !== 'false'
-            });
-        } else {
-            whenTippyReady(function () {
-                initAllTippys(el.parentNode || document);
-            });
-        }
-    }
-
-    let tooltipObserver = null;
-function setupTooltipObserver() {
-    if (isGuest()) return;
-    if (tooltipObserver) return;
-
-    tooltipObserver = new MutationObserver(function (mutations) {
-        if (!isTippyAvailable()) return;
-
-        mutations.forEach(function (mutation) {
-
-            // ------------------------------------------------------------
-            // Attribute mutation: another module re-labelled an element
-            // after tooltip init. The freshest label lives in `title`,
-            // so re-run the conversion on the element's parent scope.
-            //
-            // autoTippyFromTitle reconciles the "already has tippy
-            // content" case by syncing tippy to the new title text and
-            // dropping the (now-redundant) title attribute, which also
-            // prevents the browser's native tooltip from appearing
-            // underneath tippy's.
-            //
-            // The `!current` guard matters: autoTippyFromTitle removes
-            // the title attribute itself, which fires another attributes
-            // mutation. That removal must not re-enter the observer.
-            // ------------------------------------------------------------
-            if (mutation.type === 'attributes' && mutation.attributeName === 'title') {
-                const current = (mutation.target.getAttribute('title') || '').trim();
-                if (!current) return;                 // our own removal — ignore
-                const parent = mutation.target.parentNode || document.body;
-                autoTippyFromTitle(parent);
-                return;
-            }
-
-            // ------------------------------------------------------------
-            // Added nodes: elements that arrived already carrying
-            // data-tippy-content get tippy attached directly; elements
-            // that arrived with a bare `title` go through
-            // autoTippyFromTitle so the title → tippy-content swap is
-            // done in one place.
-            // ------------------------------------------------------------
-            mutation.addedNodes.forEach(function (node) {
-                if (node.nodeType !== Node.ELEMENT_NODE) return;
-
-                if (node.hasAttribute && node.hasAttribute('data-tippy-content')) {
-                    initTippyOn(node);
-                }
-
-                if (node.hasAttribute && node.hasAttribute('title')) {
-                    autoTippyFromTitle(node.parentNode || document.body);
-                }
-
-                if (node.querySelectorAll) {
-                    node.querySelectorAll('[data-tippy-content]').forEach(function (el) {
-                        initTippyOn(el);
-                    });
-                    node.querySelectorAll('[title]').forEach(function (el) {
-                        if (!el._tippy && !el.hasAttribute('data-tippy-content')) {
-                            const t = (el.getAttribute('title') || '').trim();
-                            if (t) {
-                                el.setAttribute(
-                                    'data-tippy-content',
-                                    '<div class="tip-plain">' + escapeHtml(t) + '</div>'
-                                );
-                                el.removeAttribute('title');
-                                initTippyOn(el);
-                            }
-                        }
-                    });
-                }
-            });
-        });
-    });
-
-    tooltipObserver.observe(document.body, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['title', 'data-tippy-content']   // ← add
-});
-}
-
-    const ROLE_DESCRIPTIONS = {
-        'founder': 'The site founder',
-        'administrator': 'Full site administration',
-        'moderator': 'Moderates content and members',
-        'global moderator': 'Moderates across all forums',
-        'developer': 'Develops and maintains the site',
-        'game dev': 'Works on game development',
-        'fan': 'Enthusiastic community member',
-        'member': 'Regular forum member'
-    };
-
-    function getRoleDescription(role) {
-        const key = (role || '').toLowerCase();
-        return ROLE_DESCRIPTIONS[key] || ('Member of the ' + role + ' group');
-    }
-
-    function buildProfileHovercardHtml(data) {
-        const user = data.apiUser || {};
-        const avatarData = getUserAvatarData(user, data.username, data.mid);
-        const profileUrl = data.mid ? '/?act=Profile&MID=' + data.mid : '#';
-
-        let avatarHtml = '';
-        if (avatarData.type === 'img') {
-            avatarHtml = '<img class="tip-avatar-img" src="' + escapeHtml(avatarData.url) + '" alt="" width="56" height="56" loading="lazy">';
-        } else {
-            avatarHtml = '<div class="tip-avatar-initial" style="background-color:#' + avatarData.bgColor + '">' + escapeHtml(avatarData.initial) + '</div>';
-        }
-
-        let groupName = data.groupText || user?.group?.name || 'Member';
-        const isFounder = user?.group && ((user.group.class?.includes('founder')) || (user.group.bodyclass?.includes('founder')));
-        if (isFounder) groupName = 'Founder';
-
-        const postCount = user?.messages ?? data.postCount ?? 0;
-        const reputation = user?.reputation ?? data.reputation ?? 0;
-
-        let joinDate = 'Unknown';
-        if (user?.registration) {
-            joinDate = new Date(user.registration).toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
-        } else if (data.joinDate) {
-            joinDate = data.joinDate;
-        }
-
-        const isOnline = (user?.status === 'online') || data.isOnline;
-        const groupClass = 'group-' + sanitizeGroupName(groupName);
-
-        return '<div class="tip-profile ' + groupClass + '">' +
-            '<div class="tip-profile-header">' +
-                '<div class="tip-profile-avatar">' + avatarHtml + '</div>' +
-                '<div class="tip-profile-names">' +
-                    '<a class="tip-profile-username" href="' + escapeHtml(profileUrl) + '">' + escapeHtml(data.username) + '</a>' +
-                    '<span class="tip-profile-group">' + escapeHtml(groupName) + '</span>' +
-                '</div>' +
-                '<span class="tip-profile-status ' + (isOnline ? 'online' : 'offline') + '"></span>' +
-            '</div>' +
-            '<div class="tip-profile-stats">' +
-                '<div class="tip-profile-stat"><i class="fa-regular fa-message"></i><span class="tip-profile-stat-value">' + formatNumber(postCount) + '</span><span class="tip-profile-stat-label">posts</span></div>' +
-                '<div class="tip-profile-stat"><i class="fa-regular fa-thumbs-up"></i><span class="tip-profile-stat-value">' + formatNumber(reputation) + '</span><span class="tip-profile-stat-label">rep</span></div>' +
-                '<div class="tip-profile-stat"><i class="fa-regular fa-user-plus"></i><span class="tip-profile-stat-value">' + escapeHtml(joinDate) + '</span><span class="tip-profile-stat-label">joined</span></div>' +
-            '</div>' +
-            '<div class="tip-profile-footer"><a class="tip-profile-link" href="' + escapeHtml(profileUrl) + '">View Profile <i class="fa-regular fa-angle-right"></i></a></div>' +
-        '</div>';
-    }
-
-    function attachTips(card, data) {
-        if (!card || !data) return;
-
-        const hovercardHtml = buildProfileHovercardHtml(data);
-        const profileFallback = 'View profile of ' + data.username;
-        [card.querySelector('.avatar-link'), card.querySelector('.user-profile-link')].forEach(el => {
-            if (!el) return;
-            applyTip(el, hovercardHtml || profileFallback, {
-                placement: 'right-start',
-                interactive: true,
-                maxWidth: 300,
-                delay: [250, 80],
-                hideOnClick: false
-            });
+        html = html.replace(/\[size=([^\]]+)\](.*?)\[\/size\]/gis, function (_, sz, content) {
+            var n = parseInt(sz, 10);
+            if (isNaN(n)) n = 14;
+            n = Math.max(10, Math.min(30, n));
+            return '<span style="font-size:' + n + 'px">' + content + '</span>';
         });
 
-        const postNumberEl = card.querySelector('.post-number');
-        if (postNumberEl) {
-            const num = data.postNumber;
-            applyTip(postNumberEl,
-                '<div class="tip-info"><div class="tip-info-title"><i class="fa-regular fa-hashtag"></i>Post #' + num + '</div><div class="tip-info-text">Use the share button in the post header to copy a direct link.</div></div>',
-                { placement: 'bottom' });
-        }
-
-        const timeEl = card.querySelector('.post-time time');
-        if (timeEl && data.postDate) {
-            const abs = data.postDate.toLocaleString(undefined, {
-                weekday: 'long', year: 'numeric', month: 'long',
-                day: 'numeric', hour: '2-digit', minute: '2-digit'
-            });
-            applyTip(timeEl,
-                '<div class="tip-info"><div class="tip-info-title"><i class="fa-regular fa-calendar"></i>' + escapeHtml(abs) + '</div><div class="tip-info-text">Posted ' + escapeHtml(data.relativeTime || '') + '</div></div>',
-                { placement: 'bottom' });
-        }
-
-        const blogDateEl = card.querySelector('.blog-date');
-        if (blogDateEl && data.absoluteDate) {
-            applyTip(blogDateEl,
-                '<div class="tip-info"><div class="tip-info-title"><i class="fa-regular fa-calendar"></i>' + escapeHtml(data.absoluteDate) + '</div><div class="tip-info-text">Publication date</div></div>',
-                { placement: 'bottom' });
-        }
-
-        const roleBadge = card.querySelector('.role-badge');
-        if (roleBadge) {
-            const roleText = roleBadge.textContent.trim();
-            const desc = getRoleDescription(roleText);
-            applyTip(roleBadge,
-                '<div class="tip-info"><div class="tip-info-title">' + escapeHtml(roleText) + '</div><div class="tip-info-text">' + escapeHtml(desc) + '</div></div>',
-                { placement: 'top' });
-        }
-
-        const rankEl = card.querySelector('.user-rank');
-        if (rankEl) {
-            applyTip(rankEl,
-                '<div class="tip-info"><div class="tip-info-title">Rank</div><div class="tip-info-text">Based on activity and post count.</div></div>',
-                { placement: 'top' });
-        }
-
-        const editEl = card.querySelector('.post-edit-info');
-        if (editEl && data.editInfo) {
-            const editor = data.editInfo.editor || 'someone';
-            const rawDate = data.editInfo.rawDate;
-            const abs = rawDate ? rawDate.toLocaleString() : '';
-            applyTip(editEl,
-                '<div class="tip-info"><div class="tip-info-title"><i class="fa-regular fa-pen-to-square"></i>Edited by ' + escapeHtml(editor) + '</div><div class="tip-info-text">' + escapeHtml(abs) + '</div></div>',
-                { placement: 'top' });
-        }
-
-        const ipBtn = card.querySelector('.post-ip-toggle');
-        if (ipBtn && data.ipInfo) {
-            applyTip(ipBtn, IP_TIP_HTML, { placement: 'top' });
-        }
-
-        const userTags = card.querySelectorAll('.user-tag');
-        userTags.forEach(tag => {
-            if (tag._tippy || tag.hasAttribute('data-tippy-content')) return;
-            const uid = tag.getAttribute('data-uid');
-            const username = tag.getAttribute('data-username') || tag.textContent.trim().replace(/^@/, '');
-            if (!uid) return;
-
-            if (isGuest()) {
-                tag.setAttribute('title', 'View profile of ' + username);
-                return;
+        html = html.replace(
+            /<span[^>]*\bff-inline-code\b[^>]*>([\s\S]*?)<\/span>/gis,
+            function (_, content) {
+                var decoded = decodeHtmlEntities(content);
+                return '<code>' + escapeHtml(decoded) + '</code>';
             }
+        );
 
-            fetchUserData(uid).then(user => {
-                const tagData = {
-                    mid: uid,
-                    username: username,
-                    apiUser: user,
-                    groupText: user?.group?.name || 'Member',
-                    postCount: user?.messages ?? 0,
-                    reputation: user?.reputation ?? 0,
-                    isOnline: user?.status === 'online'
-                };
-                const html = buildProfileHovercardHtml(tagData);
-                applyTip(tag, html, {
-                    placement: 'top',
-                    interactive: true,
-                    maxWidth: 300,
-                    delay: [250, 80],
-                    hideOnClick: false
-                });
-            }).catch(() => {
-                tag.setAttribute('title', 'View profile of ' + username);
-            });
-        });
-    }
-
-    // ============================================================================
-    // LIGHTGALLERY INITIALIZATION
-    // ============================================================================
-    function initModernLightGallery() {
-        if (typeof lightGallery === 'undefined') {
-            setTimeout(initModernLightGallery, 100);
-            return;
-        }
-
-        const validPages = ['topic', 'send', 'blog', 'search'];
-        if (!validPages.includes(document.body.id)) return;
-
-        const cards = document.querySelectorAll(
-    '#' + CONFIG.CONTAINER_ID + ' .post-card, #modern-summary-container .post-card'
-);
-
-        cards.forEach(card => {
-            if (card.dataset.lgInit === 'true') return;
-
-            const images = card.querySelectorAll(
-                '.post-message img[src], .quote-content img[src], .spoiler-content img[src]'
-            );
-
-            let hasValidImages = false;
-            const initTime = Date.now();
-            let idx = 0;
-
-            images.forEach(img => {
-    if (img.getAttribute('data-nsfw') === 'true') return;
-    // Use the same detection the wrap pipeline uses, so forum
-    // emoticons and shortcode- or smiley-alt images are excluded
-    // regardless of whether twemoji has run yet.
-    if (isTwemojiLike(img)) return;
-    if (img.closest('.modern-embedded-link')) return;
-    if (img.dataset.src) return;
-
-                const link = img.closest('a');
-                if (link) {
-                    const href = link.getAttribute('href') || '';
-                    if (img.src.startsWith('https://www.google.com/s2/favicons')) return;
-                    if (href && href !== img.src) return;
-                }
-
-                let fullSizeSrc = img.getAttribute('data-original');
-                if (!fullSizeSrc) {
-                    const src = img.src;
-                    if (src.indexOf('weserv.nl') !== -1 || src.indexOf('wsrv.nl') !== -1) {
-                        try {
-                            const url = new URL(src);
-                            const param = url.searchParams.get('url');
-                            if (param) fullSizeSrc = decodeURIComponent(param);
-                        } catch (e) {}
-                    }
-                }
-                if (!fullSizeSrc) fullSizeSrc = img.src;
-
-                img.dataset.src = fullSizeSrc;
-                img.dataset.thumb = img.src;
-                if (!img.dataset.lgId) img.dataset.lgId = `lg-${initTime}-${idx++}`;
-
-                if (img.naturalWidth && img.naturalHeight) {
-                    img.dataset.lgSize = `${img.naturalWidth}-${img.naturalHeight}`;
-                } else {
-                    const probe = new Image();
-                    probe.onload = () => {
-                        img.dataset.lgSize = `${probe.naturalWidth}-${probe.naturalHeight}`;
-                    };
-                    probe.onerror = () => {
-                        const w = img.getAttribute('width') || '1920';
-                        const h = img.getAttribute('height') || '1080';
-                        img.dataset.lgSize = `${w}-${h}`;
-                    };
-                    probe.src = fullSizeSrc;
-                }
-
-                hasValidImages = true;
-            });
-
-            if (!hasValidImages) return;
-
-            try {
-                lightGallery(card, {
-                    selector: 'img[data-src]',
-                    plugins: [lgZoom, lgThumbnail, lgFullscreen, lgAutoplay, lgHash, lgShare],
-                    speed: 300,
-                    download: true,
-                    counter: true,
-                    enableDrag: true,
-                    enableSwipe: true,
-                    hash: true,
-                    autoplay: true,
-                    autoplayControls: true,
-                    thumbnail: true,
-                    animateThumb: true,
-                    showThumbByDefault: true,
-                    toggleThumb: true,
-                    exThumbImage: 'data-thumb',
-                    hideBarsDelay: 2000,
-                    hideControlOnEnd: false,
-                    addClass: 'lg-custom',
-                    dynamic: false,
-                    debug: false,
-                    allowMediaOverlap: true,
-                    mousewheel: true,
-                    closable: true,
-                    closeOnTap: true,
-                    showCloseIcon: true,
-                    escKey: true,
-                    preload: 2,
-                    loop: true,
-                    slideEndAnimation: true,
-                    hideScrollbar: true,
-                    resetScrollPosition: true,
-                    actualSize: true,
-                    alignThumbnails: 'middle',
-                    enableThumbDrag: true,
-                    enableThumbSwipe: true,
-                    progressBar: true,
-                    slideShowInterval: 3820,
-                    mobileSettings: {
-                        controls: true,
-                        showCloseIcon: true,
-                        download: true
-                    }
-                });
-                card.dataset.lgInit = 'true';
-            } catch (e) {
-                console.error('[PostsModule] lightGallery init failed:', e);
-            }
-        });
-    }
-
-    function waitForLightGallery() {
-        if (
-            typeof lightGallery !== 'undefined' &&
-            typeof lgZoom !== 'undefined' &&
-            typeof lgThumbnail !== 'undefined' &&
-            typeof lgFullscreen !== 'undefined' &&
-            typeof lgAutoplay !== 'undefined' &&
-            typeof lgHash !== 'undefined' &&
-            typeof lgShare !== 'undefined'
-        ) {
-            const run = () => setTimeout(initModernLightGallery, 300);
-            if (typeof requestIdleCallback === 'function') {
-                requestIdleCallback(run);
-            } else {
-                run();
-            }
-        } else {
-            setTimeout(waitForLightGallery, 100);
-        }
-    }
-
-    // ============================================================================
-    // REACTION POPUP — legacy trigger + modern popup
-    //   CSS-driven visuals (see .custom-reaction-popup in modern-forum.css)
-    //   Anchored to the clicked button via positionReactionPopup; popup
-    //   is absolute-positioned, coordinates converted from viewport to
-    //   document space so it scrolls with the button.
-    //   The picked reaction carries .is-picked (from the legacy
-    //   st-emoji-on class) and renders with an accent ring + dot.
-    // ============================================================================
-
-    function getDefaultEmojis() {
-        return [
-            { name: 'kekw', alt: ':kekw:', src: '', rid: '10' },
-            { name: 'rofl', alt: ':rofl:', src: '', rid: '1' }
-        ];
-    }
-
-    // Anchors the popup to the button and clamps to the viewport.
-// Must be called AFTER the popup is in the DOM — getBoundingClientRect
-// returns zeros for detached nodes.
-function positionReactionPopup(popup, anchorEl) {
-    const anchorRect = anchorEl.getBoundingClientRect();
-    const popupRect = popup.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const margin = 8;
-    const gap = 6;
-    const sx = window.scrollX || window.pageXOffset;
-    const sy = window.scrollY || window.pageYOffset;
-
-    // Preferred: below the anchor, left-aligned — all in viewport coords
-    let vLeft = anchorRect.left;
-    let vTop = anchorRect.bottom + gap;
-
-    // Horizontal clamp
-    if (vLeft + popupRect.width > vw - margin) {
-        vLeft = vw - popupRect.width - margin;
-    }
-    if (vLeft < margin) vLeft = margin;
-
-    // Vertical: below if it fits; flip above if it doesn't; clamp as last resort
-    if (vTop + popupRect.height > vh - margin) {
-        const above = anchorRect.top - popupRect.height - gap;
-        vTop = (above >= margin) ? above : Math.max(margin, vh - popupRect.height - margin);
-    }
-
-    // Convert viewport coords to document coords before assigning
-    popup.style.left = (vLeft + sx) + 'px';
-    popup.style.top = (vTop + sy) + 'px';
-}
-    
-    function createCustomReactionPopup(buttonElement, postId) {
-    if (activePopup) {
-        activePopup.remove();
-        activePopup = null;
-        document.removeEventListener('click', activePopupClickHandler);
-    }
-
-    // Trigger the legacy widget so it reveals its emoji list for us to read
-    const originalPost = document.getElementById(CONFIG.POST_ID_PREFIX + postId);
-    if (originalPost) {
-        const emojiContainer = originalPost.querySelector('.st-emoji-container');
-        if (emojiContainer) {
-            const previewTrigger = emojiContainer.querySelector('.st-emoji-preview');
-            if (previewTrigger) {
-                previewTrigger.style.display = 'block';
-                previewTrigger.click();
-                previewTrigger.style.display = '';
-            }
-        }
-    }
-
-    // Loading state — CSS provides the visuals, JS only sets position
-    const loadingPopup = document.createElement('div');
-    loadingPopup.className = 'custom-reaction-popup loading';
-    loadingPopup.textContent = 'Loading reactions…';
-    document.body.appendChild(loadingPopup);
-    positionReactionPopup(loadingPopup, buttonElement);
-
-    setTimeout(() => {
-        const originalPopup = document.querySelector('.st-emoji-pop');
-        let emojis = [];
-        if (originalPopup) {
-            originalPopup.querySelectorAll('.st-emoji-content').forEach(el => {
-                const dataFui = el.getAttribute('data-fui');
-                const img = el.querySelector('img');
-                const imgSrc = img ? img.getAttribute('src') : '';
-                const imgAlt = img ? img.getAttribute('alt') : '';
-                let name = dataFui ? dataFui.replace(/:/g, '') : '';
-                if (!name && imgAlt) name = imgAlt.replace(/:/g, '');
-                    emojis.push({
-                    name,
-                    alt: dataFui || imgAlt,
-                    src: imgSrc,
-                    rid: el.getAttribute('data-rid'),
-                    isOn: el.classList.contains('st-emoji-on')
-                });
-            });
-        }
-        loadingPopup.remove();
-        if (emojis.length === 0) emojis = getDefaultEmojis();
-
-        const popup = document.createElement('div');
-        popup.className = 'custom-reaction-popup';
-        popup.setAttribute('role', 'menu');
-        popup.setAttribute('aria-label', 'Reactions');
-
-        const emojiGrid = document.createElement('div');
-        emojiGrid.className = 'custom-emoji-grid';
-
-        emojis.forEach(emoji => {
-            const emojiItem = document.createElement('div');
-emojiItem.className = 'custom-emoji-item' + (emoji.isOn ? ' is-picked' : '');
-emojiItem.setAttribute('role', 'menuitemcheckbox');
-emojiItem.setAttribute('aria-checked', emoji.isOn ? 'true' : 'false');
-emojiItem.setAttribute('tabindex', '0');
-emojiItem.setAttribute('title', emoji.alt || ':' + emoji.name + ':');
-emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
-
-            const img = document.createElement('img');
-            img.src = emoji.src || ('https://images.weserv.nl/?url=https://upload.forumfree.net/i/fc11517378/emojis/' + encodeURIComponent(emoji.name) + '.png&output=webp&maxage=1y&q=90&il&af&l=9');
-            img.alt = emoji.alt || ':' + emoji.name + ':';
-            img.loading = 'lazy';
-            img.width = 32;
-            img.height = 32;
-            img.onerror = function () {
-                if (!this.src.includes('twemoji')) {
-                    this.src = 'https://twemoji.maxcdn.com/v/latest/svg/1f606.svg';
-                }
-            };
-            emojiItem.appendChild(img);
-
-            const activate = function (e) {
-                if (e) { e.preventDefault(); e.stopPropagation(); }
-                const livePopup = document.querySelector('.st-emoji-pop');
-                if (livePopup) {
-                    const reactionElements = livePopup.querySelectorAll('.st-emoji-content');
-                    let found = false;
-                    for (const el of reactionElements) {
-                        const dataFui = el.getAttribute('data-fui');
-                        const imgEl = el.querySelector('img');
-                        const imgAlt = imgEl ? imgEl.getAttribute('alt') : '';
-                        if (dataFui === emoji.alt || imgAlt === emoji.alt ||
-                            dataFui === ':' + emoji.name + ':' ||
-                            (emoji.rid && el.getAttribute('data-rid') === emoji.rid)) {
-                            el.click();
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found && reactionElements.length > 0) reactionElements[0].click();
-                }
-                popup.remove();
-                activePopup = null;
-                document.removeEventListener('click', activePopupClickHandler);
-                setTimeout(() => refreshReactionDisplay(postId), CONFIG.REACTION_DELAY);
-            };
-
-            emojiItem.addEventListener('click', activate);
-            emojiItem.addEventListener('keydown', function (e) {
-                if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
-                    activate(e);
-                }
-            });
-
-            emojiGrid.appendChild(emojiItem);
-        });
-
-        popup.appendChild(emojiGrid);
-        document.body.appendChild(popup);
-        positionReactionPopup(popup, buttonElement);
-        activePopup = popup;
-        document.addEventListener('click', activePopupClickHandler);
-    }, 200);
-}
-    
-    function activePopupClickHandler(e) {
-        if (activePopup && !activePopup.contains(e.target) && !e.target.closest('.reaction-btn')) {
-            activePopup.remove();
-            activePopup = null;
-            document.removeEventListener('click', activePopupClickHandler);
-        }
-    }
-
-    function handleReactionCountClick(pid) {
-        const originalPost = document.getElementById(CONFIG.POST_ID_PREFIX + pid);
-        if (!originalPost) return;
-        const emojiContainer = originalPost.querySelector('.st-emoji-container');
-        if (!emojiContainer) return;
-        const counter = emojiContainer.querySelector('.st-emoji-counter');
-        if (!counter) return;
-        counter.style.visibility = 'visible';
-        counter.style.opacity = '1';
-        counter.style.position = 'relative';
-        counter.style.zIndex = '9999';
-        counter.click();
-        setTimeout(() => {
-            counter.style.visibility = '';
-            counter.style.opacity = '';
-            counter.style.position = '';
-        }, 500);
-    }
-
-    function generateReactionButtons(data) {
-        if (!data.hasReactions || data.reactionCount === 0) {
-            return '<button class="reaction-btn reaction-add-btn" aria-label="Add a reaction" data-pid="' + data.postId + '"><i class="fa-regular fa-face-smile" aria-hidden="true"></i></button>';
-        }
-        const reactionMap = new Map();
-        for (const r of data.reactions) {
-            if (reactionMap.has(r.src)) {
-                reactionMap.get(r.src).count++;
-            } else {
-                reactionMap.set(r.src, { src: r.src, alt: r.alt, name: r.name, count: 1 });
-            }
-        }
-        let html = '<div class="reactions-container" data-pid="' + data.postId + '">';
-        reactionMap.forEach(r => {
-            html += '<button class="reaction-btn reaction-with-image" title="' + escapeHtml(r.name || 'Reaction') + '" data-pid="' + data.postId + '"><img src="' + r.src + '" alt="' + escapeHtml(r.alt || 'reaction') + '" width="18" height="18" loading="lazy"><span class="reaction-count">' + r.count + '</span></button>';
-        });
-        html += '</div>';
+        html = html.replace(/\[EMAIL\](.*?)\[\/EMAIL\]/gi, '<a href="mailto:$1">$1</a>');
         return html;
     }
 
-    function sanitizeGroupName(groupName) {
-        if (!groupName) return 'unknown';
-        return groupName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-    }
+    async function legacyToHtmlAsync(legacy) {
+        if (!legacy) return '';
 
-    function formatNumber(num) {
-        return (num || 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-    }
-
-    function resolveGroupBadge(user, fallbackName) {
-    const groupNameRaw = user?.group?.name || fallbackName || 'Member';
-    const isFounder = user?.group && (
-        user.group.class?.includes('founder') ||
-        user.group.bodyclass?.includes('founder')
-    );
-    if (isFounder) {
-        return { roleClass: 'role-badge founder', groupName: 'Founder' };
-    }
-    const key = groupNameRaw.toLowerCase();
-    const classMap = {
-        'administrator':    'admin',
-        'global moderator': 'global-moderator',
-        'moderator':        'moderator',
-        'developer':        'developer',
-        'game dev':         'game-dev',
-        'fan':              'fan',
-    };
-    return {
-        roleClass: 'role-badge ' + (classMap[key] || 'member'),
-        groupName: isFounder ? 'Founder' : groupNameRaw,
-    };
-}
-
-    // ============================================================================
-    // GENERATE MODERN CARD
-    //
-    // The card carries a dedicated <div class="anchor"><a id="entry<postId>">
-    // as its first child, mirroring the legacy markup. That makes the
-    // anchor the canonical fragment target for #entry<postId> — the
-    // article itself no longer holds the id, so scroll-margin-top on
-    // .anchor handles sticky-header offset without touching card layout,
-    // and native fragment navigation lands on a zero-size element right
-    // at the top of the card. stripLegacyEntryAnchors ensures no legacy
-    // <a> competes for the same id.
-    //
-    // aria-labelledby was previously set to "post-title-<postId>", which
-    // pointed at nothing (the id was never emitted anywhere). Removed.
-    // ============================================================================
-    function generateModernPost(data) {
-        if (!data) return '';
-        const user = data.apiUser;
-        const username = data.username;
-        const userId = data.mid;
-        const isOnline = (user?.status === 'online') || data.isOnline;
-        const statusClass = isOnline ? 'online' : 'offline';
-        const statusText = isOnline ? 'Online' : 'Offline';
-        const profileUrl = userId ? '/?act=Profile&MID=' + userId : '#';
-        const avatarData = getUserAvatarData(user, username, userId);
-        let avatarHtml = '';
-        if (avatarData.type === 'img') {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><img class="avatar-circle" src="' + escapeHtml(avatarData.url) + '" alt="Avatar of ' + escapeHtml(username) + '" width="' + CONFIG.AVATAR_SIZE + '" height="' + CONFIG.AVATAR_SIZE + '" loading="lazy"></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
-        } else {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><div class="initial-avatar" style="background-color: #' + avatarData.bgColor + ';" data-initial="' + escapeHtml(avatarData.initial) + '">' + escapeHtml(avatarData.initial) + '</div></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
-        }
-
-        let groupName = data.groupText || user?.group?.name || 'Member';
-        let roleClass = 'role-badge';
-        const isFounder = user?.group && ((user.group.class?.includes('founder')) || (user.group.bodyclass?.includes('founder')));
-        const groupKey = groupName.toLowerCase();
-        if (isFounder) { roleClass += ' founder'; groupName = 'Founder'; }
-        else if (groupKey === 'administrator') roleClass += ' admin';
-        else if (groupKey === 'global moderator') roleClass += ' global-moderator';
-        else if (groupKey === 'moderator') roleClass += ' moderator';
-        else if (groupKey === 'developer') roleClass += ' developer';
-        else if (groupKey === 'game dev') roleClass += ' game-dev';
-        else if (groupKey === 'fan') roleClass += ' fan';
-        else roleClass += ' member';
-        const groupCssClass = 'group-' + sanitizeGroupName(groupName);
-
-        const postCount = user?.messages ?? data.postCount;
-        const reputation = user?.reputation ?? data.reputation;
-        let joinDateFormatted = 'Unknown join date';
-        if (user?.registration) {
-            const date = new Date(user.registration);
-            joinDateFormatted = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-        } else if (data.joinDate) {
-            joinDateFormatted = data.joinDate;
-        }
-
-        let likeButton = '';
-        if (!data.hideFooter && !data.isMessage) {
-            likeButton = '<button class="reaction-btn like-btn" aria-label="Like this post" data-pid="' + data.postId + '"><i class="fa-regular fa-thumbs-up like-icon" aria-hidden="true"></i>';
-            if (data.likes > 0) likeButton += '<span class="like-count like-count-display">' + data.likes + '</span>';
-            likeButton += '</button>';
-        }
-
-        let reactionsHtml = '';
-        if (!data.isMemberPostsPage && !data.hideFooter && !data.isMessage) {
-            reactionsHtml = generateReactionButtons({
-                postId: data.postId,
-                hasReactions: data.hasReactions,
-                reactionCount: data.reactionCount,
-                reactions: data.reactions
-            });
-        }
-
-        let editHtml = '';
-        if (data.editInfo?.relative) {
-            const editDate = data.editInfo.rawDate;
-            const isoEdit = editDate ? editDate.toISOString() : '';
-            const titleEdit = editDate ? editDate.toLocaleString() : '';
-            editHtml = '<div class="post-edit-info"><i class="fa-regular fa-pen-to-square" aria-hidden="true"></i> Edited <time datetime="' + isoEdit + '" title="' + escapeHtml(titleEdit) + '">' + escapeHtml(data.editInfo.relative) + '</time></div>';
-        }
-
-        const signatureHtml = data.signatureHtml ? '<div class="post-signature">' + data.signatureHtml + '</div>' : '';
-        const ipHtml = buildPostIpHtml(data.ipInfo);
-        const postTimeHtml = '<div class="post-time"><time datetime="' + (data.postDate ? data.postDate.toISOString() : '') + '">' + escapeHtml(data.relativeTime) + '</time></div>';
-
-        let actionsHtml = '';
-        if (!data.hideActions && !data.isMemberPostsPage) {
-            if (data.availableActions?.quote) actionsHtml += '<button class="action-icon" title="Quote" aria-label="Quote this post" data-action="quote" data-pid="' + data.postId + '"><i class="fa-regular fa-quote-left"></i></button>';
-if (data.availableActions?.edit) actionsHtml += '<button class="action-icon" title="Edit" aria-label="Edit this post" data-action="edit" data-pid="' + data.postId + '"><i class="fa-regular fa-pen-to-square"></i></button>';
-if (data.availableActions?.share) actionsHtml += '<button class="action-icon" title="Share" aria-label="Share this post" data-action="share" data-pid="' + data.postId + '"><i class="fa-regular fa-share-nodes"></i></button>';
-if (data.availableActions?.report) actionsHtml += '<button class="action-icon report-action" title="Report" aria-label="Report this post" data-action="report" data-pid="' + data.postId + '"><i class="fa-regular fa-circle-exclamation"></i></button>';
-            if (data.isMessage && data.availableActions?.reply && data.replyHref) {
-                actionsHtml += '<a href="' + escapeHtml(data.replyHref) + '" class="action-icon" title="Reply" aria-label="Reply"><i class="fa-regular fa-reply"></i></a>';
-            }
-if (data.availableActions?.delete) actionsHtml += '<button class="action-icon delete-action" title="Delete" aria-label="Delete this post" data-action="delete" data-pid="' + data.postId + '"><i class="fa-regular fa-trash-can"></i></button>';
-        }
-
-        let memberActionsHtml = '';
-        if (data.isMemberPostsPage && (data.topicLink || data.forumLink)) {
-            memberActionsHtml = '<div class="post-member-actions">';
-            if (data.topicLink) memberActionsHtml += '<button class="action-icon member-topic-link" title="Go to topic" aria-label="Go to topic" data-topic-url="' + escapeHtml(data.topicLink) + '"><i class="fa-regular fa-message" aria-hidden="true"></i></button>';
-            if (data.forumLink) memberActionsHtml += '<button class="action-icon member-forum-link" title="Go to forum" aria-label="Go to forum" data-forum-url="' + escapeHtml(data.forumLink) + '"><i class="fa-regular fa-folder" aria-hidden="true"></i></button>';
-            memberActionsHtml += '</div>';
-        }
-
-        const statsHtml = '<div class="user-rank"><i class="' + (data.rankIconClass || 'fa-medal fa-regular') + '" aria-hidden="true"></i> ' + (data.userTitle || 'Member') + '</div>' +
-            '<div class="user-posts"><i class="fa-regular fa-message"></i> ' + formatNumber(postCount) + ' posts</div>' +
-            (!data.isMemberPostsPage && !data.isMessage ? '<div class="user-reputation"><i class="fa-regular fa-thumbs-up"></i> ' + formatNumber(reputation) + ' rep</div>' : '') +
-            '<div class="user-joined"><i class="fa-regular fa-user-plus"></i> ' + joinDateFormatted + '</div>';
-
-        const headerActionsHtml = actionsHtml ? '<div class="post-actions">' + actionsHtml + '</div>' : '';
-
-        let footerHtml = '';
-        if (!data.hideFooter) {
-            let messageActionsHtml = '';
-            if (data.isMessage && (data.availableActions?.friend || data.availableActions?.block)) {
-                messageActionsHtml = '<div class="post-message-actions">';
-                if (data.availableActions.friend) messageActionsHtml += '<button class="action-icon" title="Add as friend" aria-label="Add as Friend" data-action="friend" data-pid="' + data.postId + '"><i class="fa-regular fa-user-plus"></i></button>';
-                if (data.availableActions.block) messageActionsHtml += '<button class="action-icon" title="Block user" aria-label="Block User" data-action="block" data-pid="' + data.postId + '"><i class="fa-regular fa-ban"></i></button>';
-                messageActionsHtml += '</div>';
-            }
-            footerHtml = '<footer class="post-footer"><div class="post-reactions">' + likeButton + reactionsHtml + '</div>' + memberActionsHtml + messageActionsHtml + ipHtml + '</footer>';
-        }
-
-        const receiptClass = data.isReadReceipt ? ' is-read-receipt' : '';
-        return '<article class="post-card ' + groupCssClass + receiptClass + '"' +
-            ' data-original-id="' + (data.originalIdPrefix || CONFIG.POST_ID_PREFIX) + data.postId + '"' +
-            ' data-post-id="' + data.postId + '">' +
-            '<div class="anchor"><a id="entry' + data.postId + '"></a></div>' +
-            '<header class="post-card-header"><div class="post-meta"><div class="post-number"><i class="fa-regular fa-hashtag" aria-hidden="true"></i> ' + data.postNumber + '</div>' + postTimeHtml + '</div>' + headerActionsHtml + '</header>' +
-            '<div class="post-card-body"><div class="avatar-modern">' + avatarHtml + '</div>' +
-            '<div class="post-user-info"><div class="user-name"><a href="' + profileUrl + '" class="user-profile-link">' + escapeHtml(username) + '</a></div>' +
-            '<div class="user-group"><span class="' + roleClass + '">' + escapeHtml(groupName) + '</span></div>' +
-            '<div class="user-stats">' + statsHtml + '</div></div></div>' +
-            '<div class="post-content"><div class="post-message">' + data.contentHtml + editHtml + '</div>' + signatureHtml + '</div>' +
-            footerHtml + '</article>';
-    }
-
-    // ============================================================================
-    // FAVICON INJECTION
-    // ============================================================================
-    const faviconCache = new Map();
-
-function resolveFaviconUrl(domain) {
-    if (faviconCache.has(domain)) return faviconCache.get(domain);
-
-    const promise = new Promise((resolve) => {
-        // Check if it's a multi-tenant subdomain (e.g., patestt.forumcommunity.net)
-        let rootDomain = null;
-        for (const root of MULTI_TENANT_DOMAINS) {
-            if (domain !== root && domain.endsWith('.' + root)) {
-                rootDomain = root;
-                break;
-            }
-        }
-
-        // If it's not a subdomain, just use Google's API directly
-        if (!rootDomain) {
-            return resolve(`https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`);
-        }
-
-        // It IS a subdomain. Let's probe the subdomain's direct /favicon.ico
-        const probe = new Image();
-        probe.src = `https://${domain}/favicon.ico`;
-        
-        probe.onload = () => {
-            // Success! The subdomain has its own custom favicon.
-            // (We check naturalWidth to ignore empty 0x0 responses)
-            if (probe.naturalWidth > 0) {
-                resolve(`https://${domain}/favicon.ico`);
-            } else {
-                resolve(`https://www.google.com/s2/favicons?domain=${encodeURIComponent(rootDomain)}&sz=32`);
-            }
-        };
-        
-        probe.onerror = () => {
-            // Failed (404). Fallback to the root domain's Google favicon.
-            resolve(`https://www.google.com/s2/favicons?domain=${encodeURIComponent(rootDomain)}&sz=32`);
-        };
-    });
-
-    faviconCache.set(domain, promise);
-    return promise;
-}
-    
-    function applyFaviconsToMessageLinks(container) {
-    if (!container) return;
-    
-    const links = container.querySelectorAll('.post-message a[href]');
-    
-    for (const link of links) {
-        if (link.closest('.attachment-actions')) continue;
-        if (link.classList.contains('attachment-download-btn') || link.classList.contains('attachment-view-btn')) continue;
-        if (link.querySelector('img')) continue;
-        if (link.classList.contains('user-tag')) continue;
-        if (link.classList.contains('link-preview-link')) continue; 
-        
-        try {
-            let domain = extractDomain(link.href);
-            const text = link.textContent.trim();
-            const textDomainMatch = text.match(/^(?:https?:\/\/)?(?:www\.)?([a-z0-9.-]+\.[a-z]{2,})/i);
-            
-            if (textDomainMatch && textDomainMatch[1]) {
-                const textDomain = textDomainMatch[1].toLowerCase();
-                const urlObj = new URL(link.href);
-                const SHORTENERS = ['t.co', 'bit.ly', 'goo.gl', 'tinyurl.com', 'ow.ly', 'is.gd', 'buff.ly'];
-                
-                if (SHORTENERS.includes(urlObj.hostname) || textDomain !== domain) {
-                    domain = textDomain;
-                    if (SHORTENER_MAP[domain]) domain = SHORTENER_MAP[domain];
-                }
-            }
-
-            // --- NEW: Resolve the favicon asynchronously ---
-            resolveFaviconUrl(domain).then(faviconUrl => {
-                // Ensure the link is still in the DOM before applying (in case of rapid navigation)
-                if (!link.isConnected) return;
-                
-                link.style.backgroundImage = 'url("' + faviconUrl + '")';
-                link.style.backgroundRepeat = 'no-repeat';
-                link.style.backgroundPosition = 'left center';
-                link.style.backgroundSize = '16px 16px';
-                link.style.paddingLeft = '22px';
-                link.style.display = 'inline';
-                link.classList.add('has-favicon');
-            });
-            
-        } catch (e) {}
-    }
-}
-    // ============================================================================
-    // REFRESH FUNCTIONS
-    // ============================================================================
-    function refreshLikeDisplay(postId) {
-        const originalPost = document.getElementById(CONFIG.POST_ID_PREFIX + postId);
-        if (!originalPost) return;
-        const pointsPos = originalPost.querySelector('.points .points_pos');
-        const newLikeCount = pointsPos ? parseInt(pointsPos.textContent) || 0 : 0;
-        const modernCard = document.querySelector('.post-card[data-original-id="' + CONFIG.POST_ID_PREFIX + postId + '"]');
-        if (!modernCard) return;
-        const likeBtn = modernCard.querySelector('.like-btn');
-        if (!likeBtn) return;
-        const likeCountSpan = likeBtn.querySelector('.like-count-display');
-        if (newLikeCount > 0) {
-            if (likeCountSpan) {
-                likeCountSpan.textContent = newLikeCount;
-            } else {
-                const newSpan = document.createElement('span');
-                newSpan.className = 'like-count like-count-display';
-                newSpan.textContent = newLikeCount;
-                likeBtn.appendChild(newSpan);
-            }
-        } else if (likeCountSpan) {
-            likeCountSpan.remove();
-        }
-    }
-
-    function refreshReactionDisplay(postId) {
-        const originalPost = document.getElementById(CONFIG.POST_ID_PREFIX + postId);
-        if (!originalPost) return;
-        const reactionData = getReactionData(originalPost);
-        const modernCard = document.querySelector('.post-card[data-original-id="' + CONFIG.POST_ID_PREFIX + postId + '"]');
-        if (!modernCard) return;
-        const postReactionsDiv = modernCard.querySelector('.post-reactions');
-        if (!postReactionsDiv) return;
-        if (reactionData.reactions.length > 0) postReactions.set(postId, reactionData.reactions);
-        const likeButton = postReactionsDiv.querySelector('.like-btn');
-        const likeButtonHtml = likeButton ? likeButton.outerHTML : '';
-        const newReactionsHtml = generateReactionButtons({
-            postId,
-            hasReactions: reactionData.hasReactions,
-            reactionCount: reactionData.reactionCount,
-            reactions: reactionData.reactions
+        var expanded = legacy.replace(/\[IMG=([^\]]+)\]([^\[]+?)\[\/IMG\]/gi, function (_, altText, url) {
+            var safeAlt = escapeHtml(altText.trim());
+            return '<img src="' + url.trim() + '" alt="' + safeAlt + '" loading="lazy" decoding="async">';
         });
-        setSanitizedHTML(postReactionsDiv, likeButtonHtml + newReactionsHtml);
-    }
 
-    // ============================================================================
-    // EVENT HANDLERS
-    // ============================================================================
-        function handleQuote(pid) {
-        const originalPost = document.getElementById(CONFIG.POST_ID_PREFIX + pid);
-        if (!originalPost) return;
+        if (!/<br\s*\/?>/i.test(expanded) && /\n/.test(expanded)) {
+            var codeBlocks = [];
+            expanded = expanded.replace(/\[code\]([\s\S]*?)\[\/code\]/gi, function(match) {
+                var id = '\uE000CODE' + codeBlocks.length + 'Z\uE001';
+                codeBlocks.push(match);
+                return id;
+            });
 
-        const EM = window.EditorModule;
-        if (!EM || typeof EM.startQuote !== 'function') {
-            console.warn(
-                '[PostsModule] EditorModule.startQuote unavailable — falling back to full editor. ' +
-                'keys:', EM ? Object.keys(EM) : null
-            );
-            const quoteLink = originalPost.querySelector('a[href*="CODE=02"]');
-            if (quoteLink) window.location.href = quoteLink.getAttribute('href');
-            return;
+            expanded = expanded.replace(/\r\n/g, '\n').replace(/\n/g, '<br>');
+
+            expanded = expanded.replace(/\uE000CODE(\d+)Z\uE001/g, function(m, idx) {
+                return codeBlocks[parseInt(idx, 10)];
+            });
         }
 
-        EM.startQuote(originalPost);
+        var html = legacyToHtml(expanded);
+        html = transformLegacyIframes(html);
+        html = paragraphizeLegacyHtml(html);
+        html = transformLegacyEmbedLinks(html);
+        html = transformBareVideoUrls(html);
+        html = convertEmojisForEditor(html);
+
+        return await enrichImageDimensions(html);
     }
 
-        // Edit handler — hands off to EditorModule.startFastEdit, which owns
-    // the entire load / save protocol directly (GET CODE=08 → parse →
-    // BBCode; POST CODE=09 → swap .color). No dependency on .fastedit,
-    // .fastedit_button, .fastedit_text, .fastedit_send, or .fastedit_canc.
-    //
-    // If EditorModule isn't loaded (or hasn't yet installed its API),
-    // fall back to the full-page editor (CODE=08) so the button is
-    // never a dead end.
-    function handleEdit(pid) {
-    const originalPost = document.getElementById(CONFIG.POST_ID_PREFIX + pid);
-    if (!originalPost) return;
-
-    // ── OP routing ────────────────────────────────────────────────
-    // The very first post of a topic — the OP — uses a different
-    // legacy editor (CODE=08) that carries topic metadata: TopicTitle,
-    // TopicDesc, thumbnail, poll fields. The fast-edit pipeline is a
-    // reply-edit pipeline; opening the OP in it would submit those
-    // topic fields through the reply-save path and silently drop them.
-    //
-    // Route the OP to the full-page editor instead. A future
-    // EditorModule extension will absorb topic-edit fields natively;
-    // until then, punting to the full page is the correct behaviour.
-    //
-    // Detection: the OP lives on page 1 of the topic (URL has no
-    // `st` param, or `st=0`), and within that page it's the first
-    // .post in document order. On any `st>0` page the first post is
-    // a normal reply and must keep the fast-edit path.
-    if (document.body.id === 'topic') {
-        const stParam = new URLSearchParams(window.location.search).get('st');
-        const st = stParam == null ? 0 : parseInt(stParam, 10);
-        const isFirstPage = !Number.isFinite(st) || st <= 0;
-        if (isFirstPage) {
-            const firstPostEl = Array.from(document.querySelectorAll(CONFIG.POST_SELECTOR))
-                .find(p => isValidPost(p));
-            if (firstPostEl && firstPostEl.id === CONFIG.POST_ID_PREFIX + pid) {
-                const editLink = originalPost.querySelector('a[href*="CODE=08"]');
-                if (editLink) {
-                    window.location.href = editLink.getAttribute('href');
-                    return;
-                }
+    // Reads an image's real size from the file the user picked — no network, no
+    // dependency on what the upload server reports (and it already honours EXIF
+    // rotation, like <img> does). Resolves null when it can't be read.
+    function readLocalImageSize(file) {
+        return new Promise(function (resolve) {
+            if (!file || !/^image\//.test(file.type || '')) { resolve(null); return; }
+            function viaImage() {
+                var url = URL.createObjectURL(file);
+                var im = new Image();
+                im.onload = function () {
+                    URL.revokeObjectURL(url);
+                    resolve(im.naturalWidth > 0 && im.naturalHeight > 0
+                        ? { width: im.naturalWidth, height: im.naturalHeight } : null);
+                };
+                im.onerror = function () { URL.revokeObjectURL(url); resolve(null); };
+                im.src = url;
             }
-        }
+            if (typeof createImageBitmap === 'function') {
+                createImageBitmap(file).then(function (bmp) {
+                    var size = bmp.width > 0 && bmp.height > 0 ? { width: bmp.width, height: bmp.height } : null;
+                    if (bmp.close) bmp.close();
+                    if (size) resolve(size); else viaImage();
+                }).catch(viaImage);
+            } else {
+                viaImage();
+            }
+        });
     }
 
-    // ── existing fast-edit routing, unchanged ─────────────────────
-    const EM = window.EditorModule;
-    if (!EM || typeof EM.startFastEdit !== 'function') {
-        const editLink = originalPost.querySelector('a[href*="CODE=08"]');
-        if (editLink) window.location.href = editLink.getAttribute('href');
-        return;
-    }
+    async function enrichImageDimensions(html) {
+        if (!html || html.indexOf('<img') === -1) return html;
 
-    if (typeof EM.isFastEditActive === 'function' && EM.isFastEditActive(originalPost)) {
-        if (typeof EM.focusFastEdit === 'function') EM.focusFastEdit(originalPost);
-        return;
-    }
+        var temp = document.createElement('div');
+        temp.innerHTML = html;
 
-    EM.startFastEdit(originalPost);
-}
+        var promises = [];
 
-    function showConfirmDialog(opts) {
-    var overlay = document.createElement('div');
-    overlay.className = 'modern-modal-overlay';
+        temp.querySelectorAll('img').forEach(function (img) {
+            var w = img.getAttribute('width');
+            var h = img.getAttribute('height');
+            if (w && h && parseInt(w, 10) > 0 && parseInt(h, 10) > 0) return;
 
-    var box = document.createElement('div');
-    box.className = 'modern-modal-box modern-confirm-dialog';
+            if (img.classList.contains('twemoji')) return;
+            var alt = img.getAttribute('alt') || '';
+            if (alt.startsWith(':') && alt.endsWith(':')) return;
 
-    var iconHtml = opts.icon
-        ? '<i class="' + escapeHtml(opts.icon) + ' modern-confirm-icon" aria-hidden="true"></i>'
-        : '';
+            var src = img.getAttribute('src') || '';
+            if (!src) return;
+            if (src.indexOf('weserv.nl') !== -1 || src.indexOf('wsrv.nl') !== -1) return;
 
-    box.innerHTML =
-        '<h3 class="modern-confirm-title">' + iconHtml + '<span>' + escapeHtml(opts.title || 'Confirm') + '</span></h3>' +
-        '<p class="modern-confirm-message">' + escapeHtml(opts.message || '') + '</p>' +
-        '<div class="modern-confirm-actions">' +
-            '<button type="button" class="modern-btn modern-btn-secondary" data-action="cancel">' +
-                escapeHtml(opts.cancelText || 'Cancel') +
-            '</button>' +
-            '<button type="button" class="modern-btn modern-btn-danger" data-action="confirm">' +
-                escapeHtml(opts.confirmText || 'Confirm') +
-            '</button>' +
-        '</div>';
+            if (!img.hasAttribute('loading')) img.setAttribute('loading', 'lazy');
+            if (!img.hasAttribute('decoding')) img.setAttribute('decoding', 'async');
 
-    overlay.appendChild(box);
-    document.body.appendChild(overlay);
-
-    var prevFocus = document.activeElement;
-    var confirmBtn = box.querySelector('[data-action="confirm"]');
-    confirmBtn.focus();
-
-    function close() {
-        overlay.remove();
-        document.removeEventListener('keydown', onKey);
-        if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus();
-    }
-    function onKey(e) {
-        if (e.key === 'Escape') { e.preventDefault(); close(); }
-        else if (e.key === 'Enter') { e.preventDefault(); close(); if (opts.onConfirm) opts.onConfirm(); }
-    }
-
-    document.addEventListener('keydown', onKey);
-    box.querySelector('[data-action="cancel"]').onclick = close;
-    confirmBtn.onclick = function() { close(); if (opts.onConfirm) opts.onConfirm(); };
-    overlay.addEventListener('click', function(e) { if (e.target === overlay) close(); });
-}
-    function handleDelete(pid) {
-    if (document.body.id === 'msg') {
-        handleMessageDelete(pid);
-        return;
-    }
-    showConfirmDialog({
-        title: 'Delete post?',
-        message: 'This post will be permanently deleted. This action cannot be undone.',
-        confirmText: 'Delete',
-        icon: 'fa-regular fa-trash-can',
-        onConfirm: function() {
-            const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + pid);
-            const modernCard = document.querySelector('.post-card[data-original-id="' + CONFIG.POST_ID_PREFIX + pid + '"]');
-
-            if (legacyPost && modernCard) {
-                let done = false;
-                const finish = () => {
+            promises.push(new Promise(function (resolve) {
+                var probe = new Image();
+                var done = false;
+                var timer = setTimeout(function () {
+                    if (!done) { done = true; resolve(); }
+                }, 4000);
+                probe.onload = function () {
                     if (done) return;
                     done = true;
-                    if (modernCard.parentNode) modernCard.remove();
+                    clearTimeout(timer);
+                    if (probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+                        img.setAttribute('width', probe.naturalWidth);
+                        img.setAttribute('height', probe.naturalHeight);
+                    }
+                    resolve();
                 };
-                const check = () => {
+                probe.onerror = function () {
                     if (done) return;
-                    if (!document.body.contains(legacyPost)) { finish(); return; }
-                    if (window.getComputedStyle(legacyPost).display === 'none') { finish(); return; }
-                    if (legacyPost.classList.contains('hidden')) { finish(); return; }
+                    done = true;
+                    clearTimeout(timer);
+                    resolve();
                 };
+                probe.src = src;
+            }));
+        });
 
-                // Primary: shared observer if the current build exposes it.
-                // Safety net: local observer + attribute watch, scoped to 5s.
-                // The local observer catches both the "removed from DOM" case
-                // (childList) and the "hidden via style" case (attributes).
-                if (globalThis.forumObserver && typeof globalThis.forumObserver.watchForRemoval === 'function') {
-                    globalThis.forumObserver.watchForRemoval(legacyPost, finish, { timeout: 5000 });
-                }
-                const obs = new MutationObserver(check);
-                obs.observe(legacyPost, { attributes: true, attributeFilter: ['style', 'class'] });
-                obs.observe(document.body, { childList: true, subtree: true });
-                setTimeout(function() {
-                    obs.disconnect();
-                    check();
-                }, 5000);
-            }
+        if (promises.length === 0) return temp.innerHTML;
+        await Promise.all(promises);
+        return temp.innerHTML;
+    }
 
-            // Suppress delete_post's internal confirm — the modern dialog
-            // has already asked. Restored in finally so an exception can't
-            // leave window.confirm permanently overridden.
-            const originalConfirm = window.confirm;
-            window.confirm = function() { return true; };
-            try {
-                if (typeof window.delete_post === 'function') {
-                    window.delete_post(pid);
-                } else if (legacyPost) {
-                    const deleteLink = legacyPost.querySelector(
-                        'a[onclick*="delete_post"], a[href*="delete_post"], .deletepost, a[href*="CODE=09"]'
-                    );
-                    if (deleteLink) deleteLink.click();
+    function htmlToLegacy(html) {
+        if (!html || typeof html !== 'string') return html;
+        var result = html;
+        // draggable="false" is added to <img> only so the editor can't drag them
+        // around; it has no business in the saved post.
+        result = result.replace(/(<img\b[^>]*?)\sdraggable="false"/gi, '$1');
+        // <video controls="" playsinline=""> -> <video controls playsinline>
+        result = result.replace(/<video\b[^>]*>/gi, function (tag) {
+            return tag.replace(/\s(controls|playsinline)=""/gi, ' $1');
+        });
+        for (var i = 0; i < 10; i++) {
+            var before = result;
+
+            result = result.replace(
+                /<span[^>]*\bff-upload-placeholder-marker\b[^>]*>\s*<\/span>/gi, ''
+            );
+
+            result = result.replace(
+                /<lite-youtube\b[^>]*\bvideoid="([^"]*)"[^>]*>\s*<\/lite-youtube>/gi,
+                function (match, videoid) {
+                    var s = match.match(/\bstart="([^"]*)"/);
+                    var e = match.match(/\bend="([^"]*)"/);
+                    var span = '<span class="ff-lite-youtube" data-videoid="' + escapeHtml(videoid) + '"';
+                    if (s) span += ' data-start="' + escapeHtml(s[1]) + '"';
+                    if (e) span += ' data-end="' + escapeHtml(e[1]) + '"';
+                    return span + '></span>';
                 }
-            } catch (e) {
-                console.error('[PostsModule] Delete failed:', e);
-            } finally {
-                window.confirm = originalConfirm;
-            }
+            );
+            result = result.replace(
+                /<lite-vimeo\b[^>]*\bvideoid="([^"]*)"[^>]*>\s*<\/lite-vimeo>/gi,
+                function (match, videoid) {
+                    var s = match.match(/\bstart="([^"]*)"/);
+                    var span = '<span class="ff-lite-vimeo" data-videoid="' + escapeHtml(videoid) + '"';
+                    if (s) span += ' data-start="' + escapeHtml(s[1]) + '"';
+                    return span + '></span>';
+                }
+            );
+
+            // -----------------------------------------------------------------
+            // <blockquote> → [QUOTE=...] serializer
+            //
+            // Inverse of the parser above. Rebuild the legacy format exactly:
+            //
+            //   [QUOTE=Author]                       (no date)
+            //   [QUOTE=Author,Date]                  (date only)
+            //   [QUOTE=Author,Date, Time]            (no URL — comma before time)
+            //   [QUOTE=Author,Date, Time URL]        (URL — space before URL)
+            //
+            // The URL was normalized to a same-origin path (leading /) on
+            // parse; strip that back off so the round-trip is byte-identical.
+            // -----------------------------------------------------------------
+            result = result.replace(/<blockquote([^>]*)>([\s\S]*?)<\/blockquote>/gi, function (match, attrs, inner) {
+                inner = inner.replace(/<p class="quote-author-header">[\s\S]*?<\/p>/gi, '');
+                var cleaned = inner.replace(/<p[^>]*>/gi, '').replace(/<\/p>\s*/gi, '\n\n').replace(/\n+$/, '');
+
+                var authorMatch = attrs.match(/data-author="([^"]*)"/);
+                var tsMatch     = attrs.match(/data-timestamp="([^"]*)"/);
+                var urlMatch    = attrs.match(/data-url="([^"]*)"/);
+
+                if (authorMatch) {
+                    var author = decodeHtmlEntities(authorMatch[1]);
+                    var ts     = tsMatch  ? decodeHtmlEntities(tsMatch[1])  : '';
+                    var url    = urlMatch ? decodeHtmlEntities(urlMatch[1]) : '';
+
+                    // Undo the '/' normalization applied at parse time.
+                    if (url.charAt(0) === '/') url = url.slice(1);
+
+                    var params = author;
+                    if (ts)  params += ',' + ts;    // comma between author and timestamp
+                    if (url) params += ' ' + url;   // space between timestamp and URL
+
+                    return '[QUOTE=' + params + ']' + cleaned + '[/QUOTE]';
+                }
+                return '[QUOTE]' + cleaned + '[/QUOTE]';
+            });
+
+            result = result.replace(/<div\b([^>]*\bclass="[^"]*\bspoiler\b[^"]*"[^>]*)>([\s\S]*?)<\/div>/gi, function (_, attrs, inner) {
+                var cleaned = inner.replace(/<p[^>]*>/gi, '').replace(/<\/p>\s*/gi, '\n\n').replace(/\n+$/, '');
+                var t = attrs.match(/data-title="([^"]*)"/);
+                var title = t ? decodeHtmlEntities(t[1]).trim() : '';
+                var prefix = title ? '<span class="ff-spoiler-title">' + escapeHtml(title) + '</span>' : '';
+                return prefix + '[SPOILER]' + cleaned + '[/SPOILER]';
+            });
+
+            result = result.replace(/<pre([^>]*)>\s*<code[^>]*>([\s\S]*?)<\/code>\s*<\/pre>/gi, function (_, preAttrs, inner) {
+                var decoded = inner.replace(/<[^>]*>/g, '')
+                    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+                    .replace(/&amp;/g, '&').replace(/&quot;/g, '"')
+                    .replace(/&#39;/g, "'");
+                var l = preAttrs.match(/data-language="([^"]*)"/);
+                var lang = l ? decodeHtmlEntities(l[1]).trim() : '';
+                var prefix = lang ? '<span class="ff-code-lang">' + escapeHtml(lang) + '</span>' : '';
+                return prefix + '[CODE]' + decoded + '[/CODE]';
+            });
+
+            result = result.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, function (_, inner) {
+                return '<span class="ff-inline-code">' + inner + '</span>';
+            });
+
+            if (result === before) break;
         }
-    });
+        return result;
+    }
+
+   var SKIP_HASHTAG_TAGS = {
+    A: 1,
+    CODE: 1,
+    PRE: 1,
+    SCRIPT: 1,
+    STYLE: 1,
+    TEXTAREA: 1,
+    MARK: 1
+};
+
+var HASHTAG_TOKEN_RE = /(?:^|[^A-Za-z0-9\u00C0-\u024F\u0400-\u04FF_./?#&-])#(?![0-9]+(?:\s|$|<|&))(?:[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF_]+(?:-[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF_]+)*)/g;
+
+function shouldSkipHashtagNode(node) {
+    var cur = node && node.parentNode;
+    while (cur && cur.nodeType === 1) {
+        if (SKIP_HASHTAG_TAGS[cur.tagName]) return true;
+        if (cur.classList && (
+            cur.classList.contains('ht-entity') ||
+            cur.classList.contains('user-tag')
+        )) {
+            return true;
+        }
+        if (cur.hasAttribute && (
+            cur.hasAttribute('data-uid') ||
+            cur.getAttribute('data-type') === 'link-preview'
+        )) {
+            return true;
+        }
+        cur = cur.parentNode;
+    }
+    return false;
 }
 
-    function handleShare(pid, buttonElement) {
-        const url = window.location.href.split('#')[0] + '#entry' + pid;
-        navigator.clipboard.writeText(url).then(() => {
-            const originalHtml = buttonElement.innerHTML;
-            buttonElement.innerHTML = '<i class="fa-regular fa-check" aria-hidden="true"></i>';
-            setTimeout(() => { buttonElement.innerHTML = originalHtml; }, 1500);
-        }).catch(err => console.error('Copy failed:', err));
-    }
-    function handleReport(pid) {
-    if (window.ModernReport?.openReportDialog) {
-        window.ModernReport.openReportDialog(pid);
-        return;
+function wrapHashtagsInSendMarkup(markup) {
+    if (!markup || typeof markup !== 'string' || markup.indexOf('#') === -1) {
+        return markup;
     }
 
-    // ModernReport not loaded. The legacy .report_button opens
-    // .ff-modal.modal.report-modal, which critical CSS (§6) hides
-    // with visibility:hidden. Clicking it is a visible no-op.
-    // Tell the user rather than leave them guessing.
-    if (window.Commons?.toast?.show) {
-        window.Commons.toast.show({
-            title: 'Reporting unavailable',
-            content: 'Please refresh the page and try again.',
-            class: ['cs-toast-error'],
-            ttl: 5000
+    var container = document.createElement('div');
+    container.innerHTML = markup;
+
+    var walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
+    var textNodes = [];
+    var n;
+    while ((n = walker.nextNode())) {
+        if (n.nodeValue && n.nodeValue.indexOf('#') !== -1 && !shouldSkipHashtagNode(n)) {
+            textNodes.push(n);
+        }
+    }
+
+    for (var i = 0; i < textNodes.length; i++) {
+        var textNode = textNodes[i];
+        var text = textNode.nodeValue;
+        var tokenRe = new RegExp(HASHTAG_TOKEN_RE.source, 'g');
+
+        var match;
+        var lastIndex = 0;
+        var frag = null;
+
+        while ((match = tokenRe.exec(text)) !== null) {
+            var fullMatch = match[0];
+            var hashOffset = fullMatch.indexOf('#');
+            if (hashOffset === -1) continue;
+
+            var matchStart = match.index + hashOffset;
+            var tagText = fullMatch.slice(hashOffset);
+
+            if (!frag) frag = document.createDocumentFragment();
+            if (matchStart > lastIndex) {
+                frag.appendChild(document.createTextNode(text.slice(lastIndex, matchStart)));
+            }
+
+            var mark = document.createElement('mark');
+            mark.className = 'ht-entity';
+            mark.textContent = tagText;
+            frag.appendChild(mark);
+
+            lastIndex = matchStart + tagText.length;
+        }
+
+        if (frag) {
+            if (lastIndex < text.length) {
+                frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+            }
+            if (textNode.parentNode) {
+                textNode.parentNode.replaceChild(frag, textNode);
+            }
+        }
+    }
+
+    return container.innerHTML;
+}
+
+   var HASHTAG_ENTITY_RE = /(^|[\s(>])#([a-zA-Z0-9_]+)/g;
+
+function formatHashtagEntity(tagName, catId) {
+    var catClass = catId ? ' ht-entity-cat-' + String(catId) : ' ht-entity-cat-1';
+    return '<mark class="ht-entity"><mark class="ht-entity' + catClass + '">#' + tagName + '</mark></mark>';
+}
+
+function wrapHashtagsInLegacyHtml(html, defaultCatId) {
+    if (!html || typeof html !== 'string' || html.indexOf('#') === -1) {
+        return html;
+    }
+
+    var parts = html.split(/(<mark\b[^>]*class=["'][^"']*\bht-entity\b[^"']*["'][^>]*>[\s\S]*?<\/mark>|<[^>]+>)/gi);
+    var insideEntity = 0;
+
+    for (var i = 0; i < parts.length; i++) {
+        var part = parts[i];
+        if (!part) continue;
+
+        if (/^<mark\b[^>]*class=["'][^"']*\bht-entity\b/i.test(part)) {
+            insideEntity++;
+            continue;
+        }
+        if (/^<\/mark>/i.test(part) && insideEntity > 0) {
+            insideEntity--;
+            continue;
+        }
+        if (part.charAt(0) === '<' || insideEntity > 0) {
+            continue;
+        }
+
+        var entityRe = new RegExp(HASHTAG_ENTITY_RE.source, 'g');
+        parts[i] = part.replace(entityRe, function (_, prefix, tag) {
+            return prefix + formatHashtagEntity(tag, defaultCatId || 1);
         });
     }
+
+    return parts.join('');
 }
-    function handleLike(pid, isCountClick) {
-        const originalPost = document.getElementById(CONFIG.POST_ID_PREFIX + pid);
-        if (!originalPost) return;
-        const pointsContainer = originalPost.querySelector('.points');
-        if (!pointsContainer) return;
-        if (isCountClick) {
-            const pointsPos = pointsContainer.querySelector('.points_pos');
-            if (pointsPos) {
-                const overlayLink = pointsPos.closest('a[rel="#overlay"]');
-                if (overlayLink) {
-                    if (typeof $ !== 'undefined' && $.fn.overlay) {
-                        if (!overlayLink.hasAttribute('data-overlay-init')) {
-                            $(overlayLink).overlay({
-                                onBeforeLoad: function() {
-                                    var wrap = this.getOverlay();
-                                    var content = wrap.find('div');
-                                    content.html('<p><img src="https://img.forumfree.net/index_file/loads3.gif"></p>').load(overlayLink.getAttribute('href') + '&popup=1');
-                                }
-                            });
-                            overlayLink.setAttribute('data-overlay-init', 'true');
-                        }
-                        $(overlayLink).trigger('click');
-                        return;
-                    } else {
-                        overlayLink.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-                        setTimeout(() => overlayLink.dispatchEvent(new MouseEvent('click', { bubbles: true })), 50);
-                        return;
-                    }
-                }
-            }
-            pointsContainer.querySelector('.points_pos')?.click();
-            return;
+
+    function highlightCode(codeText) {
+        if (codeText == null) return '';
+        var html = String(codeText)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        var stash = [];
+        function keep(htmlStr) {
+            var key = '\uE000A' + stash.length.toString(36) + 'Z\uE001';
+            stash.push(htmlStr);
+            return key;
         }
-        const undoButton = pointsContainer.querySelector('.bullet_delete');
-        if (undoButton) {
-            undoButton.click();
-        } else {
-            const likeBtn = pointsContainer.querySelector('.points_up');
-            if (likeBtn) {
-                likeBtn.click();
-            } else {
-                const pointsUpLink = pointsContainer.querySelector('a[href*="points_up"], a[onclick*="points_up"]');
-                if (pointsUpLink) pointsUpLink.click();
-            }
-        }
-        setTimeout(() => { refreshLikeDisplay(pid); refreshReactionDisplay(pid); }, CONFIG.REACTION_DELAY);
+        html = html.replace(/\/\*[\s\S]*?\*\//g, function (m) { return keep('<span class="code-comment">' + m + '</span>'); });
+        html = html.replace(/(^|[^:\w])(\/\/[^\n]*)/g, function (m, p, c) { return p + keep('<span class="code-comment">' + c + '</span>'); });
+        html = html.replace(/^(\s*)(#[^\n]*)/gm, function (m, ws, c) {
+            if (/^#[0-9a-fA-F]{3,8}$/.test(c.trim())) return m;
+            return ws + keep('<span class="code-comment">' + c + '</span>');
+        });
+        html = html.replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/g, function (m) {
+            return keep('<span class="code-string">' + m + '</span>');
+        });
+        html = html.replace(/\b\d+(?:\.\d+)?\b/g, '<span class="code-number">$&</span>');
+        var KW = ['abstract','as','assert','async','await','bool','break','case','catch','class','const','continue','def','default','del','delete','do','elif','else','enum','except','export','extends','False','false','final','finally','float','for','from','func','function','global','goto','if','import','in','int','interface','is','lambda','let','match','module','new','None','null','not','or','pass','print','private','protected','public','raise','return','self','static','str','super','switch','this','throw','True','true','try','typeof','var','void','while','with','yield'].join('|');
+        html = html.replace(new RegExp('\\b(' + KW + ')\\b', 'g'), '<span class="code-keyword">$1</span>');
+        html = html.replace(/\uE000A([0-9a-z]+)Z\uE001/g, function (m, idx) { return stash[parseInt(idx, 36)]; });
+        return html;
     }
-    function handleReact(pid, buttonElement) {
-        createCustomReactionPopup(buttonElement, pid);
+
+    function transformPreviewHtml(html) {
+        if (!html || typeof html !== 'string') return html;
+        var temp = document.createElement('div');
+        temp.innerHTML = html;
+
+        Array.from(temp.querySelectorAll('blockquote')).forEach(function (bq) {
+            var author = bq.getAttribute('data-author');
+            var headerPara = bq.querySelector('.quote-author-header');
+            if (headerPara) headerPara.remove();
+            var innerHtml = bq.innerHTML;
+            var quoteAuthorHtml = author
+                ? '<span class="quote-author">' + escapeHtml(author) + ' <span class="quote-said">said:</span></span>'
+                : '<span class="quote-author">Quote</span>';
+            var modernHtml =
+                '<div class="modern-quote long-quote">' +
+                    '<div class="quote-header"><div class="quote-meta">' +
+                        '<div class="quote-icon"><i class="fa-regular fa-quote-left" aria-hidden="true"></i></div>' +
+                        '<div class="quote-info">' + quoteAuthorHtml + '</div>' +
+                    '</div></div>' +
+                    '<div class="quote-content">' + innerHtml + '</div>' +
+                    '<button class="quote-expand-btn" type="button" aria-expanded="false" aria-label="Show full quote">' +
+                        '<i class="fa-regular fa-angle-down" aria-hidden="true"></i> <span class="expand-text">Show more</span>' +
+                    '</button>' +
+                '</div>';
+            var wrapper = document.createElement('div');
+            wrapper.innerHTML = modernHtml;
+            if (bq.parentNode) bq.parentNode.replaceChild(wrapper.firstElementChild, bq);
+        });
+
+        Array.from(temp.querySelectorAll('div.spoiler')).forEach(function (sp) {
+            var innerHtml = sp.innerHTML;
+            var title = sp.getAttribute('data-title') || 'Spoiler';
+            var spoilerId = 'preview-spoiler-' + Date.now() + '-' + Math.floor(Math.random() * 100000);
+            var modernHtml =
+                '<div class="modern-spoiler">' +
+                    '<div class="spoiler-header" role="button" tabindex="0" aria-expanded="false">' +
+                        '<div class="spoiler-icon"><i class="fa-regular fa-square-caret-down" aria-hidden="true"></i></div>' +
+                        '<div class="spoiler-info"><span class="spoiler-title">' + escapeHtml(title) + '</span></div>' +
+                        '<button class="spoiler-toggle" type="button" aria-expanded="false" aria-controls="' + spoilerId + '">' +
+                            '<i class="fa-regular fa-angle-down" aria-hidden="true"></i>' +
+                        '</button>' +
+                    '</div>' +
+                    '<div id="' + spoilerId + '" class="spoiler-content" aria-hidden="true">' +
+                        '<div class="spoiler-content-inner">' + innerHtml + '</div>' +
+                    '</div>' +
+                '</div>';
+            var wrapper = document.createElement('div');
+            wrapper.innerHTML = modernHtml;
+            if (sp.parentNode) sp.parentNode.replaceChild(wrapper.firstElementChild, sp);
+        });
+
+        Array.from(temp.querySelectorAll('pre')).forEach(function (pre) {
+            if (pre.closest('.modern-code')) return;
+            var code = pre.querySelector('code');
+            var rawText = code ? (code.textContent || '') : (pre.textContent || '');
+            var codeContent = highlightCode(rawText);
+            var lang = (pre.getAttribute('data-language') || '').trim() || 'Code';
+            var modernHtml =
+                '<div class="modern-code">' +
+                    '<div class="code-header" style="cursor: default;">' +
+                        '<div class="code-icon"><i class="fa-regular fa-code" aria-hidden="true"></i></div>' +
+                        '<div class="code-info"><span class="code-title">' + escapeHtml(lang) + '</span></div>' +
+                        '<button class="code-copy-btn" type="button" aria-label="Copy code" tabindex="0"><i class="fa-regular fa-copy" aria-hidden="true"></i></button>' +
+                    '</div>' +
+                    '<div class="code-content collapsible-content"><pre><code>' + codeContent + '</code></pre></div>' +
+                    '<button class="code-expand-btn" type="button" aria-expanded="false" aria-label="Show full code">' +
+                        '<i class="fa-regular fa-angle-down" aria-hidden="true"></i> <span class="expand-text">Show more</span>' +
+                    '</button>' +
+                '</div>';
+            var wrapper = document.createElement('div');
+            wrapper.innerHTML = modernHtml;
+            if (pre.parentNode) pre.parentNode.replaceChild(wrapper.firstElementChild, pre);
+        });
+
+        Array.from(temp.querySelectorAll('span.ff-nsfw')).forEach(function (sp) {
+            var replacement = document.createElement('span');
+            replacement.className = 'nsfw-tag';
+            replacement.setAttribute('role', 'button');
+            replacement.setAttribute('tabindex', '0');
+            replacement.setAttribute('aria-pressed', 'false');
+            replacement.setAttribute('aria-label', 'Hidden content, click to reveal');
+            replacement.innerHTML = sp.innerHTML;
+            decodeTextNodesInPlace(replacement);
+            if (sp.parentNode) sp.parentNode.replaceChild(replacement, sp);
+        });
+
+        Array.from(temp.querySelectorAll('img[data-nsfw="true"]')).forEach(function (img) {
+            if (img.closest('.nsfw-image')) return;
+            var wrapper = document.createElement('span');
+            wrapper.className = 'nsfw-image';
+            wrapper.setAttribute('role', 'button');
+            wrapper.setAttribute('tabindex', '0');
+            wrapper.setAttribute('aria-pressed', 'false');
+            wrapper.setAttribute('aria-label', 'Hidden image, click to reveal');
+            var w = img.getAttribute('width');
+            var h = img.getAttribute('height');
+            if (w && h) { wrapper.style.width = w + 'px'; wrapper.style.aspectRatio = w + '/' + h; wrapper.style.maxWidth = '100%'; }
+            var ds = img.getAttribute('data-size');
+            if (ds === 'small') wrapper.style.maxWidth = '25%';
+            else if (ds === 'medium') wrapper.style.maxWidth = '50%';
+            else if (ds === 'large') wrapper.style.maxWidth = '75%';
+            img.parentNode.insertBefore(wrapper, img);
+            wrapper.appendChild(img);
+        });
+
+        return temp.innerHTML;
     }
-        function handleMessageDelete(msid) {
-    showConfirmDialog({
-        title: 'Delete message?',
-        message: 'This message will be permanently deleted. This action cannot be undone.',
-        confirmText: 'Delete',
-        icon: 'fa-regular fa-trash-can',
-        onConfirm: function() {
-            const originalPost = findOriginalMessagePost(msid);
-            if (!originalPost) return;
-            const deleteLink = originalPost.querySelector('a[onclick*="CODE=05"]');
-            if (deleteLink) {
-                const onclick = deleteLink.getAttribute('onclick');
-                const match = onclick.match(/window\.location='([^']+)'/);
-                if (match) window.location.href = match[1];
-                else deleteLink.click();
-            }
-        }
-    });
-}
-    function handleMessageFriend(msid) {
-        const originalPost = findOriginalMessagePost(msid);
-        if (!originalPost) return;
-        const form = originalPost.querySelector('form[name="addmem"]');
-        if (form) {
-            const bInput = form.querySelector('input[name="b"]');
-            if (bInput) bInput.value = '0';
-            form.submit();
-        }
-    }
-    function handleMessageBlock(msid) {
-        const originalPost = findOriginalMessagePost(msid);
-        if (!originalPost) return;
-        const form = originalPost.querySelector('form[name="addmem"]');
-        if (form) {
-            const bInput = form.querySelector('input[name="b"]');
-            if (bInput) bInput.value = '1';
-            form.submit();
-        }
-    }
-    function findOriginalMessagePost(msid) {
-        const linkWithMsid = document.querySelector(`a[href*="MSID=${msid}"], a[onclick*="MSID=${msid}"]`);
-        if (linkWithMsid) return linkWithMsid.closest('.post');
-        return null;
-    }
-    function handleQuoteExpand(btn) {
-        const quote = btn.closest('.modern-quote');
+
+    function handlePreviewQuoteExpand(btn) {
+        var quote = btn.closest('.modern-quote');
         if (!quote) return;
-        const content = quote.querySelector('.quote-content');
+        var content = quote.querySelector('.quote-content');
         if (!content) return;
-
-        const isExpanded = quote.classList.contains('expanded');
-
+        var isExpanded = quote.classList.contains('expanded');
         if (isExpanded) {
             content.style.maxHeight = content.scrollHeight + 'px';
             void content.offsetHeight;
@@ -3658,2379 +1675,5003 @@ function resolveFaviconUrl(domain) {
         } else {
             content.style.maxHeight = content.scrollHeight + 'px';
             quote.classList.add('expanded');
-
-            const cleanup = function (e) {
+            var cleanup = function (e) {
                 if (e.propertyName !== 'max-height') return;
                 content.removeEventListener('transitionend', cleanup);
-                if (quote.classList.contains('expanded')) {
-                    content.style.maxHeight = '';
-                }
+                if (quote.classList.contains('expanded')) content.style.maxHeight = '';
             };
             content.addEventListener('transitionend', cleanup);
         }
-
         btn.setAttribute('aria-expanded', String(!isExpanded));
-        const textSpan = btn.querySelector('.expand-text');
-        if (textSpan) {
-            textSpan.textContent = isExpanded ? 'Show more' : 'Show less';
-        }
+        var t = btn.querySelector('.expand-text');
+        if (t) t.textContent = isExpanded ? 'Show more' : 'Show less';
     }
 
-    function handleCodeExpand(btn) {
-        const codeBlock = btn.closest('.modern-code');
-        if (!codeBlock) return;
-        const content = codeBlock.querySelector('.code-content');
+    function handlePreviewCodeExpand(btn) {
+        var block = btn.closest('.modern-code');
+        if (!block) return;
+        var content = block.querySelector('.code-content');
         if (!content) return;
-
-        const isExpanded = codeBlock.classList.contains('expanded');
-
+        var isExpanded = block.classList.contains('expanded');
         if (isExpanded) {
             content.style.maxHeight = content.scrollHeight + 'px';
             void content.offsetHeight;
             content.style.maxHeight = '';
-            codeBlock.classList.remove('expanded');
+            block.classList.remove('expanded');
         } else {
             content.style.maxHeight = content.scrollHeight + 'px';
-            codeBlock.classList.add('expanded');
-
-            const cleanup = function (e) {
+            block.classList.add('expanded');
+            var cleanup = function (e) {
                 if (e.propertyName !== 'max-height') return;
                 content.removeEventListener('transitionend', cleanup);
-                if (codeBlock.classList.contains('expanded')) {
-                    content.style.maxHeight = '';
-                }
+                if (block.classList.contains('expanded')) content.style.maxHeight = '';
             };
             content.addEventListener('transitionend', cleanup);
         }
-
         btn.setAttribute('aria-expanded', String(!isExpanded));
-        const textSpan = btn.querySelector('.expand-text');
-        if (textSpan) {
-            textSpan.textContent = isExpanded ? 'Show more' : 'Show less';
+        var t = btn.querySelector('.expand-text');
+        if (t) t.textContent = isExpanded ? 'Show more' : 'Show less';
+    }
+
+    function handlePreviewCodeCopy(btn) {
+        var block = btn.closest('.modern-code');
+        if (!block) return;
+        var codeEl = block.querySelector('.code-content code');
+        if (!codeEl) return;
+        var text = codeEl.textContent;
+        var flash = function () {
+            var icon = btn.querySelector('i');
+            if (!icon) return;
+            var orig = icon.className;
+            icon.className = 'fa-regular fa-check';
+            setTimeout(function () { icon.className = orig; }, 1500);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(flash).catch(function () {});
+        } else {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            try { document.execCommand('copy'); flash(); } catch (e) {}
+            document.body.removeChild(ta);
         }
     }
 
-    function handleQuoteJump(btn) {
-        const targetUrl = btn.getAttribute('data-target-url');
-        if (targetUrl) window.location.href = targetUrl;
-    }
-
-    function handleSpoilerToggle(trigger) {
-        const header = trigger.closest('.spoiler-header');
+    function handlePreviewSpoilerToggle(trigger) {
+        var header = trigger.closest('.spoiler-header');
         if (!header) return;
-        const spoiler = header.closest('.modern-spoiler');
+        var spoiler = header.closest('.modern-spoiler');
         if (!spoiler) return;
-        const content = spoiler.querySelector('.spoiler-content');
-        const toggleBtn = header.querySelector('.spoiler-toggle');
+        var content = spoiler.querySelector('.spoiler-content');
+        var btn = header.querySelector('.spoiler-toggle');
         if (!content) return;
-
-        const isExpanded = spoiler.classList.contains('expanded');
-
+        var isExpanded = spoiler.classList.contains('expanded');
         if (isExpanded) {
             content.style.maxHeight = content.scrollHeight + 'px';
             void content.offsetHeight;
             content.style.maxHeight = '0';
             spoiler.classList.remove('expanded');
         } else {
-            const targetHeight = content.scrollHeight;
+            var targetHeight = content.scrollHeight;
             if (targetHeight <= 0) return;
             content.style.maxHeight = targetHeight + 'px';
             spoiler.classList.add('expanded');
         }
-
-        if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(!isExpanded));
+        if (btn) btn.setAttribute('aria-expanded', String(!isExpanded));
         header.setAttribute('aria-expanded', String(!isExpanded));
         content.setAttribute('aria-hidden', String(isExpanded));
     }
 
-    function handleCodeCopy(btn) {
-        const codeBlock = btn.closest('.modern-code');
-        if (!codeBlock) return;
-        const codeContent = codeBlock.querySelector('.code-content code');
-        if (!codeContent) return;
-        const text = codeContent.textContent;
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(text).then(() => {
-                const icon = btn.querySelector('i');
-                if (icon) {
-                    const originalClass = icon.className;
-                    icon.className = 'fa-regular fa-check';
-                    setTimeout(() => { icon.className = originalClass; }, 1500);
-                }
-            }).catch(err => console.error('Copy failed:', err));
-        } else {
-            const textarea = document.createElement('textarea');
-            textarea.value = text;
-            document.body.appendChild(textarea);
-            textarea.select();
-            try {
-                document.execCommand('copy');
-                const icon = btn.querySelector('i');
-                if (icon) {
-                    const originalClass = icon.className;
-                    icon.className = 'fa-regular fa-check';
-                    setTimeout(() => { icon.className = originalClass; }, 1500);
-                }
-            } catch (e) {
-                console.error('Copy failed:', e);
-            }
-            document.body.removeChild(textarea);
-        }
+    function handlePreviewNSFWToggle(el) {
+        var isRevealed = el.classList.toggle('revealed');
+        el.setAttribute('aria-pressed', String(isRevealed));
     }
 
-    function attachEventHandlers() {
-        document.addEventListener('click', function (e) {
-            const ipBtn = e.target.closest('.post-ip-toggle');
-            if (ipBtn) { e.preventDefault(); toggleIp(ipBtn); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="quote"]');
-            if (btn) { e.preventDefault(); handleQuote(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="edit"]');
-            if (btn) { e.preventDefault(); handleEdit(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="delete"]');
-            if (btn) { e.preventDefault(); handleDelete(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="share"]');
-            if (btn) { e.preventDefault(); handleShare(btn.getAttribute('data-pid'), btn); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="report"]');
-            if (btn) { e.preventDefault(); handleReport(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const topicBtn = e.target.closest('.member-topic-link');
-            if (topicBtn) {
-                e.preventDefault();
-                const url = topicBtn.getAttribute('data-topic-url');
-                if (url) window.location.href = url;
-            }
-        });
-        document.addEventListener('click', function (e) {
-            const forumBtn = e.target.closest('.member-forum-link');
-            if (forumBtn) {
-                e.preventDefault();
-                const url = forumBtn.getAttribute('data-forum-url');
-                if (url) window.location.href = url;
-            }
-        });
-        document.addEventListener('click', function (e) {
-    const tag = e.target.closest('.nsfw-tag');
-    if (tag) {
-        e.preventDefault();
-        e.stopPropagation();
-        const isRevealed = tag.classList.toggle('revealed');
-        tag.setAttribute('aria-pressed', String(isRevealed));
-    }
-});
-
-document.addEventListener('keydown', function (e) {
-    if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
-    const tag = e.target.closest('.nsfw-tag');
-    if (tag) {
-        e.preventDefault();
-        e.stopPropagation();
-        const isRevealed = tag.classList.toggle('revealed');
-        tag.setAttribute('aria-pressed', String(isRevealed));
-    }
-});
-                document.addEventListener('click', function (e) {
-            const wrapper = e.target.closest('.nsfw-image');
-            if (wrapper) {
-                e.preventDefault();
-                e.stopPropagation();
-                const isRevealed = wrapper.classList.toggle('revealed');
-                wrapper.setAttribute('aria-pressed', String(isRevealed));
-            }
-        });
-
-        document.addEventListener('keydown', function (e) {
-            if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
-            const wrapper = e.target.closest('.nsfw-image');
-            if (wrapper) {
-                e.preventDefault();
-                e.stopPropagation();
-                const isRevealed = wrapper.classList.toggle('revealed');
-                wrapper.setAttribute('aria-pressed', String(isRevealed));
-            }
-        });
-        document.addEventListener('click', function (e) {
-    const likeBtn = e.target.closest('.like-btn');
-    if (!likeBtn) return;
-
-    e.preventDefault();
-
-    const pid = likeBtn.getAttribute('data-pid');
-    const isCountClick = e.target.classList.contains('like-count-display');
-
-    if (isCountClick && window.ModalsModule && typeof window.ModalsModule.openLikesModal === 'function') {
-        window.ModalsModule.openLikesModal(pid, likeBtn);
+    function attachPreviewHandlers(previewArea) {
+        previewArea.addEventListener('click', function (e) {
+    var nsfwImg = e.target.closest('.nsfw-image');
+    if (nsfwImg && previewArea.contains(nsfwImg)) {
+        e.preventDefault(); e.stopPropagation();
+        var r = nsfwImg.classList.toggle('revealed');
+        nsfwImg.setAttribute('aria-pressed', String(r));
         return;
     }
-
-    handleLike(pid, isCountClick);
-});
-        document.addEventListener('click', function (e) {
-            const reactionCount = e.target.closest('.reaction-count');
-            if (reactionCount) {
-                e.preventDefault(); e.stopPropagation();
-                const reactionBtn = reactionCount.closest('.reaction-btn');
-                if (reactionBtn) handleReactionCountClick(reactionBtn.getAttribute('data-pid'));
-            }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.reaction-btn:not(.like-btn)');
-            if (btn && !e.target.classList.contains('reaction-count')) {
-                e.preventDefault(); e.stopPropagation();
-                handleReact(btn.getAttribute('data-pid'), btn);
-            }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="friend"]');
-            if (btn) { e.preventDefault(); handleMessageFriend(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="block"]');
-            if (btn) { e.preventDefault(); handleMessageBlock(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const expandBtn = e.target.closest('.quote-expand-btn');
-            if (expandBtn) { e.preventDefault(); handleQuoteExpand(expandBtn); }
-        });
-                document.addEventListener('click', function (e) {
-            const expandBtn = e.target.closest('.code-expand-btn');
-            if (expandBtn) { e.preventDefault(); handleCodeExpand(expandBtn); }
-        });
-        document.addEventListener('click', function (e) {
-            const jumpBtn = e.target.closest('.quote-jump-btn');
-            if (jumpBtn) { e.preventDefault(); handleQuoteJump(jumpBtn); }
-        });
-        document.addEventListener('click', function (e) {
-            const spoilerHeader = e.target.closest('.spoiler-header');
-            if (spoilerHeader) { e.preventDefault(); handleSpoilerToggle(spoilerHeader); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.code-copy-btn');
-            if (btn) { e.preventDefault(); handleCodeCopy(btn); }
-        });
-        document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && activePopup) {
-        activePopup.remove();
-        activePopup = null;
-        document.removeEventListener('click', activePopupClickHandler);
+    var nsfwTag = e.target.closest('.nsfw-tag');
+    if (nsfwTag && previewArea.contains(nsfwTag)) {
+        e.preventDefault(); e.stopPropagation();
+        handlePreviewNSFWToggle(nsfwTag);
+        return;
     }
+    var qe = e.target.closest('.quote-expand-btn');
+    if (qe && previewArea.contains(qe)) { e.preventDefault(); e.stopPropagation(); handlePreviewQuoteExpand(qe); return; }
+    var ce = e.target.closest('.code-expand-btn');
+    if (ce && previewArea.contains(ce)) { e.preventDefault(); e.stopPropagation(); handlePreviewCodeExpand(ce); return; }
+    var cc = e.target.closest('.code-copy-btn');
+    if (cc && previewArea.contains(cc)) { e.preventDefault(); e.stopPropagation(); handlePreviewCodeCopy(cc); return; }
+    var sh = e.target.closest('.spoiler-header');
+    if (sh && previewArea.contains(sh)) { e.preventDefault(); e.stopPropagation(); handlePreviewSpoilerToggle(sh); return; }
 });
-    }
-
-    // ============================================================================
-    // CODE BLOCK CONVERSION
-    // ============================================================================
-
-function transformLegacyCodeBlocks(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-
-    const langMarkers = tempDiv.querySelectorAll('.ff-code-lang');
-    langMarkers.forEach(marker => {
-        let next = marker.nextElementSibling;
-        while (next && next.tagName === 'BR') next = next.nextElementSibling;
-
-        let codeTop = null;
-        if (next && next.classList && next.classList.contains('code_top')) {
-            codeTop = next;
-        } else if (next && next.querySelector) {
-            codeTop = next.querySelector('.code_top');
-        }
-
-        if (codeTop) {
-            const lang = decodeHtmlEntities((marker.textContent || '').trim());
-            if (lang) codeTop.setAttribute('data-ff-lang', lang);
-        }
-        marker.remove();
-    });
-
-    const codeTops = tempDiv.querySelectorAll('.code_top');
-    codeTops.forEach(codeTop => {
-        let codeBody = codeTop.nextElementSibling;
-        while (codeBody && !codeBody.classList.contains('code')) {
-            codeBody = codeBody.nextElementSibling;
-        }
-        if (!codeBody) return;
-
-        const titleTag = codeTop.querySelector('b');
-        const defaultTitle = titleTag ? titleTag.textContent.trim() : 'CODE';
-        const title = codeTop.getAttribute('data-ff-lang') || defaultTitle;
-
-        const codeContent = highlightCode(codeBody.textContent || '');
-
-        const modernHtml = `<div class="modern-code">
-            <div class="code-header" style="cursor: default;">
-                <div class="code-icon"><i class="fa-regular fa-code" aria-hidden="true"></i></div>
-                <div class="code-info"><span class="code-title">${escapeHtml(title)}</span></div>
-                <button class="code-copy-btn" type="button" aria-label="Copy code" tabindex="0"><i class="fa-regular fa-copy" aria-hidden="true"></i></button>
-            </div>
-            <div class="code-content collapsible-content"><pre><code>${codeContent}</code></pre></div>
-            <button class="code-expand-btn" type="button" aria-expanded="false" aria-label="Show full code">
-                <i class="fa-regular fa-angle-down" aria-hidden="true"></i> <span class="expand-text">Show more</span>
-            </button>
-        </div>`;
-
-        const modernNode = createElementFromHTML(modernHtml);
-        if (modernNode) {
-            const parent = codeTop.parentNode;
-            let wrapper = null;
-            if (parent && parent.tagName === 'DIV' && parent.getAttribute('align') === 'center') {
-                wrapper = parent;
-            }
-            const target = wrapper || codeTop;
-            target.parentNode.insertBefore(modernNode, target);
-            target.remove();
-            if (!wrapper && codeBody.parentNode) {
-                codeBody.remove();
-            }
-
-            let nextSibling = modernNode.nextSibling;
-            while (nextSibling && nextSibling.tagName === 'BR') {
-                const toRemove = nextSibling;
-                nextSibling = nextSibling.nextSibling;
-                toRemove.remove();
-            }
-        }
-    });
-    return tempDiv.innerHTML;
-}
-
-    // ============================================================================
-// EMBEDS — synchronous transforms + async post-insertion hydration
-// ============================================================================
-function transformLegacySocialEmbeds(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    if (htmlContent.indexOf('<blockquote') === -1) return htmlContent;
-
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-
-    const blockquotes = tempDiv.querySelectorAll(
-        'blockquote.twitter-tweet, blockquote.instagram-media'
-    );
-
-    blockquotes.forEach(bq => {
-        const links = bq.querySelectorAll('a[href]');
-        let url = '';
-        for (let i = links.length - 1; i >= 0; i--) {
-            const href = links[i].href || '';
-            if (/twitter\.com|x\.com|instagram\.com/i.test(href)) { url = href; break; }
-        }
-        if (!url && links.length) url = links[links.length - 1].href || '';
-        if (!url) { bq.remove(); return; }
-
-        const skeleton = document.createElement('span');
-        skeleton.className = 'link-preview-card link-preview-card--loading';
-        skeleton.setAttribute('data-type', 'link-preview');
-        skeleton.setAttribute('data-social-hydrate', url);
-
-        const hostname = (() => {
-            try { return new URL(url).hostname.replace(/^www\./, ''); } catch (e) { return ''; }
-        })();
-
-        const link = document.createElement('a');
-        link.href = url;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        link.className = 'link-preview-link';
-
-        const content = document.createElement('span');
-        content.className = 'link-preview-content';
-
-        const text = document.createElement('span');
-        text.className = 'link-preview-text';
-
-        const title = document.createElement('span');
-        title.className = 'link-preview-title';
-        title.textContent = hostname;
-
-        const urlWrap = document.createElement('span');
-        urlWrap.className = 'link-preview-url-wrapper';
-        const host = document.createElement('span');
-        host.className = 'link-preview-hostname';
-        host.textContent = hostname;
-        urlWrap.appendChild(host);
-
-        text.appendChild(title);
-        text.appendChild(urlWrap);
-        content.appendChild(text);
-        link.appendChild(content);
-        skeleton.appendChild(link);
-
-        bq.parentNode.replaceChild(skeleton, bq);
-    });
-
-    return tempDiv.innerHTML;
-}
-
-const _socialHydrationCache = new Map();
-const _liteEmbedCache = new Map();
-
-function hydrateLiteEmbeds(root) {
-    if (!root) return;
-    const wrappers = root.querySelectorAll('.lite-embed-wrapper[data-videoid]');
-    wrappers.forEach(wrapper => {
-        if (wrapper.querySelector('.lite-embed-caption')) return;
-        const videoid = wrapper.getAttribute('data-videoid');
-        if (!videoid) return;
-        const lite = wrapper.querySelector('lite-youtube, lite-vimeo');
-        if (!lite) return;
-
-        const kind = lite.tagName.toLowerCase() === 'lite-youtube' ? 'youtube' : 'vimeo';
-        const cacheKey = kind + ':' + videoid;
-
-        let promise = _liteEmbedCache.get(cacheKey);
-        if (!promise) {
-            const url = kind === 'youtube'
-                ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(videoid)
-                : 'https://vimeo.com/' + encodeURIComponent(videoid);
-            promise = fetch(OG_WORKER_URL + encodeURIComponent(url))
-                .then(r => r.ok ? r.json() : null)
-                .catch(() => null);
-            _liteEmbedCache.set(cacheKey, promise);
-        }
-
-        promise.then(data => {
-            if (!wrapper.parentNode) return;
-            if (!data || data.error || !data.title) return;
-            lite.setAttribute('data-title', data.title);
-            const caption = document.createElement('div');
-            caption.className = 'lite-embed-caption';
-
-            const titleEl = document.createElement('span');
-            titleEl.className = 'lite-embed-title';
-            titleEl.textContent = data.title;
-            caption.appendChild(titleEl);
-
-            if (data.author) {
-                const authorEl = document.createElement('span');
-                authorEl.className = 'lite-embed-author';
-                authorEl.textContent = data.author;
-                caption.appendChild(authorEl);
-            }
-
-            wrapper.appendChild(caption);
-        });
-    });
-}
-
-function hydrateSocialEmbeds(root) {
-    if (!root) return;
-    const skeletons = root.querySelectorAll('[data-social-hydrate]');
-    if (!skeletons.length) return;
-
-    skeletons.forEach(skeleton => {
-        const url = skeleton.getAttribute('data-social-hydrate');
-        if (!url) return;
-
-        let promise = _socialHydrationCache.get(url);
-        if (!promise) {
-            promise = fetch(OG_WORKER_URL + encodeURIComponent(url))
-                .then(r => r.ok ? r.json() : null)
-                .catch(() => null);
-            _socialHydrationCache.set(url, promise);
-        }
-
-        promise.then(data => {
-            if (!skeleton.parentNode) return;
-
-            if (!data || data.error || !data.title) {
-                skeleton.classList.remove('link-preview-card--loading');
+        previewArea.addEventListener('keydown', function (e) {
+            if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
+            var nsfwImg = e.target.closest('.nsfw-image');
+            if (nsfwImg && previewArea.contains(nsfwImg)) {
+                e.preventDefault();
+                var r = nsfwImg.classList.toggle('revealed');
+                nsfwImg.setAttribute('aria-pressed', String(r));
                 return;
             }
-
-            const link = skeleton.querySelector('.link-preview-link');
-            const text = skeleton.querySelector('.link-preview-text');
-            if (!link || !text) return;
-
-            const titleEl = text.querySelector('.link-preview-title');
-            if (titleEl) titleEl.textContent = data.title || url;
-
-            const urlRow = text.querySelector('.link-preview-url-wrapper');
-
-            if (data.author) {
-                const author = document.createElement('span');
-                author.className = 'link-preview-author';
-                author.textContent = data.author;
-                text.insertBefore(author, urlRow);
+            var nsfwTag = e.target.closest('.nsfw-tag');
+            if (nsfwTag && previewArea.contains(nsfwTag)) {
+                e.preventDefault();
+                handlePreviewNSFWToggle(nsfwTag);
+                return;
             }
-
-            if (data.description) {
-                const desc = document.createElement('span');
-                desc.className = 'link-preview-description';
-                desc.textContent = data.description;
-                text.insertBefore(desc, urlRow);
-            }
-
-            if (data.imageSrc) {
-                const finalImageUrl = data.imageSrc;
-                const proxied = finalImageUrl;
-                const imageWrap = document.createElement('span');
-                imageWrap.className = 'embedded-link-image';
-                const img = document.createElement('img');
-                img.className = 'link-preview-image';
-                img.loading = 'lazy';
-                img.alt = '';
-                img.src = proxied;
-                imageWrap.appendChild(img);
-                const contentWrap = skeleton.querySelector('.link-preview-content');
-                if (contentWrap) contentWrap.insertBefore(imageWrap, text);
-            }
-
-            skeleton.classList.remove('link-preview-card--loading');
+            var sh = e.target.closest('.spoiler-header');
+            if (sh && previewArea.contains(sh)) { e.preventDefault(); handlePreviewSpoilerToggle(sh); }
         });
-    });
-}
-
-function transformLegacyIframes(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    if (htmlContent.indexOf('<iframe') === -1) return htmlContent;
-
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-
-    const iframes = tempDiv.querySelectorAll('iframe[src]');
-    iframes.forEach(iframe => {
-        const src = iframe.getAttribute('src') || '';
-        const parsed = parseLegacyIframeProvider(src);
-        if (!parsed) return;
-
-        const wrapper = document.createElement('div');
-wrapper.className = 'lite-embed-wrapper';
-wrapper.setAttribute('data-videoid', parsed.videoid);
-if (parsed.start != null) wrapper.setAttribute('data-start', String(parsed.start));
-if (parsed.end   != null) wrapper.setAttribute('data-end',   String(parsed.end));
-
-const lite = document.createElement(
-    parsed.kind === 'youtube' ? 'lite-youtube' : 'lite-vimeo'
-);
-lite.setAttribute('videoid', parsed.videoid);
-if (parsed.start != null) lite.setAttribute('start', String(parsed.start));
-if (parsed.end   != null) lite.setAttribute('end',   String(parsed.end));
-wrapper.appendChild(lite);
-
-        const parent = iframe.parentNode;
-        const target = (
-            parent && parent.tagName === 'DIV' &&
-            parent.getAttribute('align') === 'center' &&
-            parent.children.length === 1
-        ) ? parent : iframe;
-
-        target.parentNode.replaceChild(wrapper, target);
-    });
-
-    return tempDiv.innerHTML;
-}
-
-function parseLegacyIframeProvider(src) {
-    if (!src) return null;
-
-    let m = src.match(/(?:youtube(?:-nocookie)?\.com\/(?:embed\/|v\/)|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
-    if (m) {
-        const result = { kind: 'youtube', videoid: m[1], start: null, end: null };
-        try {
-            const qIndex = src.indexOf('?');
-            if (qIndex >= 0) {
-                const hashIndex = src.indexOf('#', qIndex);
-                const queryStr = src.slice(qIndex + 1, hashIndex >= 0 ? hashIndex : undefined);
-                const params = new URLSearchParams(queryStr);
-                const start = params.get('start');
-                const end   = params.get('end');
-                if (start) {
-                    const parsed = parseTimeString(start);
-                    if (parsed != null) result.start = parsed;
-                }
-                if (end) {
-                    const parsed = parseInt(end, 10);
-                    if (!isNaN(parsed) && parsed > 0) result.end = parsed;
-                }
-            }
-        } catch (e) {}
-        return result;
     }
 
-    m = src.match(/player\.vimeo\.com\/video\/(\d+)/);
-    if (m) {
-        const result = { kind: 'vimeo', videoid: m[1], start: null };
-        try {
-            const hashIndex = src.indexOf('#');
-            if (hashIndex >= 0) {
-                const frag = src.slice(hashIndex + 1);
-                const fragMatch = frag.match(/^t=(.+)$/);
-                if (fragMatch) {
-                    const parsed = parseTimeString(fragMatch[1]);
-                    if (parsed != null) result.start = parsed;
-                }
+    function initPreviewQuotesAndSpoilers(previewArea) {
+        var checkQuoteOverflow = function (quote) {
+            var content = quote.querySelector('.quote-content');
+            var expandBtn = quote.querySelector('.quote-expand-btn');
+            if (!content || !expandBtn) return;
+            var maxH = parseFloat(getComputedStyle(content).maxHeight);
+            if (isNaN(maxH)) return;
+            var actualH = content.getBoundingClientRect().height;
+            var tallImg = false;
+            content.querySelectorAll('img').forEach(function (img) {
+                if (img.getBoundingClientRect().height > maxH + 2) tallImg = true;
+            });
+            var overflows = (content.scrollHeight > maxH + 2) || (actualH > maxH + 2) || tallImg;
+            if (!overflows) {
+                expandBtn.remove();
+                quote.classList.remove('long-quote');
             }
-        } catch (e) {}
-        return result;
-    }
-
-    return null;
-}
-
-    // ============================================================================
-    // ATTACHMENT CONVERSION
-    // ============================================================================
-
-    function getFileIcon(extension) {
-        const ext = extension.toLowerCase();
-        const map = {
-            'zip': 'fa-file-zipper',
-            'rar': 'fa-file-zipper',
-            '7z': 'fa-file-zipper',
-            'gz': 'fa-file-zipper',
-            'tar': 'fa-file-zipper',
-            'pdf': 'fa-file-pdf',
-            'doc': 'fa-file-word',
-            'docx': 'fa-file-word',
-            'odt': 'fa-file-word',
-            'rtf': 'fa-file-word',
-            'xls': 'fa-file-excel',
-            'xlsx': 'fa-file-excel',
-            'ods': 'fa-file-excel',
-            'csv': 'fa-file-excel',
-            'ppt': 'fa-file-powerpoint',
-            'pptx': 'fa-file-powerpoint',
-            'odp': 'fa-file-powerpoint',
-            'jpg': 'fa-file-image',
-            'jpeg': 'fa-file-image',
-            'png': 'fa-file-image',
-            'gif': 'fa-file-image',
-            'svg': 'fa-file-image',
-            'webp': 'fa-file-image',
-            'txt': 'fa-file-lines',
-            'log': 'fa-file-lines',
-            'js': 'fa-file-code',
-            'css': 'fa-file-code',
-            'html': 'fa-file-code',
-            'xml': 'fa-file-code',
-            'json': 'fa-file-code',
-            'mp3': 'fa-file-audio',
-            'wav': 'fa-file-audio',
-            'flac': 'fa-file-audio',
-            'mp4': 'fa-file-video',
-            'avi': 'fa-file-video',
-            'mkv': 'fa-file-video',
-            'default': 'fa-file'
         };
-        return map[ext] || map['default'];
-    }
-
-    function buildModernImageAttachment(imageUrl, alt, width, height, previewSrc) {
-        let filename = alt || 'image';
-        try {
-            const urlObj = new URL(imageUrl);
-            const pathname = urlObj.pathname;
-            const parts = pathname.split('/');
-            const lastPart = parts[parts.length - 1];
-            if (lastPart && lastPart.includes('.')) {
-                filename = lastPart;
+        previewArea.querySelectorAll('.modern-quote.long-quote').forEach(function (quote) {
+            var content = quote.querySelector('.quote-content');
+            if (!content) return;
+            var imgs = content.querySelectorAll('img');
+            if (imgs.length === 0) {
+                checkQuoteOverflow(quote);
             } else {
-                filename = alt || 'image';
+                var pending = imgs.length;
+                var onLoadOrError = function () {
+                    pending--;
+                    if (pending === 0) requestAnimationFrame(function () { setTimeout(function () { checkQuoteOverflow(quote); }, 50); });
+                };
+                imgs.forEach(function (img) {
+                    if (img.complete && img.naturalHeight !== 0) onLoadOrError();
+                    else { img.addEventListener('load', onLoadOrError); img.addEventListener('error', onLoadOrError); }
+                });
             }
-        } catch (e) {
-            filename = alt || 'image';
-        }
-
-        const title = 'Attached Image';
-        const details = filename + ' • IMAGE FILE';
-        const previewHtml = previewSrc ? `<div class="attachment-preview"><a href="${escapeHtml(imageUrl)}" class="attachment-image-link" title="${escapeHtml(title)}" target="_blank" rel="nofollow"><img src="${escapeHtml(previewSrc)}" alt="${escapeHtml(title)}" loading="lazy" decoding="async" style="max-width:100%;display:block;"${width ? ` width="${escapeHtml(width)}"` : ''}${height ? ` height="${escapeHtml(height)}"` : ''}></a></div>` : '';
-
-        return `<div class="modern-attachment image-attachment">
-            <div class="attachment-header">
-                <div class="attachment-icon"><i class="fa-regular fa-image" aria-hidden="true"></i></div>
-                <div class="attachment-info">
-                    <span class="attachment-title">${escapeHtml(title)}</span>
-                    <span class="attachment-details">${escapeHtml(details)}</span>
-                </div>
-                <div class="attachment-actions">
-                    <a href="${escapeHtml(imageUrl)}" class="attachment-download-btn" download="${escapeHtml(filename)}" title="Download image" target="_blank" rel="nofollow"><i class="fa-regular fa-download" aria-hidden="true"></i></a>
-                    <a href="${escapeHtml(imageUrl)}" class="attachment-view-btn" title="View full size" target="_blank" rel="nofollow"><i class="fa-regular fa-expand" aria-hidden="true"></i></a>
-                </div>
-            </div>
-            ${previewHtml}
-        </div>`;
+        });
+        requestAnimationFrame(function () {
+            previewArea.querySelectorAll('.modern-code').forEach(function (block) {
+                var content = block.querySelector('.code-content.collapsible-content');
+                var expandBtn = block.querySelector('.code-expand-btn');
+                if (!content || !expandBtn) return;
+                var maxH = parseFloat(getComputedStyle(content).maxHeight);
+                if (isNaN(maxH)) return;
+                if (content.scrollHeight <= maxH + 2) {
+                    content.classList.remove('collapsible-content');
+                    expandBtn.remove();
+                }
+            });
+        });
     }
 
-    function buildModernFileAttachment(filename, downloadUrl, downloads, fileType) {
-        const title = 'Attached File';
-        const details = filename + ' • ' + fileType;
-        const downloadsLabel = downloads === 1 ? '1 download' : `${downloads} downloads`;
-        
-        const extension = filename.split('.').pop() || '';
-        const iconClass = 'fa-regular ' + getFileIcon(extension);
-        const iconHtml = `<i class="${iconClass}" aria-hidden="true"></i>`;
-
-        return `<div class="modern-attachment file-attachment">
-            <div class="attachment-header">
-                <div class="attachment-icon">${iconHtml}</div>
-                <div class="attachment-info">
-                    <span class="attachment-title">${escapeHtml(title)}</span>
-                    <span class="attachment-details">${escapeHtml(details)}</span>
-                </div>
-                <div class="attachment-actions">
-                    <a href="${escapeHtml(downloadUrl)}" class="attachment-download-btn" download="${escapeHtml(filename)}" title="Download file" target="_blank" rel="nofollow"><i class="fa-regular fa-download" aria-hidden="true"></i></a>
-                </div>
-            </div>
-            <div class="attachment-stats">
-                <div class="stat-item"><i class="fa-regular fa-download" aria-hidden="true"></i><span>${downloadsLabel}</span></div>
-                <div class="stat-item"><i class="fa-regular fa-file" aria-hidden="true"></i><span>${escapeHtml(fileType)}</span></div>
-            </div>
-        </div>`;
+    function makeModalShell(width) {
+        var overlay = document.createElement('div');
+        overlay.className = 'modern-modal-overlay';
+        overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.7);z-index:10000;display:flex;align-items:center;justify-content:center;';
+        var box = document.createElement('div');
+        box.className = 'modern-modal-box';
+        box.style.cssText = 'background:var(--surface-color);border-radius:var(--radius-lg);padding:var(--space-lg);width:' + (width || 360) + 'px;max-width:90%;box-shadow:var(--shadow-lg);';
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+        return { overlay: overlay, box: box };
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-// Resolve the "download attachment" anchor inside a legacy .fancyborder
-// container, regardless of which state posts.js's tooltip pass has left
-// it in.
-//
-// The forum emits <a title="Download attachment">filename.ext</a>, but
-// autoTippyFromTitle (running from whenTippyReady / the tooltip observer)
-// rewrites that to data-tippy-content and strips the title. Depending on
-// whether tooltip init lands before or after the attachment scan, the
-// anchor carries either attribute — which is why conversion "sometimes"
-// works. Match both, plus a filename-text fallback for translated
-// tooltips (e.g. "Scarica allegato").
-// ─────────────────────────────────────────────────────────────────────────
-function findDownloadAttachmentLink(container) {
-    if (!container) return null;
-
-    // 1. Original state — title attribute intact.
-    const byTitle = container.querySelector('a[title="Download attachment"]');
-    if (byTitle) return byTitle;
-
-    // 2. Tooltip-converted state — data-tippy-content holds the tooltip
-    //    text either as plain text or as inner HTML like
-    //    <div class="tip-plain">Download attachment</div>.
-    const tipLinks = container.querySelectorAll('a[data-tippy-content]');
-    for (let i = 0; i < tipLinks.length; i++) {
-        const tip = tipLinks[i].getAttribute('data-tippy-content') || '';
-        if (tip.indexOf('Download attachment') !== -1 ||
-            tip.indexOf('Scarica allegato') !== -1) {
-            return tipLinks[i];
-        }
+    function showInputModal(title, placeholder, icon, callback, editorRef) {
+        var m = makeModalShell(340);
+        m.box.innerHTML =
+            '<h3 style="margin:0 0 var(--space-md) 0;"><i class="fa-regular ' + escapeHtml(icon || 'fa-image') + '" aria-hidden="true"></i> ' + escapeHtml(title) + '</h3>' +
+            '<input type="url" id="modal-input" class="modern-input" placeholder="' + escapeHtml(placeholder) + '" style="width:100%;">' +
+            '<div style="display:flex;gap:var(--space-sm);margin-top:var(--space-md);justify-content:flex-end;">' +
+                '<button id="modal-cancel" class="modern-btn modern-btn-secondary">Cancel</button>' +
+                '<button id="modal-submit" class="modern-btn modern-btn-primary">Insert</button>' +
+            '</div>';
+        var input = m.box.querySelector('#modal-input');
+        input.focus();
+        function close() { m.overlay.remove(); document.removeEventListener('keydown', onEsc); if (editorRef) editorRef.commands.focus(); }
+        function onEsc(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } }
+        document.addEventListener('keydown', onEsc);
+        m.box.querySelector('#modal-cancel').onclick = close;
+        m.box.querySelector('#modal-submit').onclick = function () { var v = input.value.trim(); if (v) callback(v); close(); };
+        input.addEventListener('keypress', function (e) { if (e.key === 'Enter') m.box.querySelector('#modal-submit').click(); });
     }
 
-    // 3. Fallback — an <a> whose text looks like a filename (has an
-    //    extension) and does not wrap an <img>. Catches locale variants
-    //    of the tooltip that the string check above wouldn't.
-    const allLinks = container.querySelectorAll('a');
-    for (let j = 0; j < allLinks.length; j++) {
-        const a = allLinks[j];
-        if (a.querySelector('img')) continue;
-        const text = (a.textContent || '').trim();
-        if (text && /\.\w{1,8}$/.test(text)) return a;
+    function showSpoilerTitleModal(initial, callback, editorRef) {
+        var m = makeModalShell(360);
+        m.box.innerHTML =
+            '<h3 style="margin:0 0 var(--space-xs) 0;"><i class="fa-regular fa-eye-slash"></i> Spoiler title</h3>' +
+            '<p style="margin:0 0 var(--space-md) 0;color:var(--text-tertiary);font-size:var(--text-xs);">Optional. Leave empty for a plain spoiler.</p>' +
+            '<input type="text" id="m-sp" class="modern-input" placeholder="e.g. Route: Lily - Chapter 5" maxlength="80" style="width:100%;" value="' + escapeHtml(initial || '') + '">' +
+            '<div style="display:flex;gap:var(--space-sm);margin-top:var(--space-md);justify-content:flex-end;">' +
+                '<button id="modal-cancel" class="modern-btn modern-btn-secondary">Cancel</button>' +
+                '<button id="modal-submit" class="modern-btn modern-btn-primary">Save</button>' +
+            '</div>';
+        var input = m.box.querySelector('#m-sp');
+        input.focus(); input.select();
+        function close() { m.overlay.remove(); document.removeEventListener('keydown', onEsc); if (editorRef) editorRef.commands.focus(); }
+        function onEsc(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } }
+        function submit() { var v = input.value.trim().replace(/[{}]/g, '').replace(/[\r\n]+/g, ' ').trim(); callback(v); close(); }
+        document.addEventListener('keydown', onEsc);
+        m.box.querySelector('#modal-cancel').onclick = close;
+        m.box.querySelector('#modal-submit').onclick = submit;
+        input.addEventListener('keypress', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
     }
 
-    return null;
-}
+    var CODE_LANG_SUGGESTIONS = [
+        "Ren'Py", 'Python', 'JavaScript', 'TypeScript', 'Lua', 'HTML', 'CSS', 'JSON', 'XML', 'YAML',
+        'SQL', 'Bash', 'Shell', 'PowerShell', 'C', 'C++', 'C#', 'Java', 'Kotlin', 'Rust', 'Go',
+        'Ruby', 'PHP', 'Swift', 'Markdown', 'Plain text'
+    ];
 
-function transformLegacyAttachments(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-    const fancyTops = tempDiv.querySelectorAll('.fancytop');
-    fancyTops.forEach(fancyTop => {
-        let container = null;
-        let isImage = false;
-        let next = fancyTop.nextElementSibling;
-
-        // Image attachment: .fancytop → div[align="center"] > a.fancyborder > img
-        if (next && next.tagName === 'DIV' && next.hasAttribute('align') && next.getAttribute('align') === 'center') {
-            const link = next.querySelector('a.fancyborder');
-            if (link && link.querySelector('img')) {
-                container = next;
-                isImage = true;
-            }
-        }
-        // File attachment: .fancytop → div.fancyborder
-        // Tolerant lookup — survives the tooltip pass rewriting
-        // title → data-tippy-content.
-        if (!container && next && next.classList && next.classList.contains('fancyborder')) {
-            if (findDownloadAttachmentLink(next)) {
-                container = next;
-                isImage = false;
-            }
-        }
-        if (!container) return;
-
-        let modernHtml = '';
-        if (isImage) {
-            const link = container.querySelector('a.fancyborder');
-            const img = link ? link.querySelector('img') : null;
-            if (!link || !img) return;
-            const imageUrl = link.getAttribute('href');
-            const previewSrc = img.getAttribute('src') || imageUrl;
-            const alt = img.getAttribute('alt') || '';
-            const width = img.getAttribute('width') || '';
-            const height = img.getAttribute('height') || '';
-            modernHtml = buildModernImageAttachment(imageUrl, alt, width, height, previewSrc);
-        } else {
-            const fileLink = findDownloadAttachmentLink(container);
-            if (!fileLink) return;
-            const filename = fileLink.textContent.trim();
-            const downloadUrl = fileLink.getAttribute('href') || '#';
-            const small = container.querySelector('small');
-            let downloads = 0;
-            if (small) {
-                const match = small.textContent.match(/\(Number of downloads:\s*(\d+)\)/i);
-                if (match) downloads = parseInt(match[1], 10) || 0;
-            }
-            const extension = filename.split('.').pop().toLowerCase();
-            const fileType = extension.toUpperCase() + ' FILE';
-            modernHtml = buildModernFileAttachment(filename, downloadUrl, downloads, fileType);
-        }
-
-        if (modernHtml) {
-            const parent = fancyTop.parentNode;
-            const modernNode = createElementFromHTML(modernHtml);
-            if (modernNode) {
-                parent.insertBefore(modernNode, fancyTop);
-                fancyTop.remove();
-                container.remove();
-
-                let nextSibling = modernNode.nextSibling;
-                while (nextSibling && nextSibling.tagName === 'BR') {
-                    const toRemove = nextSibling;
-                    nextSibling = nextSibling.nextSibling;
-                    toRemove.remove();
-                }
-            }
-        }
-    });
-    return tempDiv.innerHTML;
-}
-
-    // ============================================================================
-    // POLL CONVERSION
-    // ============================================================================
-
-        function convertPoll() {
-        if (document.body.id !== 'topic') return;
-        const legacyPoll = document.querySelector('div.poll');
-        if (!legacyPoll) return;
-
-        // Self-consistent idempotency check: skip only if a modern poll
-        // already exists in the container. When the container is wiped
-        // by a re-conversion (setSanitizedHTML(container, '')), the
-        // modern poll goes with it, so this correctly triggers a fresh
-        // conversion on the next pass. Replaces the old dataset.converted
-        // marker, which outlived the container wipe and caused the poll
-        // to vanish after any observer-driven re-conversion.
-        const container = getPostsContainer();
-        if (container.querySelector('.modern-poll')) return;
-
-        const pollData = parseLegacyPoll(legacyPoll);
-        if (!pollData) return;
-
-        const modernHtml = buildModernPoll(pollData);
-        const modernPoll = createElementFromHTML(modernHtml);
-        if (!modernPoll) return;
-
-        const firstPost = container.querySelector('.post-card');
-        if (firstPost) {
-            container.insertBefore(modernPoll, firstPost);
-        } else {
-            container.prepend(modernPoll);
-        }
-
-        attachPollHandlers(modernPoll, legacyPoll, pollData);
+    function showCodeLangModal(initial, callback, editorRef) {
+        var m = makeModalShell(360);
+        var opts = CODE_LANG_SUGGESTIONS.map(function (l) { return '<option value="' + escapeHtml(l) + '"></option>'; }).join('');
+        m.box.innerHTML =
+            '<h3 style="margin:0 0 var(--space-xs) 0;"><i class="fa-regular fa-code"></i> Code language</h3>' +
+            '<p style="margin:0 0 var(--space-md) 0;color:var(--text-tertiary);font-size:var(--text-xs);">Optional. Shown on the code block header.</p>' +
+            '<input type="text" id="m-cl" class="modern-input" list="m-cl-l" placeholder="e.g. Python, Ren\'Py" maxlength="40" style="width:100%;" value="' + escapeHtml(initial || '') + '">' +
+            '<datalist id="m-cl-l">' + opts + '</datalist>' +
+            '<div style="display:flex;gap:var(--space-sm);margin-top:var(--space-md);justify-content:flex-end;">' +
+                '<button id="modal-cancel" class="modern-btn modern-btn-secondary">Cancel</button>' +
+                '<button id="modal-submit" class="modern-btn modern-btn-primary">Save</button>' +
+            '</div>';
+        var input = m.box.querySelector('#m-cl');
+        input.focus(); input.select();
+        function close() { m.overlay.remove(); document.removeEventListener('keydown', onEsc); if (editorRef) editorRef.commands.focus(); }
+        function onEsc(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } }
+        function submit() { var v = input.value.trim().replace(/[\r\n]+/g, ' ').trim(); callback(v); close(); }
+        document.addEventListener('keydown', onEsc);
+        m.box.querySelector('#modal-cancel').onclick = close;
+        m.box.querySelector('#modal-submit').onclick = submit;
+        input.addEventListener('keypress', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
     }
 
-    function parseLegacyPoll(legacyPoll) {
-        try {
-            const titleEl = legacyPoll.querySelector('.sunbar.top.Item');
-            const title = titleEl ? titleEl.textContent.trim() : 'Poll';
+    function showLinkModal(initialHref, callback, editorRef) {
+        var m = makeModalShell(360);
+        var isEdit = initialHref != null;
+        m.box.innerHTML =
+            '<h3 style="margin:0 0 var(--space-md) 0;"><i class="fa-regular fa-link"></i> ' + (isEdit ? 'Edit link' : 'Insert link') + '</h3>' +
+            (isEdit ? '' : '<div style="margin-bottom:var(--space-md);"><label style="display:block;margin-bottom:var(--space-xs);color:var(--text-secondary);">Link text (optional)</label><input type="text" id="m-lt" class="modern-input" placeholder="Enter text to display" style="width:100%;"></div>') +
+            '<div style="margin-bottom:var(--space-md);"><label style="display:block;margin-bottom:var(--space-xs);color:var(--text-secondary);">URL</label><input type="url" id="m-lu" class="modern-input" placeholder="https://example.com" style="width:100%;" value="' + escapeHtml(initialHref || '') + '"></div>' +
+            '<div style="display:flex;gap:var(--space-sm);justify-content:flex-end;">' +
+                '<button id="modal-cancel" class="modern-btn modern-btn-secondary">Cancel</button>' +
+                '<button id="modal-submit" class="modern-btn modern-btn-primary">' + (isEdit ? 'Save' : 'Insert link') + '</button>' +
+            '</div>';
+        var textInput = m.box.querySelector('#m-lt');
+        var urlInput = m.box.querySelector('#m-lu');
+        urlInput.focus(); if (isEdit) urlInput.select();
+        function close() { m.overlay.remove(); document.removeEventListener('keydown', onEsc); if (editorRef) editorRef.commands.focus(); }
+        function onEsc(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } }
+        document.addEventListener('keydown', onEsc);
+        m.box.querySelector('#modal-cancel').onclick = close;
+        m.box.querySelector('#modal-submit').onclick = function () {
+            var lt = textInput ? textInput.value.trim() : '';
+            var lu = urlInput.value.trim();
+            if (lu) callback(lu, lt || null);
+            close();
+        };
+        if (textInput) textInput.addEventListener('keypress', function (e) { if (e.key === 'Enter') m.box.querySelector('#modal-submit').click(); });
+        urlInput.addEventListener('keypress', function (e) { if (e.key === 'Enter') m.box.querySelector('#modal-submit').click(); });
+    }
 
-            const hasRadio = legacyPoll.querySelector('input[name="poll_vote"]') !== null;
-            const hasBar = legacyPoll.querySelector('.bar') !== null;
-            const hasDelVote = legacyPoll.querySelector('input[name="delvote"]') !== null;
-            const hasNullVote = legacyPoll.querySelector('input[name="nullvote"]') !== null;
-            const hasYouVoted = legacyPoll.textContent.includes('You have voted');
+    function showImageEditModal(initialAlt, initialSize, callback, editorRef) {
+        var m = makeModalShell(380);
+        var sizes = [
+            { value: 'small', label: 'Small (25%)' },
+            { value: 'medium', label: 'Medium (50%)' },
+            { value: 'large', label: 'Large (75%)' },
+            { value: '', label: 'Full width' }
+        ];
+        var sizeHtml = sizes.map(function (s) {
+            var checked = (initialSize || '') === s.value ? ' checked' : '';
+            return '<label class="modern-radio" style="margin-right:var(--space-md);margin-bottom:var(--space-xs);"><input type="radio" name="m-size" value="' + s.value + '"' + checked + '><span>' + s.label + '</span></label>';
+        }).join('');
+        m.box.innerHTML =
+            '<h3 style="margin:0 0 var(--space-xs) 0;"><i class="fa-regular fa-image"></i> Edit image</h3>' +
+            '<p style="margin:0 0 var(--space-md) 0;color:var(--text-tertiary);font-size:var(--text-xs);">Describe the image for accessibility, and optionally resize it.</p>' +
+            '<div style="margin-bottom:var(--space-md);"><label style="display:block;font-size:var(--text-xs);color:var(--text-secondary);margin-bottom:var(--space-xs);">Alt text</label><input type="text" id="m-alt" class="modern-input" placeholder="Describe this image" maxlength="200" style="width:100%;" value="' + escapeHtml(initialAlt || '') + '"></div>' +
+            '<div style="margin-bottom:var(--space-md);"><label style="display:block;font-size:var(--text-xs);color:var(--text-secondary);margin-bottom:var(--space-xs);">Display size</label><div style="display:flex;flex-wrap:wrap;gap:var(--space-sm);">' + sizeHtml + '</div></div>' +
+            '<div style="display:flex;gap:var(--space-sm);justify-content:flex-end;">' +
+                '<button id="modal-cancel" class="modern-btn modern-btn-secondary">Cancel</button>' +
+                '<button id="modal-submit" class="modern-btn modern-btn-primary">Save</button>' +
+            '</div>';
+        var altInput = m.box.querySelector('#m-alt');
+        altInput.focus(); altInput.select();
+        function close() { m.overlay.remove(); document.removeEventListener('keydown', onEsc); if (editorRef) editorRef.commands.focus(); }
+        function onEsc(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } }
+        document.addEventListener('keydown', onEsc);
+        m.box.querySelector('#modal-cancel').onclick = close;
+        m.box.querySelector('#modal-submit').onclick = function () {
+            var c = m.box.querySelector('input[name="m-size"]:checked');
+            var size = c ? c.value : '';
+            callback(altInput.value.trim(), size || null);
+            close();
+        };
+    }
 
-            let state = 'vote';
-            if (hasYouVoted && hasDelVote) {
-                state = 'voted';
-            } else if (hasBar && !hasRadio) {
-                state = 'results';
-            } else if (hasRadio && !hasBar) {
-                state = 'vote';
-            } else if (hasBar && hasRadio) {
-                if (hasDelVote) state = 'voted';
-                else state = 'results';
-            }
+    var EMOJI_GROUPS = [
+        { name: 'Emojis', emojis: [
+            '😀','😃','😄','😁','😆','😅','🤣','😂','🙂','😉','😊','😇','🥰','😍','🤩','😘','🥲','😏','😋','😛',
+            '😜','🤪','😝','🤗','🤭','🤫','🤔','🤤','🥳','😎','🤓','🧐','🙃','🤐','🤨','😒','🙄','😬','😌','😔',
+            '😪','😴','😷','🤒','🤕','🤢','🤮','🤧','🥵','🥶','😵','🤯','😕','😟','🙁','😮','😲','😳','🥺','😨',
+            '😥','😢','😭','😱','😖','😣','😞','😓','😩','😫','😤','😡','😠','🤬','😈','👿','💀','💩','🤡','👋',
+            '👌','👍','👎','✊','👏','🙏','💪','👀','🤦','🤷','🎉','❤️','💔','🔥','💯','💥'
+        ] }
+    ];
 
-            let choices = [];
-            let totalVotes = 0;
-            let userVoteIndex = -1;
+    var EMOJI_NAME_MAP = {
+        smile:'🙂', joy:'😂', lol:'😆', wink:'😉', thinking:'🤔', cry:'😢', sweat:'😅',
+        eyeroll:'🙄', eyebrow:'🤨', facepalm:'🤦', hearteyes:'😍', party:'🥳', frown:'🙁',
+        heart:'❤️', fire:'🔥', hundred:'💯', eyes:'👀', skull:'💀', thumbsup:'👍',
+        thumbsdown:'👎', clap:'👏', wave:'👋', pray:'🙏'
+    };
 
-            if (state === 'vote') {
-                const items = legacyPoll.querySelectorAll('li.Item');
-                for (const li of items) {
-                    const label = li.querySelector('label');
-                    if (label) {
-                        const text = label.textContent.trim();
-                        const input = label.querySelector('input');
-                        let choiceText = text;
-                        if (input) {
-                            choiceText = text.replace(input.value || '', '').trim();
-                        }
-                        choices.push({ label: choiceText, votes: 0, percentage: 0 });
-                    }
-                }
-                totalVotes = 0;
-            } else {
-                const items = legacyPoll.querySelectorAll('li');
-                for (const li of items) {
-                    const left = li.querySelector('.left.Sub.Item');
-                    const center = li.querySelector('.center.Sub.Item .bar');
-                    const right = li.querySelector('.right.Sub.Item');
-                    if (!left || !center || !right) continue;
-                    let label = left.textContent.trim();
-                    const strong = left.querySelector('strong');
-                    if (strong) label = strong.textContent.trim();
+    var EMOJI_RECENTS_KEY = 'editor-emoji-recents-v1';
+    var EMOJI_RECENTS_MAX = 16;
 
-                    const barSpan = center.querySelector('span');
-                    let percentage = 0;
-                    if (barSpan) {
-                        const percText = barSpan.textContent.trim().replace('%', '');
-                        percentage = parseFloat(percText) || 0;
-                    }
-                    let votesText = right.textContent.trim();
-                    votesText = votesText.replace(/[^0-9]/g, '');
-                    const votes = parseInt(votesText, 10) || 0;
+    function loadEmojiRecents() {
+        try { var r = localStorage.getItem(EMOJI_RECENTS_KEY); if (!r) return []; var a = JSON.parse(r); return Array.isArray(a) ? a : []; }
+        catch (e) { return []; }
+    }
 
-                    choices.push({ label, votes, percentage });
-                    totalVotes += votes;
-                }
+    function saveEmojiRecents(arr) {
+        try { localStorage.setItem(EMOJI_RECENTS_KEY, JSON.stringify(arr.slice(0, EMOJI_RECENTS_MAX))); } catch (e) {}
+    }
 
-                if (state === 'voted') {
-                    const itemsWithMax = legacyPoll.querySelectorAll('li.max');
-                    if (itemsWithMax.length === 1) {
-                        const li = itemsWithMax[0];
-                        const left = li.querySelector('.left.Sub.Item');
-                        if (left) {
-                            const strong = left.querySelector('strong');
-                            if (strong) {
-                                const label = strong.textContent.trim();
-                                for (let i = 0; i < choices.length; i++) {
-                                    if (choices[i].label === label) {
-                                        userVoteIndex = i;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    function pushEmojiRecent(e) {
+        var r = loadEmojiRecents(); var i = r.indexOf(e);
+        if (i !== -1) r.splice(i, 1);
+        r.unshift(e); saveEmojiRecents(r);
+    }
 
-                if (totalVotes > 0) {
-                    for (let c of choices) {
-                        c.percentage = (c.votes / totalVotes) * 100;
-                    }
-                }
-            }
+    function emojiToCodePoint(emoji) {
+        var cps = Array.from(emoji).map(function (ch) { return ch.codePointAt(0).toString(16); });
+        return cps.filter(function (c) { return c !== 'fe0f'; }).join('-');
+    }
 
-            let voters = 0;
-            const votersMatch = legacyPoll.textContent.match(/\(Voters:\s*(\d+)\)/);
-            if (votersMatch) voters = parseInt(votersMatch[1], 10);
+    var ASCII_EMOTICON_MAP = {
+        '*\\0/*':'1f646','*\\O/*':'1f646','-___-':'1f611',":'-)":'1f602',"':-)":'1f605',"':-D":'1f605',
+        ':-D':'1f603',":')":'1f602',":-)":'1f642',"(:":'1f643',";)":'1f609',':P':'1f61b',':D':'1f603',
+        ':)':'1f642',':(':'1f61e','<3':'2764','(y)':'1f44d',"B-)":'1f60e','-_-':'1f611'
+    };
 
-            const form = legacyPoll.closest('form');
+    // Loaded once and shared by every editor (reply, full, fast edit, quote).
+    // The imports are independent, so they are requested together instead of one
+    // after another — the old sequential awaits made the editor wait for ~15
+    // network round trips back to back.
+    function loadTipTapDeps() {
+        if (_tiptapDepsPromise) return _tiptapDepsPromise;
+        _tiptapDepsPromise = (async function () {
+            const [
+                core, pmState, pmView, sk, ph, ul, im, lk, mn, cbl, lh, ccl, typo, bq
+            ] = await Promise.all([
+                import('https://esm.sh/@tiptap/core@2.5.2'),
+                import('https://esm.sh/prosemirror-state@1.4.3'),
+                import('https://esm.sh/prosemirror-view@1.33.0'),
+                import('https://esm.sh/@tiptap/starter-kit@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-placeholder@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-underline@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-image@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-link@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-mention@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-code-block-lowlight@2.5.2'),
+                import('https://esm.sh/lowlight@3'),
+                import('https://esm.sh/@tiptap/extension-character-count@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-typography@2.5.2'),
+                import('https://esm.sh/@tiptap/extension-blockquote@2.5.2')
+            ]);
+
+            const Editor = core.Editor || (core.default && core.default.Editor);
+            const Node = core.Node || (core.default && core.default.Node);
+            const Mark = core.Mark || (core.default && core.default.Mark);
+            const Extension = core.Extension || (core.default && core.default.Extension);
+            const InputRule = core.InputRule || (core.default && core.default.InputRule);
+            if (!Editor || !Node || !Mark || !Extension || !InputRule) throw new Error('TipTap core missing');
+
+            const { Plugin, PluginKey, TextSelection, NodeSelection } = pmState;
+            const { Decoration, DecorationSet } = pmView;
+
+            const BlockquoteClass = bq.Blockquote
+                || (bq.default && bq.default.Blockquote)
+                || bq.default
+                || bq;
 
             return {
-                title,
-                choices,
-                totalVotes,
-                voters,
-                state,
-                userVoteIndex,
-                form
+                Editor, Node, Mark, Extension, InputRule,
+                Plugin, PluginKey, TextSelection, NodeSelection,
+                Decoration, DecorationSet,
+                StarterKit: sk.StarterKit || (sk.default && sk.default.StarterKit),
+                Placeholder: ph.Placeholder || (ph.default && ph.default.Placeholder),
+                Underline: ul.Underline || (ul.default && ul.default.Underline),
+                BaseImage: im.Image || (im.default && im.default.Image),
+                Link: lk.Link || (lk.default && lk.default.Link),
+                Mention: mn.Mention || (mn.default && mn.default.Mention),
+                CodeBlockLowlight: cbl.CodeBlockLowlight || (cbl.default && cbl.default.CodeBlockLowlight),
+                createLowlight: lh.createLowlight,
+                common: lh.common,
+                CharacterCount: ccl.CharacterCount || (ccl.default && ccl.default.CharacterCount),
+                Typography: typo.Typography || (typo.default && typo.default.Typography),
+                Blockquote: BlockquoteClass
             };
+        })();
+        // A failed load must not be cached forever — let the next editor retry.
+        _tiptapDepsPromise.catch(function () { _tiptapDepsPromise = null; });
+        return _tiptapDepsPromise;
+    }
+
+   // ─────────────────────────────────────────────────────────────────────────
+// Topic meta section — Title + Thumbnail picker
+//
+// Rendered above the toolbar in the full editor when the legacy form
+// carries #TopicTitle (i.e. the user is creating or editing a topic
+// opening post). Syncs the two visible controls back into the legacy
+// hidden fields (#TopicTitle, #TopicDesc) on submit.
+//
+// #TopicDesc carries either an <img class="tmb" …> thumbnail override
+// or nothing at all. When nothing is written, the forum server falls
+// back to the first image in the post — boards.js reads that image from
+// h4.desc, so no boards-side change is needed.
+//
+// Reddit-style state machine:
+//   auto     — #TopicDesc left untouched (server picks first image)
+//   explicit — #TopicDesc holds the <img class="tmb"> payload
+// The picker starts in auto mode. Upload / Use URL transition to
+// explicit. "Use first image from post" transitions back to auto. A
+// text-only legacy #TopicDesc is preserved unless the user picks a
+// thumbnail, in which case the text is replaced.
+// ─────────────────────────────────────────────────────────────────────────
+function buildTopicMetaSection(opts) {
+    opts = opts || {};
+    var legacyForm = opts.legacyForm;
+    var mode = opts.mode || 'create'; // 'create' | 'edit'
+
+    var legacyTitle = legacyForm ? legacyForm.querySelector('#TopicTitle') : null;
+    var legacyDesc  = legacyForm ? legacyForm.querySelector('#TopicDesc')  : null;
+
+    var MAX_TITLE_LEN = 200;
+    var DESC_MAX_BYTES = 400; // legacy input maxlength
+
+    // ── State ────────────────────────────────────────────────────────────
+    var originalDescValue = legacyDesc ? (legacyDesc.value || '') : '';
+    var hasExplicitImage  = false;
+    var explicitImageData = null;
+    var descTouched       = false;
+    var autoImageData     = null;
+    var isUploading       = false;
+    var editorRef         = null;
+    var sendStateUpdater  = null;
+    var _autoScanTimer    = null;
+
+    function isAutoThumbCandidate(node) {
+        if (!node || node.type.name !== 'image') return false;
+        var attrs = node.attrs || {};
+        var src = attrs.src || '';
+        var alt = attrs.alt || '';
+        if (!src) return false;
+
+        if (src.indexOf('twemoji') !== -1) return false;
+
+        if (src.indexOf('upload.forumfree.net') !== -1 &&
+            alt.charAt(0) === ':' && alt.charAt(alt.length - 1) === ':') {
+            return false;
+        }
+
+        if (EXCLUDE_GIF_THUMBNAILS && /\.gif(?:[?#]|$)/i.test(src)) return false;
+
+        return true;
+    }
+
+    function scanForAutoImage() {
+        if (!editorRef) return null;
+        try {
+            var found = null;
+            editorRef.state.doc.content.content.forEach(function (topNode) {
+                if (found) return;
+                var topName = topNode.type.name;
+                if (topName === 'blockquote' || topName === 'spoiler') return;
+                if (isAutoThumbCandidate(topNode)) {
+                    found = {
+                        src: topNode.attrs.src,
+                        width: topNode.attrs.width ? parseInt(topNode.attrs.width, 10) : null,
+                        height: topNode.attrs.height ? parseInt(topNode.attrs.height, 10) : null,
+                        alt: topNode.attrs.alt || 'Topic thumbnail (auto)'
+                    };
+                    return;
+                }
+                topNode.descendants(function (n) {
+                    if (found) return;
+                    if (isAutoThumbCandidate(n)) {
+                        found = {
+                            src: n.attrs.src,
+                            width: n.attrs.width ? parseInt(n.attrs.width, 10) : null,
+                            height: n.attrs.height ? parseInt(n.attrs.height, 10) : null,
+                            alt: n.attrs.alt || 'Topic thumbnail (auto)'
+                        };
+                    }
+                });
+            });
+            return found;
         } catch (e) {
-            console.warn('[PostsModule] Failed to parse poll:', e);
             return null;
         }
     }
 
-function buildModernPoll(data) {
-    const { title, choices, totalVotes, voters, state, userVoteIndex } = data;
-
-    let pollState = state;
-    let headerStats = '';
-    let footerMessage = '';
-    let actionsHtml = '';
-
-    if (pollState === 'vote') {
-        headerStats = '';
-        footerMessage = 'Select your choice and click Vote';
-        actionsHtml = `
-            <button type="button" class="poll-btn vote-btn"><i class="fa-regular fa-check" aria-hidden="true"></i>Vote</button>
-            <button type="button" class="poll-btn secondary view-results-btn"><i class="fa-regular fa-chart-bar" aria-hidden="true"></i>View Results</button>
-        `;
-    } else if (pollState === 'results') {
-        headerStats = `<i class="fa-regular fa-users" aria-hidden="true"></i><span>${voters} ${voters === 1 ? 'voter' : 'voters'}</span>`;
-        footerMessage = `Poll results • ${voters} ${voters === 1 ? 'voter' : 'voters'}`;
-        actionsHtml = `
-            <button type="button" class="poll-btn secondary" onclick="location.reload()"><i class="fa-regular fa-rotate" aria-hidden="true"></i>Refresh</button>
-        `;
-    } else if (pollState === 'voted') {
-        headerStats = `<i class="fa-regular fa-users" aria-hidden="true"></i><span>${voters} ${voters === 1 ? 'voter' : 'voters'}</span>`;
-        const votedChoice = (userVoteIndex >= 0 && userVoteIndex < choices.length) ? choices[userVoteIndex].label : 'unknown';
-        footerMessage = `You voted for option&nbsp;<strong>${userVoteIndex + 1}</strong>&nbsp;: <span class="poll-choice-name">${escapeHtml(votedChoice)}</span>`;
-        actionsHtml = `
-            <button type="button" class="poll-btn delete cancel-vote-btn"><i class="fa-regular fa-xmark" aria-hidden="true"></i>Cancel vote</button>
-        `;
+    if (originalDescValue) {
+        var m = originalDescValue.match(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/i);
+        if (m) {
+            var full = m[0];
+            var wM = full.match(/\bwidth\s*=\s*["']?(\d+)/i);
+            var hM = full.match(/\bheight\s*=\s*["']?(\d+)/i);
+            var aM = full.match(/\balt\s*=\s*["']([^"']*)["']/i);
+            hasExplicitImage = true;
+            explicitImageData = {
+                src: m[1],
+                width:  wM ? parseInt(wM[1], 10) : null,
+                height: hM ? parseInt(hM[1], 10) : null,
+                alt:    aM ? aM[1] : 'Topic thumbnail'
+            };
+        }
     }
 
-    let choicesHtml = '';
-    const maxVotes = choices.length ? Math.max(...choices.map(c => c.votes)) : 0;
+    var section = document.createElement('div');
+    section.className = 'modern-topic-meta';
 
-    for (let i = 0; i < choices.length; i++) {
-        const choice = choices[i];
-        const isMax = pollState !== 'vote' && choice.votes === maxVotes && maxVotes > 0;
-        const isSelected = (pollState === 'vote' && false) || (pollState === 'voted' && i === userVoteIndex);
-        const choiceClasses = ['poll-choice'];
-        if (isMax) choiceClasses.push('max');
-        if (isSelected) choiceClasses.push('selected');
+    var titleRow = document.createElement('div');
+    titleRow.className = 'modern-topic-title-row';
+    titleRow.innerHTML =
+        '<label class="modern-topic-label" for="modern-topic-title">' +
+            'Topic Title <span class="required-star" aria-hidden="true">*</span>' +
+        '</label>' +
+        '<div class="modern-topic-title-input-wrap">' +
+            '<input type="text" id="modern-topic-title" class="modern-input" ' +
+                'maxlength="' + MAX_TITLE_LEN + '" autocomplete="off" spellcheck="true" ' +
+                'placeholder="Give your topic a clear, descriptive title">' +
+            '<span class="modern-char-counter" aria-hidden="true">0 / ' + MAX_TITLE_LEN + '</span>' +
+        '</div>';
+    section.appendChild(titleRow);
 
-        let radioHtml = '';
-        if (pollState === 'vote') {
-            radioHtml = `<input type="radio" class="choice-radio" id="modern_poll_vote${i}" name="poll_vote" value="${i}" aria-label="${escapeHtml(String(choice.label).replace(/<[^>]*>/g, ''))}" onclick="event.stopPropagation()">`;
-        } else if (pollState === 'voted' && isSelected) {
-            radioHtml = `<input type="radio" class="choice-radio" checked disabled aria-label="${escapeHtml(String(choice.label).replace(/<[^>]*>/g, ''))}">`;
-        }
+    var titleInput = titleRow.querySelector('#modern-topic-title');
+    var charCounter = titleRow.querySelector('.modern-char-counter');
 
-        let labelHtml = sanitizeHTML(choice.label);
-        if (pollState === 'voted' && isSelected) {
-            labelHtml += '&nbsp;<strong>(Your vote)</strong>';
-        }
+    var thumbBlock = document.createElement('div');
+    thumbBlock.className = 'modern-thumbnail-picker';
+    thumbBlock.innerHTML =
+        '<div class="modern-thumb-header">' +
+            '<label class="modern-topic-label">Topic thumbnail</label>' +
+            '<span class="modern-thumb-hint">Optional. Shown next to your topic in the board listing.</span>' +
+        '</div>' +
+        '<div class="modern-thumb-row">' +
+            '<div class="modern-thumb-preview" aria-hidden="true">' +
+                '<div class="modern-thumb-placeholder"><i class="fa-regular fa-image"></i></div>' +
+            '</div>' +
+            '<div class="modern-thumb-controls">' +
+                '<div class="modern-thumb-buttons">' +
+                    '<button type="button" class="modern-btn modern-btn-secondary modern-thumb-upload"><i class="fa-regular fa-cloud-arrow-up" aria-hidden="true"></i> Upload</button>' +
+                    '<button type="button" class="modern-btn modern-btn-secondary modern-thumb-url"><i class="fa-regular fa-link" aria-hidden="true"></i> Use URL</button>' +
+                    '<button type="button" class="modern-btn modern-btn-secondary modern-thumb-auto" hidden><i class="fa-regular fa-rotate-left" aria-hidden="true"></i> Use first image from post</button>' +
+                '</div>' +
+                '<div class="modern-thumb-status" aria-live="polite"></div>' +
+            '</div>' +
+        '</div>';
+    section.appendChild(thumbBlock);
 
-        const percentageDisplay = choice.percentage.toFixed(2);
-        const votesDisplay = choice.votes + (choice.votes === 1 ? ' vote' : ' votes');
+    var thumbPreview = thumbBlock.querySelector('.modern-thumb-preview');
+    var thumbStatus  = thumbBlock.querySelector('.modern-thumb-status');
+    var uploadBtn    = thumbBlock.querySelector('.modern-thumb-upload');
+    var urlBtn       = thumbBlock.querySelector('.modern-thumb-url');
+    var autoBtn      = thumbBlock.querySelector('.modern-thumb-auto');
 
-        let statsHtml = '';
-        if (pollState !== 'vote') {
-            statsHtml = `
-                <div class="choice-stats">
-                    <div class="choice-bar"><div class="choice-fill" style="width: ${percentageDisplay}%;"></div></div>
-                    <span class="choice-percentage">${percentageDisplay}%</span>
-                    <span class="choice-votes">${votesDisplay}</span>
-                </div>
-            `;
-        }
-
-        choicesHtml += `
-            <div class="${choiceClasses.join(' ')}" data-choice-index="${i}">
-                ${radioHtml}
-                <span class="choice-label">${labelHtml}</span>
-                ${statsHtml}
-            </div>
-        `;
+    var pollBuilder = null;
+    if (mode === 'create') {
+        pollBuilder = buildPollBuilder(legacyForm);
+        if (pollBuilder) section.appendChild(pollBuilder.element);
     }
 
-    return `
-        <div class="modern-poll" data-poll-state="${pollState}">
-            <div class="poll-header">
-                <div class="poll-icon"><i class="fa-regular fa-chart-bar" aria-hidden="true"></i></div>
-                <div class="poll-title" role="heading" aria-level="2">${escapeHtml(title)}</div>
-                <div class="poll-stats">${headerStats}</div>
-            </div>
-            <div class="poll-choices">${choicesHtml}</div>
-            <div class="poll-footer">
-                <p class="poll-message">${footerMessage}</p>
-                <div class="poll-actions">${actionsHtml}</div>
-            </div>
-        </div>
-    `;
-}
+    if (mode === 'edit' && originalDescValue && !hasExplicitImage) {
+        var textNote = document.createElement('div');
+        textNote.className = 'modern-thumb-text-note';
+        textNote.innerHTML =
+            '<i class="fa-regular fa-circle-info" aria-hidden="true"></i> ' +
+            'This topic currently has a text description. It will be kept unless you pick a thumbnail.';
+        section.appendChild(textNote);
+    }
 
-function attachPollHandlers(modernPoll, legacyPoll, pollData) {
-    const form = pollData.form;
-    if (!form) return;
+    if (legacyTitle && legacyTitle.value) {
+        titleInput.value = legacyTitle.value;
+    }
+    updateTitleCounter();
 
-    function clickOriginalButton(name) {
-        const btn = form.querySelector(`input[type="submit"][name="${name}"]`);
-        if (btn) {
-            btn.click();
+    function updateTitleCounter() {
+        var len = titleInput.value.length;
+        charCounter.textContent = len + ' / ' + MAX_TITLE_LEN;
+        charCounter.classList.toggle('is-warning', len > MAX_TITLE_LEN * 0.9);
+        charCounter.classList.toggle('is-full', len >= MAX_TITLE_LEN);
+    }
+
+    function buildTmbImgHtml(data) {
+        var variants = [
+            '<img src="' + escapeHtml(data.src) + '" class="tmb"'
+                + (data.width  ? ' width="'  + data.width  + '"' : '')
+                + (data.height ? ' height="' + data.height + '"' : '')
+                + ' loading="lazy" decoding="async" alt="' + escapeHtml(data.alt || 'Topic thumbnail') + '">',
+            '<img src="' + escapeHtml(data.src) + '" class="tmb" loading="lazy" decoding="async">',
+            '<img src="' + escapeHtml(data.src) + '" class="tmb">',
+            '<img src="' + escapeHtml(data.src) + '">'
+        ];
+        for (var i = 0; i < variants.length; i++) {
+            if (variants[i].length <= DESC_MAX_BYTES) return variants[i];
+        }
+        return variants[variants.length - 1];
+    }
+
+    function renderPreview() {
+        var data = hasExplicitImage ? explicitImageData : autoImageData;
+
+        if (data && data.src) {
+            thumbPreview.innerHTML = '';
+            var img = document.createElement('img');
+            img.src = data.src;
+            img.alt = data.alt || 'Topic thumbnail';
+            img.loading = 'lazy';
+            img.decoding = 'async';
+            img.onerror = function () { renderPreviewFallback('Image failed to load'); };
+            thumbPreview.appendChild(img);
+            thumbPreview.classList.add('has-image');
+            thumbPreview.classList.remove('is-placeholder');
         } else {
-            const input = document.createElement('input');
-            input.type = 'hidden';
-            input.name = name;
-            form.appendChild(input);
-            form.submit();
+            thumbPreview.innerHTML =
+                '<div class="modern-thumb-placeholder"><i class="fa-regular fa-image" aria-hidden="true"></i></div>';
+            thumbPreview.classList.remove('has-image');
+            thumbPreview.classList.add('is-placeholder');
         }
-    }
 
-    const voteBtn = modernPoll.querySelector('.vote-btn');
-    if (voteBtn) {
-        voteBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            const selectedRadio = modernPoll.querySelector('input[name="poll_vote"]:checked');
-            if (selectedRadio) {
-                const value = selectedRadio.value;
-                const originalRadio = form.querySelector(`input[name="poll_vote"][value="${value}"]`);
-                if (originalRadio) originalRadio.checked = true;
-            }
-            clickOriginalButton('submit');
-        });
-    }
+        autoBtn.hidden = !hasExplicitImage;
 
-    const viewResultsBtn = modernPoll.querySelector('.view-results-btn');
-    if (viewResultsBtn) {
-        viewResultsBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            clickOriginalButton('nullvote');
-        });
-    }
-
-    const cancelVoteBtn = modernPoll.querySelector('.cancel-vote-btn');
-    if (cancelVoteBtn) {
-        cancelVoteBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            clickOriginalButton('delvote');
-        });
-    }
-
-    const choiceRows = modernPoll.querySelectorAll('.poll-choice');
-    choiceRows.forEach(row => {
-        row.addEventListener('click', function(e) {
-            if (e.target.closest('input, label')) return;
-            const radio = this.querySelector('input[type="radio"]');
-            if (radio && !radio.disabled) {
-                radio.checked = true;
-                choiceRows.forEach(r => r.classList.remove('selected'));
-                this.classList.add('selected');
-            }
-        });
-    });
-
-    modernPoll.querySelectorAll('.choice-label').forEach(label => {
-        label.addEventListener('click', function(e) {
-            const row = this.closest('.poll-choice');
-            if (!row) return;
-            const radio = row.querySelector('input[type="radio"]');
-            if (radio && !radio.disabled) {
-                radio.checked = true;
-                choiceRows.forEach(r => r.classList.remove('selected'));
-                row.classList.add('selected');
-            }
-        });
-    });
-}
-
-    // ============================================================================
-    // POST-BUILD HASH NAVIGATION
-    //
-    // A fresh page load with #entry<postId>, #lastpost, or #newpost in
-    // the URL lands on the hidden legacy anchor — the browser's
-    // first-paint fragment scroll fires before the modern cards exist.
-    // Once conversion completes, scrollToHashAfterBuild retargets the
-    // scroll to the correct modern anchor.
-    //
-    // The modern card carries its own dedicated anchor:
-    //
-    //     <div class="anchor"><a id="entry<postId>"></a></div>
-    //
-    // as the first child, mirroring the legacy markup. That makes
-    // getElementById('entry<postId>') resolve to the modern anchor
-    // once conversion is done — no data-post-id workaround needed.
-    // stripLegacyEntryAnchors (below) removes any legacy anchor that
-    // happens to carry the same id (older forum versions did; the
-    // current version does not) so there's never a duplicate.
-    //
-    // #lastpost / #newpost still resolve via the surviving legacy
-    // anchor, which continues to be the source of truth for those
-    // special fragment names.
-    //
-    // Two scroll passes:
-    //   1. setTimeout(0) — after the current task, once layout is
-    //      settled for the card just inserted.
-    //   2. 600ms later — corrects for late lazy-image layout shifts
-    //      above the target. Guarded so it only fires when the card
-    //      is still roughly on screen (won't fight a manual scroll).
-    // ============================================================================
-    function scrollToHashAfterBuild(container) {
-        if (!container) return;
-        var hash = window.location.hash;
-        if (!hash || hash === '#') return;
-        var id = hash.slice(1);
-
-        var target = null;
-
-        if (/^entry\d+$/.test(id)) {
-            target = document.getElementById(id);
-        } else if (id === 'lastpost' || id === 'newpost') {
-            var legacyAnchor = document.querySelector('.post .anchor a[id="' + id + '"]');
-            if (!legacyAnchor) return;
-            var legacyPost = legacyAnchor.closest('.post');
-            if (!legacyPost) return;
-            var postId = (legacyPost.id || '').replace(/^ee/, '');
-            if (!postId) return;
-            target = document.getElementById('entry' + postId);
-        } else {
+        if (isUploading) {
+            thumbStatus.innerHTML = '<i class="fa-regular fa-spinner fa-spin" aria-hidden="true"></i> Uploading…';
+            thumbStatus.className = 'modern-thumb-status is-uploading';
             return;
         }
 
-        if (!target || !container.contains(target)) return;
-
-        function jump() {
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (hasExplicitImage) {
+            thumbStatus.innerHTML = '<i class="fa-regular fa-check" aria-hidden="true"></i> Custom thumbnail set';
+            thumbStatus.className = 'modern-thumb-status is-explicit';
+        } else if (autoImageData && autoImageData.src) {
+            thumbStatus.innerHTML = '<i class="fa-regular fa-wand-magic-sparkles" aria-hidden="true"></i> Using the first image from your post';
+            thumbStatus.className = 'modern-thumb-status is-auto';
+        } else {
+            thumbStatus.innerHTML = '<i class="fa-regular fa-circle-info" aria-hidden="true"></i> Add an image to your post to show a thumbnail automatically';
+            thumbStatus.className = 'modern-thumb-status is-none';
         }
-
-        setTimeout(jump, 0);
-
-        setTimeout(function () {
-            var rect = target.getBoundingClientRect();
-            var onTarget = rect.top >= -50 && rect.top <= 200;
-            if (onTarget) jump();
-        }, 600);
     }
 
-    // The modern card carries id="entry<postId>" on its inner <a>.
-    // Legacy markup *also* carries <a id="entry<postId>"> inside
-    // .anchor on older forum versions (not on the current one — this
-    // topic dump shows all legacy .anchor > a elements are empty).
-    // stripLegacyEntryAnchors removes any such duplicates so
-    // getElementById is unambiguous. Idempotent, harmless when there
-    // is nothing to strip.
-    //
-    // #lastpost / #newpost anchors are left alone: scrollToHashAfterBuild
-    // still needs them as the source of truth.
-    function stripLegacyEntryAnchors() {
-    document.querySelectorAll('.post .anchor a[id^="entry"], .blog .article .anchor a[id^="entry"], .blog .article a.anchor[id^="entry"]').forEach(function (a) {
-        a.removeAttribute('id');
-    });
-}
+    function renderPreviewFallback(msg) {
+        thumbPreview.innerHTML =
+            '<div class="modern-thumb-placeholder is-error" title="' + escapeHtml(msg) + '">' +
+                '<i class="fa-regular fa-triangle-exclamation" aria-hidden="true"></i>' +
+            '</div>';
+        thumbPreview.classList.remove('has-image');
+        thumbPreview.classList.add('is-placeholder');
+    }
 
-    // ============================================================================
-    // CONVERSION FUNCTIONS
-    // ============================================================================
-    async function convertMessages() {
-        if (conversionInProgress) { conversionPending = true; return; }
-        conversionInProgress = true;
-        conversionPending = false;
-        try {
-            const container = getPostsContainer();
-            setSanitizedHTML(container, '');
-            convertedPostIds.clear();
-            const posts = document.querySelectorAll(CONFIG.POST_SELECTOR);
-            const validPosts = Array.from(posts).filter(isValidPost);
-            if (validPosts.length === 0) return;
-            const mids = [];
-            const postsData = [];
-            for (let i = 0; i < validPosts.length; i++) {
-                const $post = validPosts[i];
-                const msid = getMsidFromPost($post);
-                if (!msid || convertedPostIds.has(msid)) continue;
-                const mid = getMidFromPost($post);
-                mids.push(mid);
-                const postDate = getMessagePostDate($post);
-                const relativeTime = postDate ? getRelativeTimeString(postDate) : 'Recently';
-                                const contentResult = getMessageContent($post);
-                const replyLink = $post.querySelector('a[href*="CODE=04"]');
-                const replyHref = replyLink ? replyLink.getAttribute('href') : null;
-                postsData.push({
-                    postId: msid, mid, originalPost: $post, username: getMessageUsername($post),
-                    groupText: getMessageGroup($post), postCount: getMessagePostCount($post),
-                    joinDate: getMessageJoinDate($post),
-                    contentHtml: contentResult.html,
-                    isReadReceipt: contentResult.isReadReceipt,
-                    replyHref,
-                    relativeTime, postDate, isMessage: true, hideFooter: false, hideActions: false,
-                    availableActions: { reply: true, delete: true, friend: true, block: true },
-                    postNumber: i + 1
-                });
-                convertedPostIds.add(msid);
+    function setExplicitImage(data) {
+        explicitImageData = data;
+        hasExplicitImage = true;
+        descTouched = true;
+        if (legacyDesc) legacyDesc.value = buildTmbImgHtml(data);
+        renderPreview();
+        if (sendStateUpdater) sendStateUpdater();
+    }
+
+    function clearExplicitImage() {
+        hasExplicitImage = false;
+        explicitImageData = null;
+        descTouched = true;
+        refreshAutoImage();
+        if (sendStateUpdater) sendStateUpdater();
+    }
+
+    function refreshAutoImage() {
+        autoImageData = scanForAutoImage();
+
+        if (mode === 'edit' && hasExplicitImage && explicitImageData && autoImageData
+            && explicitImageData.src === autoImageData.src) {
+            hasExplicitImage = false;
+            explicitImageData = null;
+            descTouched = true;
+        }
+
+        if (!hasExplicitImage && legacyDesc) {
+            if (autoImageData && autoImageData.src) {
+                legacyDesc.value = buildTmbImgHtml(autoImageData);
+            } else if (descTouched || mode === 'create') {
+                legacyDesc.value = '';
             }
-            await fetchMultipleUsers(mids);
-            for (const data of postsData) {
-                const apiUser = data.mid ? userDataCache.get(data.mid) : null;
-                const completeData = { ...data, apiUser, originalIdPrefix: '' };
-                const cardHtml = generateModernPost(completeData);
-                const card = createElementFromHTML(cardHtml);
-                container.appendChild(card);
-                fixMissingImageDimensions(card);
-                applyFaviconsToMessageLinks(card);
-                wrapImagesWithDimensions(card);
-                attachTips(card, completeData);
-                try {
-                    hydrateSocialEmbeds(card);
-                } catch (e) {
-                    console.warn('[PostsModule] Social embed hydration skipped:', e);
-                }
-                try {
-                    hydrateLiteEmbeds(card);
-                } catch (e) {
-                    console.warn('[PostsModule] Lite embed hydration skipped:', e);
-                }
-            }
-            attachEventHandlers();
-            initQuotesAndSpoilers();
-            whenTippyReady(function () { autoTippyFromTitle(container); });
-            waitForLightGallery();
-            setTimeout(fixBrokenWeservImages, 300);
-            stripLegacyEntryAnchors();
-            setTimeout(function () { scrollToHashAfterBuild(container); }, 100);
-            console.log('[PostsModule] Messages ready - ' + postsData.length + ' messages converted');
-        } catch (err) { console.error('[PostsModule] Messages conversion error:', err); }
-        finally { conversionInProgress = false; if (conversionPending) convertMessages(); }
-    }
-
-    // ============================================================================
-// API-SOURCED CONVERSION (v3.4)
-// ============================================================================
-// Uses /api.php?t= and /api.php?mid= to build modern cards without waiting
-// for the legacy .post DOM to become interactive. Falls back to the legacy
-// scrape path if either endpoint fails or returns an unexpected shape.
-//
-// Feature flag ENABLE_API_CONVERSION toggles the whole path. When false,
-// behaviour is byte-for-byte identical to v3.3 — this is the safe rollback.
-//
-// What the API serves fully (no DOM dependency):
-//   content, author, group, avatar, status, stats, post date, likes,
-//   edit info, poll, rank title/icon, action availability.
-//
-// What still needs the legacy DOM (lazily, after card render):
-//   reactions, IP address, poll voter count / viewer vote,
-//   action hrefs (CODE=02 / CODE=08 / delete — resolved at click time).
-// ============================================================================
-
-const ENABLE_API_CONVERSION = true;
-
-let _viewerContextPromise = null;
-
-function resolveViewerContext() {
-    if (_viewerContextPromise) return _viewerContextPromise;
-    _viewerContextPromise = (async () => {
-        let viewerMid = null;
-        const panelSelectors = [
-            '#user_panel a[href*="act=Profile&MID="]',
-            '.user-header a[href*="act=Profile&MID="]',
-            '.loggedin a[href*="act=Profile&MID="]',
-            'a[href*="act=Profile&MID="][class*="user"]'
-        ].join(', ');
-        const panelLink = document.querySelector(panelSelectors);
-        if (panelLink) {
-            const m = panelLink.href.match(/MID=(\d+)/);
-            if (m) viewerMid = m[1];
         }
-                if (!viewerMid) return { mid: null, permission: null };
-        try {
-            // Viewer permissions change rarely — go through the shared cache
-            // (top-menu.js requests the same endpoint). Author stats elsewhere
-            // stay cache-busted on purpose.
-            let me = null;
-            if (globalThis.ForumApiCache) {
-                const raw = await globalThis.ForumApiCache.get('/api.php?mid=' + encodeURIComponent(viewerMid));
-                me = raw && (raw['m' + viewerMid] || raw.info) || null;
-            }
-            if (!me) me = await fetchUserData(viewerMid);
-            return { mid: viewerMid, permission: me?.permission || null };
-        } catch (e) {
-            return { mid: viewerMid, permission: null };
+
+        renderPreview();
+    }
+
+    function uploadThumbnail(file) {
+        if (!file) return;
+        if (file.size > MAX_UPLOAD_BYTES) {
+            showToast('Image exceeds 32 MB limit', 'error');
+            return;
         }
-    })();
-    return _viewerContextPromise;
-}
 
-function deriveRankFromTitles(titles, postCount) {
-    if (!Array.isArray(titles) || !titles.length) return null;
-    let match = titles[0];
-    for (const t of titles) {
-        const threshold = parseInt(t.posts, 10);
-        if (Number.isFinite(threshold) && postCount >= threshold) match = t;
-        else break;
-    }
-    const tmp = document.createElement('div');
-    tmp.innerHTML = match.pips || '';
-    const iconEl = tmp.querySelector('i');
-    const labelEl = tmp.querySelector('span');
-    const iconClass = iconEl
-        ? (iconEl.className || '').replace(/\bfa-solid\b/g, 'fa-regular')
-        : 'fa-medal fa-regular';
-    const title = labelEl ? labelEl.textContent.trim() : 'Member';
-    return { title, iconClass };
-}
+        isUploading = true;
+        renderPreview();
 
-function extractEditInfoFromContent(html) {
-    if (!html || typeof html !== 'string') return null;
-    const tmp = document.createElement('div');
-    tmp.innerHTML = html;
-    const editSpan = tmp.querySelector('.edit');
-    if (!editSpan) return null;
+        var fd = new FormData();
+        fd.append('image', file);
 
-    const fullText = editSpan.textContent.trim();
-    const parts = fullText.split(' - ');
-    if (parts.length < 2) return null;
+        var xhr = new XMLHttpRequest();
+        xhr.open('POST', UPLOAD_WORKER_URL);
 
-    const editorPart = parts.slice(0, -1).join(' - ').replace(/^Edited by\s*/i, '').trim();
-    const dateStr = parts[parts.length - 1].trim();
-    const date = parseDateFromTitle(dateStr);
-    if (!date || isNaN(date.getTime())) return null;
-
-    return {
-        editor: editorPart,
-        relative: getRelativeTimeString(date),
-        rawDate: date
-    };
-}
-
-function deriveAvailableActions({ message, info, viewerMid, viewerPerm }) {
-    const isOpen = info?.open_topic === 1 && info?.read_only === 0;
-    const isSelf = viewerMid != null && String(message.user?.id) === String(viewerMid);
-
-    const perm = viewerPerm || {};
-    const isGlobalStaff = perm.founder === 1 || perm.admin === 1 || perm.global_mod === 1;
-
-    const modsList = Array.isArray(info?.mods) ? info.mods : [];
-    const isSectionMod = viewerMid != null &&
-        modsList.some(m => String(m) === String(viewerMid));
-
-    const isPossibleSectionMod = perm.mod_sez === 1 || perm.admin_sez === 1;
-    const needsDomSync = viewerMid == null ||
-        (isPossibleSectionMod && !isSectionMod);
-
-    const canMutate = isOpen && (isSelf || isGlobalStaff || isSectionMod);
-
-    return {
-        quote:  isOpen && viewerMid != null,
-        edit:   canMutate,
-        delete: canMutate,
-        report: Boolean(window.ModernReport?.openReportDialog),
-        share:  true,
-        _needsDomSync: needsDomSync
-    };
-}
-
-function renderApiAttachment(att) {
-    if (!att || !att.url) return '';
-    const name = att.name || 'attachment';
-    const ext = (name.includes('.') ? name.split('.').pop() : '').toLowerCase();
-    // API reports a generic MIME type (a .zip comes back as text/plain), so go by extension.
-    const isImage = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'svg'].includes(ext);
-    if (isImage) return buildModernImageAttachment(att.url, name, null, null, att.url);
-    return buildModernFileAttachment(name, att.url, parseInt(att.hits, 10) || 0, ext ? ext.toUpperCase() : 'FILE');
-}
-
-// ─── Hashtag scan (keep in sync with the copy in breadcrumbs.js / posts.js) ───
-// Reads hashtags out of a post's HTML. If the markup already carries the
-// plugin's <mark class="ht-entity"> elements they are used as-is; otherwise
-// plain "#word" tokens in text are matched (not inside links, code or
-// quotes, not digits-only like "#12", not URL fragments like page#section).
-// With strip=true the tags are removed from the returned HTML.
-function hashtagScan(html, strip) {
-    const result = { tags: [], html: html };
-    if (!html || typeof html !== 'string' || html.indexOf('#') === -1 && html.indexOf('ht-entity') === -1) return result;
-    const tpl = document.createElement('template');
-    tpl.innerHTML = html;
-    const root = tpl.content;
-    const seen = new Set();
-    const push = function (t) {
-        const tag = t.charAt(0) === '#' ? t : '#' + t;
-        const key = tag.toLowerCase();
-        if (!seen.has(key)) { seen.add(key); result.tags.push(tag); }
-    };
-    const pruneEmptyParents = function (el) {
-        while (el && el !== root && el.parentNode) {
-            if (el.textContent.trim() || el.querySelector('img, iframe, video, audio, svg')) break;
-            const parent = el.parentNode;
-            parent.removeChild(el);
-            el = parent;
-        }
-    };
-
-    root.querySelectorAll('mark.ht-entity').forEach(function (el) {
-        const t = el.textContent.trim();
-        if (t) push(t);
-        if (strip) { const parent = el.parentNode; el.remove(); pruneEmptyParents(parent); }
-    });
-
-    const SKIP = 'a, code, pre, blockquote, kbd, script, style, mark, [class*="quote"], [class*="code"], [class*="spoiler"]';
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    const nodes = [];
-    while (walker.nextNode()) nodes.push(walker.currentNode);
-    const re = /(^|[\s(\[{>,;:!?"'«])#([\p{L}\p{N}_]{2,64})(?![\p{L}\p{N}_])/gu;
-    nodes.forEach(function (node) {
-        const host = node.parentElement;
-        if (host && host.closest(SKIP)) return;
-        const text = node.nodeValue;
-        let changed = false;
-        const out = text.replace(re, function (m, lead, word) {
-            if (!/\p{L}/u.test(word)) return m;      // "#123" is a number, not a tag
-            push('#' + word);
-            changed = true;
-            return strip ? lead : m;
-        });
-        if (strip && changed) {
-            const cleaned = out.replace(/[ \t]{2,}/g, ' ');
-            if (cleaned.trim()) node.nodeValue = cleaned;
-            else { const parent = node.parentNode; node.remove(); pruneEmptyParents(parent); }
-        }
-    });
-
-    if (strip) result.html = tpl.innerHTML;
-    return result;
-}
-
-function buildPostDataFromApi({ message, topicData, apiUser, viewerContext, postNumber }) {
-    const user = message.user || {};
-    const info = message.info || {};
-    const points = info.points || {};
-
-    // Topic pages show the first post's hashtags in the header (breadcrumbs.js),
-    // so they are removed from the first post's card here.
-    let rawContent = message.content || '';
-    if (postNumber === 1 && document.body.id === 'topic') {
-        try { rawContent = hashtagScan(rawContent, true).html; } catch (e) {}
-    }
-    let contentHtml = transformContentHtmlString(rawContent);
-    contentHtml = contentHtml.replace(/<p>\s*<\/p>/g, '');
-    // Attachments come as a separate field in the API, not inside content
-    contentHtml += renderApiAttachment(message.attachment);
-
-    const rank = deriveRankFromTitles(topicData.titles, apiUser?.messages ?? 0);
-    const customTitle = user.title ? sanitizeHTML(user.title) : '';
-    const userTitle = customTitle || rank?.title || 'Member';
-    const rankIconClass = rank?.iconClass || 'fa-medal fa-regular';
-
-    const postDate = info.date ? new Date(info.date) : null;
-    const relativeTime = postDate ? getRelativeTimeString(postDate) : 'Recently';
-
-    const likes = parseInt(points.points, 10) || 0;
-
-        const isBlogOp = document.body.id === 'blog'
-        && Array.isArray(topicData.messages)
-        && topicData.messages[0]
-        && message.id === topicData.messages[0].id;
-
-        // Signatures are not populated in ?t= responses — message.user.signature
-    // is always "" on ForumFree's current API, even though the forum does
-    // store and render them. ?f= returns them for the thread starter only;
-    // ?mid= and ?p= don't carry them at all. Fall back to the legacy DOM
-    // (still present until the modern container is rebuilt). If the API
-    // ever starts returning signatures, the first branch wins automatically
-    // and the DOM lookup becomes a no-op.
-    let signatureHtml = '';
-    const apiSignature = user.signature || apiUser?.signature || '';
-    if (apiSignature) {
-        signatureHtml = paragraphizeHtml(apiSignature);
-    } else {
-        const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + message.id);
-        if (legacyPost) {
-            signatureHtml = getSignatureHtml(legacyPost);
-        }
-    }
-
-    const data = {
-        postId: String(message.id),
-        mid: user.id != null ? String(user.id) : null,
-        originalPost: null,
-        // the API sends entity-encoded text ("Mormont&trade;"); decode once here so the
-        // card, the letter avatar and its colour all work from the real name
-        username: decodeHtmlEntities(user.nickname) || 'Unknown',
-        groupText: decodeHtmlEntities(user.group?.name) || 'Member',
-        postCount: apiUser?.messages ?? 0,
-        reputation: apiUser?.reputation ?? 0,
-        isOnline: user.status === 'online',
-        userTitle,
-        rankIconClass,
-        contentHtml,
-        signatureHtml: signatureHtml,
-        editInfo: extractEditInfoFromContent(message.content || ''),
-        likes,
-        hasReactions: false,
-        reactionCount: 0,
-        reactions: [],
-        ipInfo: null,
-        relativeTime,
-        postDate,
-        availableActions: deriveAvailableActions({
-            message,
-            info: topicData.info,
-            viewerMid: viewerContext.mid,
-            viewerPerm: viewerContext.permission
-        }),
-        isMemberPostsPage: false,
-        hideActions: false,
-        hideFooter: false,
-        apiUser,
-        postNumber
-    };
-
-    // Blog article pages: messages[0] is the article itself; everything
-    // after is a comment. Populate the fields generateBlogPost reads so
-    // the OP card can render as a blog article rather than a post card.
-    // The presence of data.title doubles as the discriminator in the
-    // render loop — regular post cards never get this field.
-    if (isBlogOp) {
-        data.title = decodeHtmlEntities(topicData.info.title || '');
-        data.permalink = '/?t=' + topicData.info.id;
-        data.absoluteDate = postDate
-            ? postDate.toLocaleDateString('en-US', {
-                month: 'short', day: 'numeric', year: 'numeric'
-              })
-            : 'Unknown';
-        data.commentsCount = topicData.info.replies || 0;
-        data.viewsCount = topicData.info.views || 0;
-    }
-
-    return data;
-}
-
-async function fetchTopicPage(topicId, st) {
-    const params = new URLSearchParams({ t: String(topicId) });
-    if (st && st > 0) params.set('st', String(st));
-    if (_forceBustOnNextFetch) {
-        params.set('_t', String(Date.now()));
-        _forceBustOnNextFetch = false;
-    }
-    const url = '/api.php?' + params.toString();
-    try {
-        // Join the request media-optimizer / breadcrumbs already started for this
-        // exact endpoint (page-lifetime, never for cache-busted fetches).
-        let data = null;
-        const prefetched = (!params.has('_t') && globalThis.ForumApiPrefetch)
-            ? globalThis.ForumApiPrefetch.start(url) : null;
-        if (prefetched) data = await prefetched;
-        if (!data) {
-            // Just posted / edited in this session (e.g. first-post edit on the
-            // send page): the plain URL may still be served stale, so bust it.
-            const dirty = globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.isDirty
-                && globalThis.ForumApiPrefetch.isDirty();
-            const fetchUrl = (dirty && !params.has('_t')) ? url + '&_t=' + Date.now() : url;
-            const r = await fetch(fetchUrl, {
-                credentials: 'same-origin',
-                cache: 'no-store'
-            });
-            if (!r.ok) {
-                console.warn('[PostsModule] API topic fetch failed:', r.status, r.statusText);
-                return null;
-            }
-            data = await r.json();
-        }
-        if (!data || !Array.isArray(data.messages) || data.messages.length === 0) {
-            console.warn('[PostsModule] API topic fetch returned no messages');
-            return null;
-        }
-        return data;
-    } catch (e) {
-        console.warn('[PostsModule] API topic fetch error:', e);
-        return null;
-    }
-}
-
-function syncActionVisibilityFromLegacy(modernCard, postId) {
-    const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + postId);
-    if (!legacyPost) return false;
-    const legacy = getAvailableActions(legacyPost, postId);
-    ['quote', 'edit', 'delete', 'report', 'share'].forEach(action => {
-        const btn = modernCard.querySelector('[data-action="' + action + '"]');
-        if (!btn) return;
-        btn.style.display = legacy[action] ? '' : 'none';
-    });
-    return true;
-}
-
-function hydrateReactionsFromLegacy(postIds) {
-    postIds.forEach(id => {
-        try { refreshReactionDisplay(id); } catch (e) {}
-    });
-}
-
-function hydrateIpFromLegacy(postsData, container) {
-    postsData.forEach(data => {
-        if (!data.postId) return;
-        const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + data.postId);
-        if (!legacyPost) return;
-        const info = getPostIpInfo(legacyPost);
-        if (!info) return;
-        const card = container.querySelector('.post-card[data-original-id="' + CONFIG.POST_ID_PREFIX + data.postId + '"]');
-        if (!card) return;
-        const footer = card.querySelector('.post-footer');
-        if (!footer || footer.querySelector('.post-ip')) return;
-        const ipEl = createElementFromHTML(buildPostIpHtml(info));
-        if (!ipEl) return;
-        footer.appendChild(ipEl);
-        applyTip(ipEl.querySelector('.post-ip-toggle'), IP_TIP_HTML, { placement: 'top' });
-    });
-}
-
-    // ─────────────────────────────────────────────────────────────
-    // Pagination offset resolver — maps st=lastpost / st=firstpost
-    // to real numeric offsets. Placed before convertAllPostsViaApi
-    // because that function calls it.
-    // ─────────────────────────────────────────────────────────────
-    async function resolveStOffset(topicId, st) {
-        if (!st) return 0;
-        if (/^\d+$/.test(st)) {
-            const n = parseInt(st, 10);
-            return n > 0 ? n : 0;
-        }
-        if (st === 'lastpost' || st === 'last') {
-            const probe = await fetchTopicPage(topicId, 0);
-            const pages = probe && probe.info && probe.info.pages;
-            const perPage = (probe && probe.messages && probe.messages.length) || 15;
-            if (pages && pages > 1) return (pages - 1) * perPage;
-            return 0;
-        }
-        return 0; // firstpost, or unknown → page 1
-    }
-
-  function applyEmojiNow(node) {
-    try {
-        if (window.emojiReplacer && typeof window.emojiReplacer.replaceSync === 'function') {
-            window.emojiReplacer.replaceSync(node);
-        }
-    } catch (e) { /* observer path will still handle it */ }
-}
-
-function isTopicDataStale(topicData) {
-    const legacy = document.querySelectorAll('.post[id^="ee"]');
-    if (legacy.length === 0 || !topicData || !Array.isArray(topicData.messages)) return false;
-
-    const norm = function (t) { return String(t || '').replace(/\s+/g, ' ').trim(); };
-    const apiIds = new Set(topicData.messages.map(function (m) { return String(m.id); }));
-    const legacyIds = new Set();
-    legacy.forEach(function (el) { legacyIds.add(el.id.slice(2)); });
-
-    // A post the page has but the API doesn't (new), or the reverse (deleted).
-    for (const id of legacyIds) if (!apiIds.has(id)) return true;
-    for (const id of apiIds) if (!legacyIds.has(id)) return true;
-
-    // Same posts, but edited since the API copy was made.
-    for (const msg of topicData.messages) {
-        const el = document.getElementById('ee' + msg.id);
-        const legacyEdit = el && el.querySelector('.edit');
-        if (!legacyEdit) continue;
-        const m = String(msg.content || '').match(/<span class="edit">([\s\S]*?)<\/span>/);
-        const apiEdit = m ? norm(m[1].replace(/<[^>]*>/g, '')) : '';
-        if (norm(legacyEdit.textContent) !== apiEdit) return true;
-    }
-    return false;
-}
-
-async function convertAllPostsViaApi() {
-    if (document.body.id !== 'topic' && document.body.id !== 'blog') return null;
-    const urlParams = new URLSearchParams(window.location.search);
-    const topicId = urlParams.get('t');
-    if (!topicId) return null;
-
-const rawSt = urlParams.get('st') || '0';
-const postStartOffset = await resolveStOffset(topicId, rawSt);
-
-let topicData = await fetchTopicPage(topicId, postStartOffset);
-    if (!topicData) return null;
-
-    // The legacy .post nodes are rendered by the server for this very request,
-    // so they are always current, while api.php can be served stale for minutes.
-    // If the two disagree (a new or deleted post, a newer edit marker), refetch
-    // once with a cache-buster instead of rendering outdated cards. Covers posts
-    // made from another device/tab and anything the session flag can't know about.
-    if (isTopicDataStale(topicData)) {
-        console.warn('[PostsModule] API data is behind the page — refetching fresh');
-        try { if (globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.markDirty) globalThis.ForumApiPrefetch.markDirty(); } catch (e) {}
-        _forceBustOnNextFetch = true;
-        const fresh = await fetchTopicPage(topicId, postStartOffset);
-        if (fresh) topicData = fresh;
-    }
-
-    const viewerContext = await resolveViewerContext();
-
-const mids = [...new Set(
-    topicData.messages
-        .map(m => m.user?.id)
-        .filter(id => id != null)
-        .map(String)
-)];
-    await fetchMultipleUsers(mids);
-
-    const container = getPostsContainer();
-    setSanitizedHTML(container, '');
-    convertedPostIds.clear();
-    postReactions.clear();
-
-    try { convertPoll(); } catch (e) { console.warn('[PostsModule] Poll convert failed:', e); }
-
-    const postsData = [];
-    const cards = [];
-
-    for (let i = 0; i < topicData.messages.length; i++) {
-        const message = topicData.messages[i];
-        const apiUser = message.user?.id ? userDataCache.get(String(message.user.id)) : null;
-        const data = buildPostDataFromApi({
-            message, topicData, apiUser, viewerContext,
-            postNumber: postStartOffset + i + 1
-        });
-        postsData.push(data);
-        convertedPostIds.add(data.postId);
-
-        const cardHtml = data.title
-            ? generateBlogPost(data, apiUser)
-            : generateModernPost(data);
-        const card = createElementFromHTML(cardHtml);
-        if (!card) continue;
-        container.appendChild(card);
-        cards.push(card);
-
-        // API content never went through twemoji's initial body pass, so swap
-        // emoticons / Unicode emoji now instead of waiting for the low-priority
-        // observer (no flash, and later steps see .twemoji and skip them).
-        applyEmojiNow(card);
-        fixMissingImageDimensions(card);
-        applyFaviconsToMessageLinks(card);
-        wrapImagesWithDimensions(card);
-        attachTips(card, data);
-        try { hydrateSocialEmbeds(card); } catch (e) {}
-        try { hydrateLiteEmbeds(card);   } catch (e) {}
-    }
-
-    attachEventHandlers();
-    initQuotesAndSpoilers();
-    whenTippyReady(function () { autoTippyFromTitle(container); });
-    waitForLightGallery();
-    setTimeout(fixBrokenWeservImages, 300);
-    stripLegacyEntryAnchors();
-
-        if (postsData.some(d => d.availableActions._needsDomSync)) {
-        const needsSync = new Map();
-        postsData.forEach((d, i) => {
-            if (d.availableActions._needsDomSync) needsSync.set(d.postId, cards[i]);
+        xhr.upload.addEventListener('progress', function (e) {
+            if (!e.lengthComputable) return;
+            var pct = Math.round(e.loaded / e.total * 100);
+            thumbStatus.innerHTML =
+                '<i class="fa-regular fa-spinner fa-spin" aria-hidden="true"></i> Uploading… ' + pct + '%';
         });
 
-        // Prime: legacy posts already in the DOM get their buttons
-        // resolved immediately. Any that fail stay in needsSync.
-        Array.from(needsSync.entries()).forEach(([pid, card]) => {
-            if (syncActionVisibilityFromLegacy(card, pid)) needsSync.delete(pid);
-        });
-
-        // Defer: any cards whose legacy post hasn't painted yet get
-        // synced when the shared observer delivers the corresponding
-        // .post element. Prevents silent permanent failure if the forum
-        // ever switches to lazy-loaded posts.
-        if (needsSync.size > 0 && globalThis.forumObserver) {
-            globalThis.forumObserver.register({
-                id: 'posts-module-actions-sync',
-                selector: CONFIG.POST_SELECTOR,
-                priority: 'low',
-                callback: (node) => {
-                    const pid = getPostId(node);
-                    if (!pid || !needsSync.has(pid)) return;
-                    if (syncActionVisibilityFromLegacy(needsSync.get(pid), pid)) {
-                        needsSync.delete(pid);
-                    }
-                }
-            });
-        }
-    }
-
-    setTimeout(() => hydrateReactionsFromLegacy(postsData.map(d => d.postId)), 0);
-    setTimeout(() => hydrateIpFromLegacy(postsData, container), 0);
-    setTimeout(() => scrollToHashAfterBuild(container), 100);
-
-    return { count: postsData.length, source: 'api' };
-}
-
-        async function convertAllPosts() {
-        if (conversionInProgress) { conversionPending = true; return; }
-        conversionInProgress = true;
-        conversionPending = false;
-        try {
-            if (ENABLE_API_CONVERSION) {
-                const apiResult = await convertAllPostsViaApi();
-                if (apiResult) {
-                    console.log('[PostsModule] API path ready - ' + apiResult.count + ' posts converted');
-                    return;
-                }
-            }
-            await convertAllPostsLegacy();
-        } catch (err) {
-            console.error('[PostsModule] Conversion error:', err);
-        } finally {
-            conversionInProgress = false;
-            if (conversionPending) convertAllPosts();
-        }
-    }
-
-    async function convertAllPostsLegacy() {
-        try {
-            const container = getPostsContainer();
-            setSanitizedHTML(container, '');
-            convertedPostIds.clear();
-            postReactions.clear();
-
-            // Continue post numbering across paginated pages. `st` is the
-// forum's "start at" offset (count of posts on previous pages);
-// absent or 0 on page 1.
-const postStartOffset = (() => {
-    const n = parseInt(
-        new URLSearchParams(window.location.search).get('st') || '0',
-        10
-    );
-    return Number.isFinite(n) && n > 0 ? n : 0;
-})();
-
-            convertPoll();
-
-                        // Blog list pages: .when has no title attribute on the current
-            // markup, so parseDateFromTitle(null) returns null and the card
-            // renders "Unknown". Pre-fetch ?f=<sectionId> for exact ISO
-            // dates per article.
-            //
-            // Blog sections return articles[] — regular sections return
-            // threads[]. Both carry info.start.date; only the array key
-            // differs. Handle both so one branch works everywhere.
-            let blogDateMap = null;
-            if (document.body.id === 'blog') {
-                const blogTopicId = new URLSearchParams(window.location.search).get('t');
-                if (!blogTopicId) {
-                    let blogSectionId = new URLSearchParams(window.location.search).get('f');
-                    if (!blogSectionId) {
-                        const m = (document.body.className || '').match(/\bf(\d+)\b/);
-                        if (m) blogSectionId = m[1];
-                    }
-                    if (blogSectionId) {
-                        try {
-                            const r = await fetch(
-                                '/api.php?f=' + blogSectionId + '&cookie=1',
-                                { credentials: 'same-origin', cache: 'no-store' }
-                            );
-                            if (r.ok) {
-                                const d = await r.json();
-                                const list = Array.isArray(d.articles) ? d.articles
-                                           : Array.isArray(d.threads)  ? d.threads
-                                           : [];
-                                if (list.length) {
-                                    blogDateMap = new Map();
-                                    list.forEach(t => {
-                                        const iso = t.info?.start?.date;
-                                        if (t.id && iso) blogDateMap.set(String(t.id), iso);
-                                    });
-                                    console.log('[PostsModule] Blog date map: ' +
-                                        blogDateMap.size + ' dates from ' + list.length + ' articles');
-                                }
-                            } else {
-                                console.warn('[PostsModule] ?f= returned ' + r.status);
-                            }
-                        } catch (e) {
-                            console.warn('[PostsModule] Blog date map fetch failed:', e);
-                        }
-                    }
-                }
-            }
-
-            const blogArticles = document.querySelectorAll('.blog .article');
-            let blogCount = 0;
-            const allMids = [];
-            for (const articleLi of blogArticles) {
-                const blogData = getBlogArticleData(articleLi);
-                                // Override the broken DOM-scraped date with the exact ISO
-                // from ?f=. Topic ID comes from the `a<id>` class on the
-                // <li> (matches the title link's ?t=<id> target).
-                if (blogDateMap) {
-                    const clsMatch = (articleLi.className || '').match(/\ba(\d+)\b/);
-                    const topicId = clsMatch && clsMatch[1];
-                    if (topicId && blogDateMap.has(topicId)) {
-                        const isoDate = blogDateMap.get(topicId);
-                        const exact = new Date(isoDate);
-                        if (!isNaN(exact.getTime())) {
-                            blogData.postDate = exact;
-                            blogData.absoluteDate = exact.toLocaleDateString('en-US', {
-                                month: 'short', day: 'numeric', year: 'numeric'
-                            });
-                        }
-                    }
-                }
-                if (blogData.postId && convertedPostIds.has(blogData.postId)) continue;
-                if (blogData.mid) allMids.push(blogData.mid);
-                await fetchMultipleUsers(allMids);
-                const apiUser = blogData.mid ? userDataCache.get(blogData.mid) : null;
-                const blogCardHtml = generateBlogPost(blogData, apiUser);
-                const blogCard = createElementFromHTML(blogCardHtml);
-                container.appendChild(blogCard);
-                fixMissingImageDimensions(blogCard);
-                applyFaviconsToMessageLinks(blogCard);
-                wrapImagesWithDimensions(blogCard);
-                attachTips(blogCard, { ...blogData, apiUser });
-                try {
-                    hydrateSocialEmbeds(blogCard);
-                } catch (e) {
-                    console.warn('[PostsModule] Social embed hydration skipped (blog):', e);
-                }
-                try {
-                    hydrateLiteEmbeds(blogCard);
-                } catch (e) {
-                    console.warn('[PostsModule] Lite embed hydration skipped (blog):', e);
-                }
-                if (blogData.postId) convertedPostIds.add(blogData.postId);
-                blogCount++;
-            }
-
-            const posts = document.querySelectorAll(CONFIG.POST_SELECTOR);
-            const validPosts = Array.from(posts).filter(isValidPost);
-            let globalMid = null, globalUsername = null, isMemberPostsPage = false;
-            const memberPostsHeader = document.querySelector('.topic.member_posts .mtitle b');
-            if (memberPostsHeader) {
-                isMemberPostsPage = true;
-                const match = memberPostsHeader.className.match(/user(\d+)/);
-                if (match) globalMid = match[1];
-                else {
-                    const onclickAttr = memberPostsHeader.getAttribute('onclick');
-                    if (onclickAttr) {
-                        const midMatch = onclickAttr.match(/MID=(\d+)/);
-                        if (midMatch) globalMid = midMatch[1];
-                    }
-                }
-                globalUsername = memberPostsHeader.textContent.trim();
-            }
-            const mids = [];
-            const postsData = [];
-            for (const $post of validPosts) {
-                const postId = getPostId($post);
-                if (!postId || convertedPostIds.has(postId)) continue;
-                let mid = getMidFromPost($post) || globalMid;
-                mids.push(mid);
-                const reactionData = getReactionData($post);
-                const userTitleData = getUserTitleAndIcon($post);
-                if (reactionData.hasReactions) postReactions.set(postId, reactionData.reactions);
-                const whenSpan = $post.querySelector('.when');
-                let postDate = null;
-                if (whenSpan) {
-                    const title = whenSpan.getAttribute('title') || whenSpan.textContent.replace(/^Posted:\s*/i, '');
-                    postDate = parseDateFromTitle(title);
-                }
-                const relativeTime = postDate ? getRelativeTimeString(postDate) : 'Recently';
-                const editInfo = getEditInfo($post);
-                let availableActions = getAvailableActions($post, postId);
-                if (isMemberPostsPage) availableActions = { quote: false, edit: false, delete: false, report: false, share: false };
-                const memberLinks = isMemberPostsPage ? getMemberPostLinks($post) : {};
-                const username = getUsername($post) === 'Unknown' ? globalUsername : getUsername($post);
-                postsData.push({
-                    postId, mid, originalPost: $post, username, groupText: getGroupText($post),
-                    postCount: getPostCount($post), reputation: getReputation($post),
-                    isOnline: getIsOnline($post), userTitle: userTitleData.title,
-                    rankIconClass: userTitleData.iconClass, contentHtml: getCleanContent($post),
-                    signatureHtml: getSignatureHtml($post), editInfo, likes: getLikes($post),
-                    hasReactions: reactionData.hasReactions, reactionCount: reactionData.reactionCount,
-                    reactions: reactionData.reactions, ipInfo: getPostIpInfo($post),
-                    relativeTime, postDate, availableActions, isMemberPostsPage,
-                    topicLink: memberLinks.topicLink, topicTitle: memberLinks.topicTitle,
-                    forumLink: memberLinks.forumLink, forumName: memberLinks.forumName,
-                    hideActions: false, hideFooter: false
-                });
-                convertedPostIds.add(postId);
-            }
-            await fetchMultipleUsers(mids);
-            for (let i = 0; i < postsData.length; i++) {
-                const data = postsData[i];
-                const apiUser = data.mid ? userDataCache.get(data.mid) : null;
-                const completeData = { ...data, apiUser, postNumber: postStartOffset + i + 1 + blogCount };
-                const cardHtml = generateModernPost(completeData);
-                const card = createElementFromHTML(cardHtml);
-                container.appendChild(card);
-                fixMissingImageDimensions(card);
-                applyFaviconsToMessageLinks(card);
-                wrapImagesWithDimensions(card);
-                attachTips(card, completeData);
-                try {
-                    hydrateSocialEmbeds(card);
-                } catch (e) {
-                    console.warn('[PostsModule] Social embed hydration skipped:', e);
-                }
-                try {
-                    hydrateLiteEmbeds(card);
-                } catch (e) {
-                    console.warn('[PostsModule] Lite embed hydration skipped:', e);
-                }
-            }
-            attachEventHandlers();
-            initQuotesAndSpoilers();
-            whenTippyReady(function () { autoTippyFromTitle(container); });
-            waitForLightGallery();
-            setTimeout(fixBrokenWeservImages, 300);
-            stripLegacyEntryAnchors();
-            setTimeout(function () { scrollToHashAfterBuild(container); }, 100);
-                        console.log('[PostsModule] Ready - ' + (postsData.length + blogCount) + ' posts converted');
-        } catch (err) {
-            console.error('[PostsModule] Legacy conversion error:', err);
-        }
-    }
-
-    async function convertSummaryPosts() {
-        if (document.body.id !== 'send') return;
-        const summaryEl = document.querySelector('.summary');
-        if (!summaryEl) return;
-        let container = document.getElementById('modern-summary-container');
-        if (!container) {
-            container = document.createElement('div');
-            container.id = 'modern-summary-container';
-            container.className = 'modern-posts-container';
-            const wrapper = document.getElementById('modern-forum-wrapper') || document.body;
-            wrapper.appendChild(container);
-        } else setSanitizedHTML(container, '');
-        const header = document.createElement('div');
-        header.className = 'summary-header modern-section-header';
-        setSanitizedHTML(header, '<div class="summary-header-content"><i class="fa-regular fa-clock" aria-hidden="true"></i><h3>Latest posts <span class="summary-subtitle">(last 10, newest first)</span></h3></div>');
-        container.appendChild(header);
-        const listItems = summaryEl.querySelectorAll('.list > li');
-        if (!listItems.length) return;
-        const mids = [], postsData = [];
-        for (let i = 0; i < listItems.length; i++) {
-            const li = listItems[i];
-            const nickLink = li.querySelector('.nick a');
-            if (!nickLink) continue;
-            const username = nickLink.textContent.trim();
-            const midMatch = nickLink.href.match(/MID=(\d+)/);
-            const mid = midMatch ? midMatch[1] : null;
-            mids.push(mid);
-            let groupName = 'Member';
-            if (li.className.includes('box_founder')) groupName = 'Founder';
-            else if (li.className.includes('box_amministratore')) groupName = 'Administrator';
-            else if (li.className.includes('box_moderatore')) groupName = 'Moderator';
-            const whenSpan = li.querySelector('.when');
-            let postDate = null;
-            if (whenSpan) {
-                const title = whenSpan.getAttribute('title') || whenSpan.textContent.replace(/^Posted\s*/i, '');
-                postDate = parseDateFromTitle(title);
-            }
-            const relativeTime = postDate ? getRelativeTimeString(postDate) : 'Recently';
-            const contentDiv = li.querySelector('.color.Item');
-            let contentHtml = '';
-            if (contentDiv) {
-                const clone = contentDiv.cloneNode(true);
-                clone.querySelector('.signature')?.remove();
-                clone.querySelector('.edit')?.remove();
-                contentHtml = transformEmbeddedLinks(clone.innerHTML);
-                contentHtml = transformLegacyVideos(contentHtml);
-                contentHtml = transformLegacyQuotesAndSpoilers(contentHtml);
-                contentHtml = transformLegacyAttachments(contentHtml);
-                contentHtml = transformLegacyCodeBlocks(contentHtml);
-                contentHtml = transformLegacyIframes(contentHtml);
-                contentHtml = transformLiteEmbeds(contentHtml);
-                contentHtml = transformLegacySocialEmbeds(contentHtml);
-                contentHtml = transformUserTags(contentHtml);
-                contentHtml = transformNSFWTags(contentHtml);
-                contentHtml = paragraphizeHtml(contentHtml);
-            }
-            postsData.push({
-                postId: 'summary_' + i, mid, username, groupText: groupName, contentHtml,
-                relativeTime, postDate, isSummary: true, hideActions: true, hideFooter: true,
-                postNumber: i + 1, postCount: '0', reputation: '0', isOnline: false,
-                userTitle: 'Member', rankIconClass: 'fa-medal fa-regular',
-                likes: 0, hasReactions: false, reactionCount: 0, reactions: [], availableActions: {}
-            });
-        }
-        if (!mids.length) return;
-        await fetchMultipleUsers(mids);
-        for (const data of postsData) {
-            const apiUser = data.mid ? userDataCache.get(data.mid) : null;
-            const completeData = { ...data, apiUser };
-            const cardHtml = generateModernPost(completeData);
-            const card = createElementFromHTML(cardHtml);
-            container.appendChild(card);
-            fixMissingImageDimensions(card);
-            applyFaviconsToMessageLinks(card);
-            wrapImagesWithDimensions(card);
-            attachTips(card, completeData);
-            try {
-                hydrateSocialEmbeds(card);
-            } catch (e) {
-                console.warn('[PostsModule] Social embed hydration skipped:', e);
-            }
-            try {
-                hydrateLiteEmbeds(card);
-            } catch (e) {
-                console.warn('[PostsModule] Lite embed hydration skipped:', e);
-            }
-        }
-        initQuotesAndSpoilers();
-        whenTippyReady(function () { autoTippyFromTitle(container); });
-        waitForLightGallery();
-        setTimeout(fixBrokenWeservImages, 300);
-        console.log('[PostsModule] Summary conversion ready - ' + postsData.length + ' posts');
-    }
-
-    // ============================================================================
-    // INITIALIZE
-    // ============================================================================
-    function initialize() {
-        if (isInitialized) return Promise.resolve();
-        const depsReady = new Promise(resolve => {
-            let readyUtils = false, readyBus = false;
-            function check() { if (readyUtils && readyBus) resolve(); }
-            if (typeof ForumDOMUtils !== 'undefined') readyUtils = true;
-            else window.addEventListener('dom-utils-ready', () => { readyUtils = true; check(); });
-            if (typeof ForumEventBus !== 'undefined') readyBus = true;
-            else window.addEventListener('event-bus-ready', () => { readyBus = true; check(); });
-            check();
-            setTimeout(resolve, 5000);
-        });
-        return depsReady.then(() => {
-            if (isInitialized) return;
-            isInitialized = true;
-
-            setupGlobalImageErrorHandler();
-
-            setupTooltipObserver();
-            whenTippyReady(function () {
-                initAllTippys(document);
-            });
-
-            waitForLightGallery();
-
-            if (!isValidPage()) {
-                if (document.body.id === 'send' && document.querySelector('.summary')) convertSummaryPosts().catch(err => console.error('[PostsModule] Summary conversion error', err));
+        xhr.addEventListener('load', function () {
+            isUploading = false;
+            if (xhr.status < 200 || xhr.status >= 300) {
+                showToast('Upload failed (HTTP ' + xhr.status + ')', 'error');
+                renderPreview();
                 return;
             }
-            if (document.body.id === 'msg') convertMessages().catch(err => console.error('[PostsModule] Messages conversion error', err));
-            else if (document.body.id === 'send' && document.querySelector('.summary')) convertSummaryPosts().catch(err => console.error('[PostsModule] Summary conversion error', err));
-            else convertAllPosts().catch(err => console.error('[PostsModule] Init error', err));
-            if (typeof globalThis.forumObserver !== 'undefined' && globalThis.forumObserver) {
-                globalThis.forumObserver.register({
-                    id: 'posts-module', selector: CONFIG.POST_SELECTOR, priority: 'high',
-                    callback: (node) => {
-                        if (!isValidPost(node)) return;
-                        const postId = getPostId(node);
-                        if (!postId || convertedPostIds.has(postId)) return;
-                        if (document.body.id === 'msg') convertMessages();
-                        else convertAllPosts();
-                    }
-                });
-                globalThis.forumObserver.register({
-                    id: 'posts-module-reactions', selector: '.st-emoji-container', priority: 'medium',
-                    callback: (node) => {
-                        const postEl = node.closest('.post');
-                        if (postEl && isValidPost(postEl)) {
-                            const postId = getPostId(postEl);
-                            if (postId) setTimeout(() => refreshReactionDisplay(postId), 100);
-                            return;
-                        }
-                        const articleEl = node.closest('.article');
-                        if (articleEl) {
-                            const pid = getPostId(articleEl);
-                            if (pid) setTimeout(() => refreshReactionDisplay(pid), 100);
-                        }
-                    }
-                });
-                globalThis.forumObserver.register({
-                    id: 'posts-module-reaction-images', selector: '.st-emoji-preview img', priority: 'low',
-                    callback: (node) => {
-                        const postEl = node.closest('.post');
-                        if (postEl && isValidPost(postEl)) {
-                            const postId = getPostId(postEl);
-                            if (postId) refreshReactionDisplay(postId);
-                        }
-                    }
-                });
+            var data;
+            try { data = JSON.parse(xhr.responseText); }
+            catch (e) {
+                showToast('Upload failed (invalid response)', 'error');
+                renderPreview();
+                return;
             }
-
-            // React to in-page hash changes so pasting #entry<postId>,
-            // #lastpost, or #newpost into an already-loaded tab also
-            // retargets the scroll. The fresh-load case is handled by
-            // scrollToHashAfterBuild inside convertAllPosts / convertMessages.
-            //
-            // Note: the container is #posts-container (CONFIG.CONTAINER_ID),
-            // not #modern-posts-container. getPostsContainer resolves it
-            // (creating it if needed) — the previous getElementById call
-            // looked for an id getPostsContainer never creates, so in-page
-            // hash changes were a silent no-op.
-                        window.addEventListener('hashchange', function () {
-                var container = getPostsContainer();
-                if (container) scrollToHashAfterBuild(container);
+            if (!data.url) {
+                showToast('Upload failed (no URL returned)', 'error');
+                renderPreview();
+                return;
+            }
+            setExplicitImage({
+                src:    data.url,
+                width:  data.width  ? parseInt(data.width, 10)  : null,
+                height: data.height ? parseInt(data.height, 10) : null,
+                alt:    'Topic thumbnail'
             });
+            showToast('Thumbnail uploaded', 'success');
+        });
 
-            // Keep relative timestamps fresh ("2 minutes ago" stays honest
-            // as time passes). 60s tick is imperceptible for anything older
-            // than an hour; newest posts stay accurate.
-            if (!_relativeTimeTicker) {
-                _relativeTimeTicker = setInterval(function () {
-                    if (document.hidden) return;
-                    document.querySelectorAll('.post-time time[datetime]').forEach(function (t) {
-                        const d = new Date(t.getAttribute('datetime'));
-                        if (isNaN(d.getTime())) return;
-                        const fresh = getRelativeTimeString(d);
-                        if (t.textContent !== fresh) t.textContent = fresh;
-                    });
-                }, 60 * 1000);
-            }
-        }).catch(err => console.error('[PostsModule] Dependency wait failed:', err));
+        xhr.addEventListener('error', function () {
+            isUploading = false;
+            showToast('Upload failed (network error)', 'error');
+            renderPreview();
+        });
+
+        xhr.send(fd);
     }
 
-    // ============================================================================
-    // PUBLIC API
-    // ============================================================================
-        return {
-        initialize,
-    refreshReactionDisplay,
-    refreshLikeDisplay,
-    getPostsContainer,
-    isValidPost,
-    fixBrokenWeservImages,
-    transformContentHtml: transformContentHtmlString,
-    postProcessPreviewContent,
-        attachProfileTip: function (element, data) {
-            if (!element || !data) return;
-            var hovercardHtml = buildProfileHovercardHtml(data);
-            var fallback = 'View profile of ' + (data.username || 'this user');
-            applyTip(element, hovercardHtml || fallback, {
-                placement: 'right-start',
-                interactive: true,
-                maxWidth: 300,
-                hideOnClick: false
-            });
-        },
-            forceCacheBust: function () {
-    _forceBustOnNextFetch = true;
-},
-                reset: function () {
-            convertedPostIds.clear();
-            postReactions.clear();
-            userDataCache.clear();
-            isInitialized = false;
-            if (activePopup) {
-                activePopup.remove();
-                activePopup = null;
-                document.removeEventListener('click', activePopupClickHandler);
-            }
-            if (_relativeTimeTicker) {                       // ← add this block
-                clearInterval(_relativeTimeTicker);
-                _relativeTimeTicker = null;
-            }
-        },
-        CONFIG
-    };
-})();
+    function openFilePicker() {
+        var input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*';
+        input.onchange = function () {
+            if (input.files && input.files[0]) uploadThumbnail(input.files[0]);
+        };
+        input.click();
+    }
 
-if (typeof window !== 'undefined') {
-    window.ForumPostsModule = ForumPostsModule;
-    window.dispatchEvent(new CustomEvent('posts-module-ready'));
-    if (typeof performance !== 'undefined' && performance.mark) {
-        performance.mark('posts-module-ready');
-        try { performance.measure('posts-module-load-time', 'posts-module-start', 'posts-module-ready'); } catch (e) {}
+    function promptForUrl() {
+        var m = makeModalShell(360);
+        m.box.innerHTML =
+            '<h3 style="margin:0 0 var(--space-md) 0;"><i class="fa-regular fa-image" aria-hidden="true"></i> Topic thumbnail URL</h3>' +
+            '<input type="url" id="meta-thumb-url" class="modern-input" ' +
+                'placeholder="https://example.com/image.jpg" style="width:100%;" autocomplete="off">' +
+            '<div style="display:flex;gap:var(--space-sm);margin-top:var(--space-md);justify-content:flex-end;">' +
+                '<button type="button" id="meta-thumb-cancel" class="modern-btn modern-btn-secondary">Cancel</button>' +
+                '<button type="button" id="meta-thumb-submit" class="modern-btn modern-btn-primary">Use image</button>' +
+            '</div>';
+
+        var input = m.box.querySelector('#meta-thumb-url');
+        input.focus();
+
+        function close() { m.overlay.remove(); document.removeEventListener('keydown', onEsc); }
+        function onEsc(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } }
+        document.addEventListener('keydown', onEsc);
+        m.box.querySelector('#meta-thumb-cancel').onclick = close;
+        m.box.querySelector('#meta-thumb-submit').onclick = function () {
+            var url = input.value.trim();
+            if (!url) { showToast('Please enter a URL', 'warning'); return; }
+            close();
+            var probe = new Image();
+            probe.onload = function () {
+                setExplicitImage({
+                    src: url,
+                    width:  this.naturalWidth  || null,
+                    height: this.naturalHeight || null,
+                    alt: 'Topic thumbnail'
+                });
+            };
+            probe.onerror = function () {
+                setExplicitImage({ src: url, width: null, height: null, alt: 'Topic thumbnail' });
+            };
+            probe.src = url;
+        };
+        input.addEventListener('keypress', function (e) {
+            if (e.key === 'Enter') m.box.querySelector('#meta-thumb-submit').click();
+        });
+    }
+
+    titleInput.addEventListener('input', function () {
+        updateTitleCounter();
+        titleInput.classList.remove('has-error');
+        if (legacyTitle) legacyTitle.value = titleInput.value;
+        if (sendStateUpdater) sendStateUpdater();
+    });
+
+    uploadBtn.addEventListener('click', openFilePicker);
+    urlBtn.addEventListener('click', promptForUrl);
+    autoBtn.addEventListener('click', clearExplicitImage);
+
+    section.addEventListener('paste', function (e) {
+        if (!e.target.closest('.modern-thumb-preview, .modern-thumb-controls')) return;
+        var items = e.clipboardData && e.clipboardData.items;
+        if (!items) return;
+        for (var i = 0; i < items.length; i++) {
+            if (items[i].type && items[i].type.indexOf('image/') === 0) {
+                e.preventDefault();
+                uploadThumbnail(items[i].getAsFile());
+                return;
+            }
+        }
+    });
+
+    section.attachEditor = function (ed) {
+        editorRef = ed;
+        refreshAutoImage();
+    };
+
+    section.onEditorUpdate = function () {
+        if (_autoScanTimer) clearTimeout(_autoScanTimer);
+        _autoScanTimer = setTimeout(function () {
+            _autoScanTimer = null;
+            refreshAutoImage();
+        }, 150);
+    };
+
+    section.setSendStateUpdater = function (fn) { sendStateUpdater = fn; };
+
+    section.isReady = function () {
+        return titleInput.value.trim().length > 0;
+    };
+
+    section.validate = function () {
+        if (!titleInput.value.trim()) {
+            titleInput.classList.add('has-error');
+            titleInput.focus();
+            showToast('Please enter a topic title', 'error');
+            return false;
+        }
+        if (pollBuilder && !pollBuilder.validate()) return false;
+        return true;
+    };
+
+    section.flush = function () {
+        if (legacyTitle) legacyTitle.value = titleInput.value.trim();
+        if (legacyDesc) {
+            if (hasExplicitImage && explicitImageData) {
+                legacyDesc.value = buildTmbImgHtml(explicitImageData);
+            } else if (autoImageData && autoImageData.src) {
+                legacyDesc.value = buildTmbImgHtml(autoImageData);
+            } else if (descTouched || mode === 'create') {
+                legacyDesc.value = '';
+            }
+        }
+        if (pollBuilder) pollBuilder.flush();
+    };
+
+    if (legacyForm) {
+        legacyForm.addEventListener('submit', function () {
+            section.flush();
+        });
+    }
+
+    renderPreview();
+    return section;
+}
+
+   // ─────────────────────────────────────────────────────────────────────────
+// Poll builder — create-topic only (CODE=01)
+//
+// Reddit/Strawpoll-style inline builder. Mounted below the thumbnail
+// picker when `mode === 'create'`. Fully replaces the legacy poll
+// table (which stays hidden in the DOM and receives synced values on
+// submit). Edit mode never shows this — polls are edited from the
+// site menu, not the OP editor.
+//
+// Legacy fields synced on flush():
+//   #ablePoll        1 = has poll, 0 = no poll
+//   #PollTitle       poll question
+//   #POLL_0..N       option text (textareas — created/removed as needed)
+//   input[name=pos]  comma-separated "Option0,Option1,…" order
+//   #allow_multi     0 = One, 1 = All, 2 = Customize
+//   #allow_multi2    custom count when allow_multi = 2
+//   allow_view       0 = secret, 1 = visible
+//   allow_del        1 = cancel vote allowed, 0 = not
+//   pollonly         0 = replies allowed (not exposed)
+// ─────────────────────────────────────────────────────────────────────────
+function buildPollBuilder(legacyForm) {
+    var ablePoll        = legacyForm.querySelector('#ablePoll');
+    var pollTitleLegacy = legacyForm.querySelector('#PollTitle');
+    var allowMultiLeg   = legacyForm.querySelector('#allow_multi');
+    var allowMulti2Leg  = legacyForm.querySelector('#allow_multi2');
+    var allowViewLeg    = legacyForm.querySelector('select[name="allow_view"]');
+    var allowDelLeg     = legacyForm.querySelector('select[name="allow_del"]');
+    var pollonlyLeg     = legacyForm.querySelector('select[name="pollonly"]');
+    var posLeg          = legacyForm.querySelector('input[name="pos"]');
+
+    var enabled = false;
+    var options = ['', '', ''];          // 3 empty slots, matching legacy default
+    var multiMode = 'one';                // 'one' | 'all' | 'up-to'
+    var multiN = 2;
+    var secretBallot = true;
+    var cancelVote   = false;
+
+    var wrapper = document.createElement('div');
+    wrapper.className = 'modern-poll-builder';
+
+    // ── Toggle row ──────────────────────────────────────────────────────
+    var toggleRow = document.createElement('div');
+    toggleRow.className = 'modern-poll-toggle-row';
+    toggleRow.innerHTML =
+        '<button type="button" class="modern-btn modern-btn-secondary modern-poll-toggle" aria-expanded="false">' +
+            '<i class="fa-regular fa-chart-bar modern-poll-toggle-icon" aria-hidden="true"></i> ' +
+            '<span class="modern-poll-toggle-label">Add poll</span>' +
+        '</button>';
+    wrapper.appendChild(toggleRow);
+
+    var toggleBtn   = toggleRow.querySelector('.modern-poll-toggle');
+    var toggleIcon  = toggleRow.querySelector('.modern-poll-toggle-icon');
+    var toggleLabel = toggleRow.querySelector('.modern-poll-toggle-label');
+
+    // ── Body (collapsed by default) ─────────────────────────────────────
+    var body = document.createElement('div');
+    body.className = 'modern-poll-body';
+    body.hidden = true;
+    wrapper.appendChild(body);
+
+    // Question
+    var titleRow = document.createElement('div');
+    titleRow.className = 'modern-poll-field';
+    titleRow.innerHTML =
+        '<label class="modern-topic-label" for="modern-poll-title">Poll question</label>' +
+        '<input type="text" id="modern-poll-title" class="modern-input" ' +
+            'maxlength="200" autocomplete="off" spellcheck="true" ' +
+            'placeholder="What do you want to ask?">';
+    body.appendChild(titleRow);
+    var pollTitleInput = titleRow.querySelector('#modern-poll-title');
+
+    // Options
+    var optionsSection = document.createElement('div');
+    optionsSection.className = 'modern-poll-options';
+    optionsSection.innerHTML =
+        '<label class="modern-topic-label">Options</label>' +
+        '<div class="modern-poll-options-list"></div>' +
+        '<button type="button" class="modern-btn modern-btn-secondary modern-poll-add-option">' +
+            '<i class="fa-regular fa-plus" aria-hidden="true"></i> Add option' +
+        '</button>';
+    body.appendChild(optionsSection);
+
+    var optionsList  = optionsSection.querySelector('.modern-poll-options-list');
+    var addOptionBtn = optionsSection.querySelector('.modern-poll-add-option');
+
+    function renderOptions() {
+        optionsList.innerHTML = '';
+        options.forEach(function (opt, idx) {
+            var row = document.createElement('div');
+            row.className = 'modern-poll-option-row';
+
+            var number = document.createElement('span');
+            number.className = 'modern-poll-option-number';
+            number.textContent = (idx + 1) + '.';
+
+            var input = document.createElement('input');
+            input.type = 'text';
+            input.className = 'modern-input modern-poll-option-input';
+            input.maxLength = 250;
+            input.placeholder = 'Option ' + (idx + 1);
+            input.value = opt;
+            input.addEventListener('input', function () { options[idx] = input.value; });
+
+            var upBtn = document.createElement('button');
+            upBtn.type = 'button';
+            upBtn.className = 'modern-poll-option-move';
+            upBtn.innerHTML = '<i class="fa-regular fa-arrow-up" aria-hidden="true"></i>';
+            upBtn.title = 'Move up';
+            upBtn.setAttribute('aria-label', 'Move option ' + (idx + 1) + ' up');
+            upBtn.disabled = idx === 0;
+            upBtn.addEventListener('click', function () {
+                if (idx === 0) return;
+                var tmp = options[idx - 1];
+                options[idx - 1] = options[idx];
+                options[idx] = tmp;
+                renderOptions();
+                var inputs = optionsList.querySelectorAll('.modern-poll-option-input');
+                if (inputs[idx - 1]) inputs[idx - 1].focus();
+            });
+
+            var downBtn = document.createElement('button');
+            downBtn.type = 'button';
+            downBtn.className = 'modern-poll-option-move';
+            downBtn.innerHTML = '<i class="fa-regular fa-arrow-down" aria-hidden="true"></i>';
+            downBtn.title = 'Move down';
+            downBtn.setAttribute('aria-label', 'Move option ' + (idx + 1) + ' down');
+            downBtn.disabled = idx === options.length - 1;
+            downBtn.addEventListener('click', function () {
+                if (idx === options.length - 1) return;
+                var tmp = options[idx + 1];
+                options[idx + 1] = options[idx];
+                options[idx] = tmp;
+                renderOptions();
+                var inputs = optionsList.querySelectorAll('.modern-poll-option-input');
+                if (inputs[idx + 1]) inputs[idx + 1].focus();
+            });
+
+            var removeBtn = document.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.className = 'modern-poll-option-remove';
+            removeBtn.innerHTML = '<i class="fa-regular fa-xmark" aria-hidden="true"></i>';
+            removeBtn.title = 'Remove option';
+            removeBtn.setAttribute('aria-label', 'Remove option ' + (idx + 1));
+            removeBtn.disabled = options.length <= 2;
+            removeBtn.addEventListener('click', function () {
+                if (options.length <= 2) return;
+                options.splice(idx, 1);
+                renderOptions();
+            });
+
+            row.appendChild(number);
+            row.appendChild(input);
+            row.appendChild(upBtn);
+            row.appendChild(downBtn);
+            row.appendChild(removeBtn);
+            optionsList.appendChild(row);
+        });
+    }
+    renderOptions();
+
+    addOptionBtn.addEventListener('click', function () {
+        if (options.length >= 300) return;
+        options.push('');
+        renderOptions();
+        var inputs = optionsList.querySelectorAll('.modern-poll-option-input');
+        if (inputs.length) inputs[inputs.length - 1].focus();
+    });
+
+    // ── Voting rules ────────────────────────────────────────────────────
+    var rules = document.createElement('div');
+    rules.className = 'modern-poll-rules';
+    rules.innerHTML =
+        '<div class="modern-poll-rule-group">' +
+            '<span class="modern-poll-rule-label">How many choices?</span>' +
+            '<div class="modern-poll-rule-options">' +
+                '<label class="modern-radio"><input type="radio" name="modern-poll-multi" value="one" checked><span>One</span></label>' +
+                '<label class="modern-radio"><input type="radio" name="modern-poll-multi" value="all"><span>All</span></label>' +
+                '<label class="modern-radio"><input type="radio" name="modern-poll-multi" value="up-to"><span>Up to</span> <input type="number" class="modern-input modern-poll-multi-n" min="2" max="299" value="2" disabled><span></span></label>' +
+            '</div>' +
+        '</div>';
+    body.appendChild(rules);
+
+    var multiRadios = rules.querySelectorAll('input[name="modern-poll-multi"]');
+    var multiNInput = rules.querySelector('.modern-poll-multi-n');
+
+    multiRadios.forEach(function (radio) {
+        radio.addEventListener('change', function () {
+            if (!radio.checked) return;
+            multiMode = radio.value;
+            multiNInput.disabled = multiMode !== 'up-to';
+            if (multiMode === 'up-to') multiNInput.focus();
+        });
+    });
+    multiNInput.addEventListener('input', function () {
+        var n = parseInt(multiNInput.value, 10);
+        if (isNaN(n) || n < 2) n = 2;
+        if (n > 299) n = 299;
+        multiN = n;
+    });
+
+    // ── Toggles ─────────────────────────────────────────────────────────
+    var toggles = document.createElement('div');
+    toggles.className = 'modern-poll-toggles';
+    toggles.innerHTML =
+        '<label class="modern-checkbox"><input type="checkbox" name="modern-poll-secret" checked> <span>Secret ballot (hide who voted)</span></label>' +
+        '<label class="modern-checkbox"><input type="checkbox" name="modern-poll-cancel-vote"> <span>Allow voters to change their vote</span></label>';
+    body.appendChild(toggles);
+
+    var secretCheckbox     = toggles.querySelector('input[name="modern-poll-secret"]');
+    var cancelVoteCheckbox = toggles.querySelector('input[name="modern-poll-cancel-vote"]');
+    secretCheckbox.addEventListener('change', function ()     { secretBallot = secretCheckbox.checked; });
+    cancelVoteCheckbox.addEventListener('change', function () { cancelVote   = cancelVoteCheckbox.checked; });
+
+    // ── Toggle handler ──────────────────────────────────────────────────
+    toggleBtn.addEventListener('click', function () {
+        enabled = !enabled;
+        body.hidden = !enabled;
+        toggleBtn.setAttribute('aria-expanded', String(enabled));
+        toggleLabel.textContent = enabled ? 'Remove poll' : 'Add poll';
+        toggleIcon.className = enabled
+            ? 'fa-regular fa-xmark modern-poll-toggle-icon'
+            : 'fa-regular fa-chart-bar modern-poll-toggle-icon';
+    });
+
+    // ── Validation ──────────────────────────────────────────────────────
+    function validate() {
+        if (!enabled) return true;
+        if (!pollTitleInput.value.trim()) {
+            pollTitleInput.classList.add('has-error');
+            pollTitleInput.focus();
+            showToast('Please enter a poll question', 'error');
+            return false;
+        }
+        pollTitleInput.classList.remove('has-error');
+        var filled = options.filter(function (o) { return o.trim().length > 0; });
+        if (filled.length < 2) {
+            showToast('A poll needs at least 2 options', 'error');
+            return false;
+        }
+        return true;
+    }
+
+    // ── Flush to legacy form ────────────────────────────────────────────
+    function flush() {
+        if (!enabled) {
+            if (ablePoll) ablePoll.value = '0';
+            return;
+        }
+        if (ablePoll) ablePoll.value = '1';
+
+        var title = pollTitleInput.value.trim();
+        if (pollTitleLegacy) pollTitleLegacy.value = title;
+
+        var filled = options
+            .map(function (o) { return o.trim(); })
+            .filter(function (o) { return o.length > 0; });
+
+        // Create / update / clear POLL_N textareas
+        var existing = legacyForm.querySelectorAll('textarea[name^="POLL_"]');
+        var maxExisting = 0;
+        existing.forEach(function (ta) {
+            var m = ta.id.match(/^POLL_(\d+)$/);
+            if (m) maxExisting = Math.max(maxExisting, parseInt(m[1], 10) + 1);
+        });
+        var total = Math.max(maxExisting, filled.length);
+
+        for (var i = 0; i < total; i++) {
+            var ta = legacyForm.querySelector('#POLL_' + i);
+            if (!ta) {
+                ta = document.createElement('textarea');
+                ta.name = 'POLL_' + i;
+                ta.id = 'POLL_' + i;
+                ta.style.display = 'none';
+                var sortable = legacyForm.querySelector('.Sortable');
+                if (sortable) {
+                    var optDiv = document.createElement('div');
+                    optDiv.id = 'Option' + i;
+                    optDiv.style.display = 'none';
+                    optDiv.appendChild(ta);
+                    sortable.appendChild(optDiv);
+                } else {
+                    legacyForm.appendChild(ta);
+                }
+            }
+            ta.value = (i < filled.length) ? filled[i] : '';
+        }
+
+        // Position order
+        if (posLeg) {
+            var ids = [];
+            for (var k = 0; k < filled.length; k++) ids.push('Option' + k);
+            posLeg.value = ids.join(',');
+        }
+
+        // Multi-choice
+        if (allowMultiLeg) {
+            if (multiMode === 'one')   allowMultiLeg.value = '0';
+            else if (multiMode === 'all') allowMultiLeg.value = '1';
+            else                          allowMultiLeg.value = '2';
+        }
+        if (allowMulti2Leg) {
+            allowMulti2Leg.value = (multiMode === 'up-to') ? String(multiN) : '2';
+        }
+
+        if (allowViewLeg) allowViewLeg.value = secretBallot ? '0' : '1';
+        if (allowDelLeg)  allowDelLeg.value  = cancelVote ? '1' : '0';
+        if (pollonlyLeg)  pollonlyLeg.value  = '0';
+    }
+
+    return {
+        element: wrapper,
+        validate: validate,
+        flush: flush,
+        isEnabled: function () { return enabled; }
+    };
+}
+
+        async function buildEditorInto(host, opts) {
+        var editorRef = { current: null };
+
+        // ── Legacy-textarea sync ─────────────────────────────────────────
+        // Converting the whole document to legacy markup (and writing it to the
+        // textarea / localStorage draft) on every keystroke is O(post length),
+        // which makes long posts feel sluggish. Do it once the typing pauses,
+        // and flush immediately whenever the page could go away or the form is
+        // submitted, so the forum's own draft (localStorage 't<id>') never loses
+        // text.
+        var _syncTimer = null;
+        var _baselineHtml = null;   // doc at creation time, for the unsaved-changes check
+function syncToLegacyNow() {
+    if (_syncTimer) {
+        clearTimeout(_syncTimer);
+        _syncTimer = null;
+    }
+
+    var ed = editorRef.current;
+    if (!ed || ed.isDestroyed) return '';
+
+    var html = ed.getHTML();
+    var legacy = '';
+
+    if (!editorContentIsEmpty(html)) {
+        legacy = htmlToLegacy(html);
+        legacy = wrapHashtagsInLegacyHtml(legacy, 1);
+        if (document.body && document.body.id === 'send') {
+            legacy = wrapHashtagsInSendMarkup(legacy);
+        }
+    }
+
+    if (opts.onSync) {
+        opts.onSync(legacy);
+    }
+
+    return legacy;
+}
+        function scheduleSync() {
+            if (_syncTimer) clearTimeout(_syncTimer);
+            _syncTimer = setTimeout(syncToLegacyNow, 300);
+        }
+        function isDirty() {
+            var ed = editorRef.current;
+            if (!ed || ed.isDestroyed) return false;
+            var html = ed.getHTML();
+            return !editorContentIsEmpty(html) && html !== _baselineHtml;
+        }
+        addGlobalListener(window, 'pagehide', syncToLegacyNow);
+        addGlobalListener(document, 'visibilitychange', function () {
+            if (document.visibilityState === 'hidden') syncToLegacyNow();
+        });
+
+        // ── Sticky Docked Editor Logic ──────────────────────────────────────
+        if (opts.mode === 'reply' || opts.mode === 'full') {
+            host.classList.add('modern-editor-dockable');
+
+            // Clean up previous DOM elements if this is a rebuild
+            var existingHeader = host.querySelector('.modern-dock-header');
+            if (existingHeader) existingHeader.remove();
+
+            // Disconnect previous observer/listener if rebuilding
+            if (host.__dockObserver) {
+                if (typeof host.__dockObserver === 'function') {
+                    host.__dockObserver();
+                } else if (host.__dockObserver.disconnect) {
+                    host.__dockObserver.disconnect();
+                }
+                host.__dockObserver = null;
+            }
+            
+            // Clean up body class
+            document.body.classList.remove('has-docked-editor');
+
+            // Detach host if it's currently inside an old placeholder
+            var oldPlaceholder = host.closest('.modern-dock-placeholder');
+            if (oldPlaceholder) {
+                oldPlaceholder.parentNode.insertBefore(host, oldPlaceholder);
+                oldPlaceholder.remove();
+            }
+
+            // Create placeholder to wrap the editor and keep document height stable
+            var placeholder = document.createElement('div');
+            placeholder.className = 'modern-dock-placeholder';
+            host.parentNode.insertBefore(placeholder, host);
+            
+            // Move the editor inside the placeholder
+            placeholder.appendChild(host);
+
+            // The mini bar shown when docked
+            var dockHeader = document.createElement('div');
+            dockHeader.className = 'modern-dock-header';
+            host.appendChild(dockHeader);
+
+            var isDocked = false;
+            var isExpanded = false;
+
+            function updateDockHeader() {
+                if (isExpanded) {
+                    dockHeader.innerHTML = '<i class="fa-regular fa-angle-down" aria-hidden="true"></i> <span>Minimize</span>';
+                } else {
+                    var dockLabel = opts.metaSection ? 'Write your topic…' : (opts.mode === 'full' ? 'Write your post…' : 'Write a reply…');
+                    dockHeader.innerHTML = '<i class="fa-regular fa-pen-to-square" aria-hidden="true"></i> <span>' + escapeHtml(dockLabel) + '</span>';
+                }
+            }
+            updateDockHeader();
+
+            // Bulletproof check based directly on the placeholder's position
+            function updateDockState() {
+                if (!placeholder) return;
+                var rect = placeholder.getBoundingClientRect();
+                
+                // If the placeholder is below the viewport, we dock the editor
+                var docked = rect.top > window.innerHeight;
+                
+                if (docked !== isDocked) {
+                    isDocked = docked;
+                    
+                    if (isDocked) {
+                        // Measure height BEFORE changing to fixed
+                        var h = placeholder.offsetHeight || host.offsetHeight;
+                        placeholder.style.height = h + 'px';
+                        
+                        // Apply fixed positioning styles
+                        host.classList.add('is-docked');
+                        
+                        // By default, open minified unless already expanded
+                        if (!isExpanded) {
+                            host.classList.add('is-minified');
+                        }
+                        
+                        document.body.classList.add('has-docked-editor');
+                    } else {
+                        // Remove fixed positioning and restore flow
+                        host.classList.remove('is-docked');
+                        host.classList.remove('is-minified');
+                        isExpanded = false;
+                        updateDockHeader();
+                        
+                        if (!document.querySelector('.modern-editor-dockable.is-docked')) {
+                            document.body.classList.remove('has-docked-editor');
+                        }
+                        placeholder.style.height = '';
+                    }
+                }
+            }
+
+            // Listen to scroll and resize events
+            var scrollHandler = function() { updateDockState(); };
+            window.addEventListener('scroll', scrollHandler, { passive: true });
+            window.addEventListener('resize', scrollHandler, { passive: true });
+            
+            // Initial checks on load to catch layout shifts
+            updateDockState();
+            setTimeout(updateDockState, 100);
+            setTimeout(updateDockState, 500);
+
+            // Click docked bar to toggle expanded state
+            dockHeader.addEventListener('click', function() {
+                if (isDocked) {
+                    isExpanded = !isExpanded;
+                    host.classList.toggle('is-minified', !isExpanded);
+                    updateDockHeader();
+                    
+                    if (isExpanded) {
+                        setTimeout(function() {
+                            if (editorRef.current) {
+                                editorRef.current.commands.focus('end');
+                            }
+                        }, 50);
+                    }
+                }
+            });
+
+            // Clean up on destroy
+            host.__dockCleanup = function() {
+                window.removeEventListener('scroll', scrollHandler);
+                window.removeEventListener('resize', scrollHandler);
+                
+                if (placeholder && placeholder.parentNode) {
+                    placeholder.parentNode.insertBefore(host, placeholder);
+                    placeholder.parentNode.removeChild(placeholder);
+                }
+                host.classList.remove('is-docked');
+                host.classList.remove('is-minified');
+                if (!document.querySelector('.modern-editor-dockable.is-docked')) {
+                    document.body.classList.remove('has-docked-editor');
+                }
+            };
+            host.__dockObserver = host.__dockCleanup;
+        }
+        // ────────────────────────────────────────────────────────────────────
+        
+        var deps = await loadTipTapDeps();
+        var {
+            Editor, Node, Extension, Mark,
+            Plugin, PluginKey, TextSelection, NodeSelection,
+            Decoration, DecorationSet,
+            StarterKit, Placeholder, Underline, BaseImage, Link,
+            Mention, CodeBlockLowlight, createLowlight, common,
+            CharacterCount, Typography, InputRule, Blockquote
+        } = deps;
+
+        var lowlight = createLowlight(common);
+
+        var _rebuildCount = opts._rebuildCount || 0;
+        var MAX_REBUILDS = 3;
+        var _rebuildScheduled = false;
+
+        function scheduleEditorRebuild() {
+            if (_rebuildScheduled) return;
+            if (_rebuildCount >= MAX_REBUILDS) {
+                console.error('[EditorModule] Max rebuild attempts reached (' + MAX_REBUILDS + '). Please refresh the page.');
+                return;
+            }
+            _rebuildScheduled = true;
+            _rebuildCount++;
+            console.trace('[EditorModule] Editor rebuild scheduled (attempt #' + _rebuildCount + ')');
+
+            setTimeout(function () {
+                _rebuildScheduled = false;
+                var htmlToRestore = '';
+                try {
+                    if (editorRef.current && !editorRef.current.isDestroyed) {
+                        htmlToRestore = editorRef.current.getHTML();
+                    }
+                } catch (e) {
+                    console.warn('[EditorModule] Could not read HTML for rebuild:', e);
+                }
+
+                try {
+                    if (editorRef.current && !editorRef.current.isDestroyed) {
+                        editorRef.current.destroy();
+                    }
+                } catch (e) {
+                    console.warn('[EditorModule] Editor destroy threw:', e);
+                }
+
+                try {
+                    while (host.firstChild) host.removeChild(host.firstChild);
+                } catch (e) {
+                    console.warn('[EditorModule] Container clear threw:', e);
+                }
+
+                buildEditorInto(host, Object.assign({}, opts, {
+                    initialHtml: htmlToRestore,
+                    _rebuildCount: _rebuildCount
+                })).then(function () {
+                    if (typeof host.__editorSync === 'function') {
+                        try { host.__editorSync(); } catch (e) {}
+                    }
+                }).catch(function (err) {
+                    console.error('[EditorModule] Rebuild failed:', err);
+                });
+            }, 0);
+        }
+
+        function countNonEmptyContainers(doc) {
+            var count = 0;
+            doc.forEach(function (node) {
+                if (node.type.name !== 'blockquote' && node.type.name !== 'spoiler') return;
+                var hasContent = false;
+                node.descendants(function (n) {
+                    if (hasContent) return;
+                    if (n.isText && n.text) {
+                        var v = n.text.replace(/[\p{Cc}\p{Cf}]/gu, '');
+                        if (v.trim()) { hasContent = true; return; }
+                        return;
+                    }
+                    var nm = n.type.name;
+                    if (nm === 'image' || nm === 'liteYouTube' || nm === 'liteVimeo' || nm === 'forumVideo' ||
+                        nm === 'linkPreview' || nm === 'imageUploadPlaceholder' || nm === 'horizontalRule') {
+                        hasContent = true;
+                    }
+                });
+                if (hasContent) count++;
+            });
+            return count;
+        }
+
+        function removeEmptyContainers() {
+            if (!editorRef.current || editorRef.current.isDestroyed) return;
+            try {
+                var doc = editorRef.current.state.doc;
+                var toRemove = [];
+                doc.forEach(function (node, offset) {
+                    if (node.type.name !== 'blockquote' && node.type.name !== 'spoiler') return;
+                    var hasContent = false;
+                    node.descendants(function (n) {
+                        if (hasContent) return;
+                        if (n.isText && n.text) {
+                            var v = n.text.replace(/[\p{Cc}\p{Cf}]/gu, '');
+                            if (v.trim()) { hasContent = true; return; }
+                            return;
+                        }
+                        var nm = n.type.name;
+                        if (nm === 'image' || nm === 'liteYouTube' || nm === 'liteVimeo' || nm === 'forumVideo' ||
+                            nm === 'linkPreview' || nm === 'imageUploadPlaceholder' || nm === 'horizontalRule') {
+                            hasContent = true;
+                        }
+                    });
+                    if (!hasContent) toRemove.push({ pos: offset, size: node.nodeSize });
+                });
+                if (toRemove.length === 0) return;
+
+                var tr = editorRef.current.state.tr;
+                for (var i = toRemove.length - 1; i >= 0; i--) {
+                    tr.delete(toRemove[i].pos, toRemove[i].pos + toRemove[i].size);
+                }
+                if (tr.doc.childCount === 0) {
+                    tr.insert(0, editorRef.current.state.schema.nodes.paragraph.create());
+                }
+                editorRef.current.view.dispatch(tr);
+            } catch (e) {
+                console.error('[EditorModule] removeEmptyContainers failed:', e);
+                scheduleEditorRebuild();
+            }
+        }
+
+        if (!opts.hideHeader) {
+            var syncUser = getCurrentUserSync();
+            var currentHeader = null;
+            if (syncUser) {
+                currentHeader = buildUserHeader(syncUser, opts.headerLabel || 'Replying as:');
+                if (currentHeader) host.appendChild(currentHeader);
+            }
+
+            fetchCurrentUserData().then(function (user) {
+                if (!user) return;
+                var newHeader = buildUserHeader(user, opts.headerLabel || 'Replying as:');
+                if (!newHeader) return;
+
+                if (currentHeader && currentHeader.parentNode) {
+                    currentHeader.parentNode.replaceChild(newHeader, currentHeader);
+                } else if (host.firstChild) {
+                    host.insertBefore(newHeader, host.firstChild);
+                } else {
+                    host.appendChild(newHeader);
+                }
+                currentHeader = newHeader;
+                attachProfileTip(currentHeader, user);
+            });
+        }
+
+        if (opts.metaSection) {
+            host.appendChild(opts.metaSection);
+        }
+
+        var toolbar = document.createElement('div');
+        toolbar.className = 'modern-editor-toolbar';
+        toolbar.setAttribute('role', 'toolbar');
+        toolbar.setAttribute('aria-label', 'Formatting');
+        host.appendChild(toolbar);
+
+        var editorEl = document.createElement('div');
+        editorEl.id = 'tiptap-editor-' + Math.random().toString(36).slice(2, 9);
+        editorEl.className = 'modern-wysiwyg';
+        host.appendChild(editorEl);
+
+        var previewArea = document.createElement('div');
+        previewArea.className = 'modern-preview';
+        previewArea.style.display = 'none';
+        previewArea.innerHTML = '<h3 class="modern-preview-title"><i class="fa-regular fa-eye"></i> Preview</h3><div class="preview-content"></div>';
+        host.appendChild(previewArea);
+        attachPreviewHandlers(previewArea);
+
+        var actions = document.createElement('div');
+        actions.className = 'modern-actions';
+        var cancelBtnHtml = opts.onCancel ? '<button type="button" class="modern-btn modern-btn-secondary modern-editor-cancel"><i class="fa-regular fa-xmark"></i> Cancel</button>' : '';
+        actions.innerHTML = cancelBtnHtml +
+            '<button type="button" class="modern-btn modern-btn-secondary modern-editor-preview-btn"><i class="fa-regular fa-eye"></i> Preview</button>' +
+            '<button type="button" class="modern-btn modern-btn-primary modern-editor-submit-btn" aria-keyshortcuts="Control+Enter"><i class="fa-regular fa-floppy-disk"></i> ' + escapeHtml(opts.submitLabel || 'Submit') + '</button>';
+        host.appendChild(actions);
+
+        var submitBtn = actions.querySelector('.modern-editor-submit-btn');
+        var previewBtn = actions.querySelector('.modern-editor-preview-btn');
+        var cancelBtn = actions.querySelector('.modern-editor-cancel');
+
+        var livePreviewTimer = null;
+
+        function addSep() {
+            var s = document.createElement('span');
+            s.className = 'toolbar-separator';
+            s.setAttribute('aria-hidden', 'true');
+            s.style.cssText = 'width:1px;height:1.5rem;background:var(--border-color);margin:0 var(--space-sm);display:inline-block;vertical-align:middle;';
+            toolbar.appendChild(s);
+        }
+
+        function mkBtn(icon, label, shortcut) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'modern-editor-btn';
+            b.innerHTML = '<i class="' + icon + '"></i>';
+            b.title = label;
+            b.setAttribute('aria-label', label);
+            if (shortcut) b.setAttribute('aria-keyshortcuts', shortcut);
+            toolbar.appendChild(b);
+            return b;
+        }
+
+        function exec(cmd) {
+            if (!editorRef.current) return;
+            try {
+                cmd();
+            } catch (err) {
+                console.error('[EditorModule] Editor command failed:', err);
+            }
+            editorRef.current.commands.focus();
+        }
+
+        var _backdrop = null;
+        var _mobileMode = window.matchMedia('(max-width: 680px)').matches;
+
+        function isMobile() { return window.matchMedia('(max-width: 680px)').matches; }
+
+        function ensureBackdrop() {
+            if (!_backdrop) {
+                _backdrop = document.createElement('div');
+                _backdrop.className = 'modern-dropdown-backdrop';
+                _backdrop.addEventListener('click', closeAllPopovers);
+                document.body.appendChild(_backdrop);
+            }
+            return _backdrop;
+        }
+
+        function positionMenu(btn, menu) {
+            menu.style.left = ''; menu.style.right = ''; menu.style.top = ''; menu.style.bottom = '';
+            menu.style.maxWidth = ''; menu.style.maxHeight = ''; menu.style.overflowY = '';
+            var br = btn.getBoundingClientRect();
+            var mr = menu.getBoundingClientRect();
+            var vw = window.innerWidth, vh = window.innerHeight, m = 8;
+            var sr = vw - br.left - m, sl = br.right - m;
+            if (mr.width <= sr) { menu.style.left = '0'; menu.style.right = 'auto'; }
+            else if (mr.width <= sl) { menu.style.left = 'auto'; menu.style.right = '0'; }
+            else { menu.style.left = '0'; menu.style.right = 'auto'; menu.style.maxWidth = Math.max(120, sr) + 'px'; }
+            var sb = vh - br.bottom - m, sa = br.top - m;
+            if (mr.height <= sb) { menu.style.top = '100%'; menu.style.bottom = 'auto'; }
+            else if (mr.height <= sa) { menu.style.top = 'auto'; menu.style.bottom = '100%'; }
+            else { menu.style.top = '100%'; menu.style.bottom = 'auto'; menu.style.maxHeight = Math.max(120, sb) + 'px'; menu.style.overflowY = 'auto'; }
+        }
+
+        function openMenu(btn, menu) {
+            if (isMobile()) {
+                menu.classList.add('is-open', 'is-sheet'); menu.style.display = 'block';
+                if (btn) btn.setAttribute('aria-expanded', 'true');
+                ensureBackdrop().classList.add('is-active');
+                document.body.classList.add('dropdown-sheet-open');
+                return;
+            }
+            menu.classList.remove('is-sheet'); menu.classList.add('is-open'); menu.style.display = 'block';
+            if (btn) btn.setAttribute('aria-expanded', 'true');
+            positionMenu(btn, menu);
+        }
+
+        function closeMenu(btn, menu) {
+            if (!menu) return;
+            menu.classList.remove('is-open', 'is-sheet');
+            menu.style.display = 'none';
+            menu.style.left = ''; menu.style.right = ''; menu.style.top = ''; menu.style.bottom = '';
+            menu.style.maxWidth = ''; menu.style.maxHeight = ''; menu.style.overflowY = '';
+            if (btn) btn.setAttribute('aria-expanded', 'false');
+            if (_backdrop) _backdrop.classList.remove('is-active');
+            document.body.classList.remove('dropdown-sheet-open');
+        }
+
+        function closeAllPopovers() {
+            document.querySelectorAll('.modern-dropdown-menu').forEach(function (m) {
+                m.classList.remove('is-open', 'is-sheet'); m.style.display = 'none';
+            });
+            document.querySelectorAll('.modern-editor-btn[aria-haspopup="menu"]').forEach(function (b) { b.setAttribute('aria-expanded', 'false'); });
+            if (emojiPanel) { emojiPanel.classList.remove('is-open', 'is-sheet'); emojiPanel.style.display = 'none'; }
+            if (_backdrop) _backdrop.classList.remove('is-active');
+            document.body.classList.remove('dropdown-sheet-open');
+        }
+
+        addGlobalListener(document, 'click', closeAllPopovers);
+        addGlobalListener(document, 'keydown', function (e) { if (e.key === 'Escape') closeAllPopovers(); });
+        addGlobalListener(window, 'resize', function () {
+            var nowMobile = isMobile();
+            if (nowMobile !== _mobileMode) { _mobileMode = nowMobile; closeAllPopovers(); }
+        });
+
+        function focusTrailingEmbedParagraph() {
+            if (!editorRef.current) return;
+            var doc = editorRef.current.state.doc;
+            if (doc.childCount < 2) return;
+            var last = doc.child(doc.childCount - 1);
+            var secondLast = doc.child(doc.childCount - 2);
+            if (last.type.name !== 'paragraph' || last.content.size !== 0) return;
+            var atomName = secondLast.type.name;
+            if (atomName !== 'liteYouTube' && atomName !== 'liteVimeo' && atomName !== 'imageUploadPlaceholder' && atomName !== 'forumVideo') return;
+            editorRef.current.chain().focus().setTextSelection(doc.content.size - 1).run();
+        }
+
+        function fetchEmbedMetadata(kind, videoid) {
+            if (!editorRef.current || !videoid) return;
+            var canonicalUrl = kind === 'liteYouTube'
+                ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(videoid)
+                : 'https://vimeo.com/' + encodeURIComponent(videoid);
+
+            fetchWithTimeout(OG_WORKER_URL + encodeURIComponent(canonicalUrl), {}, OG_FETCH_TIMEOUT)
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (data) {
+                    if (!data || data.error || !data.title) return;
+                    if (!editorRef.current) return;
+                    var positions = [];
+                    editorRef.current.state.doc.descendants(function (node, pos) {
+                        if (node.type.name === kind && node.attrs.videoid === videoid && !node.attrs.title) {
+                            positions.push(pos);
+                        }
+                        return true;
+                    });
+                    if (positions.length === 0) return;
+                    var tr = editorRef.current.state.tr;
+                    for (var i = 0; i < positions.length; i++) {
+                        var pos = positions[i];
+                        var node = tr.doc.nodeAt(pos);
+                        if (!node) continue;
+                        tr.setNodeMarkup(pos, undefined, Object.assign({}, node.attrs, {
+                            title: data.title || '',
+                            author: data.author || '',
+                        }));
+                    }
+                    editorRef.current.view.dispatch(tr);
+                })
+                .catch(function () {});
+        }
+
+        function insertLiteEmbed(kind, videoid, embedOpts) {
+            if (!editorRef.current) return;
+            embedOpts = embedOpts || {};
+            var attrs = { videoid: videoid };
+            if (embedOpts.start != null) attrs.start = String(embedOpts.start);
+            if (embedOpts.end != null) attrs.end = String(embedOpts.end);
+            editorRef.current.chain().focus().insertContent({ type: kind, attrs: attrs }).run();
+            focusTrailingEmbedParagraph();
+            fetchEmbedMetadata(kind, videoid);
+        }
+
+        function insertForumVideo(src) {
+            if (!editorRef.current || !isVideoUrl(src)) return;
+            editorRef.current.chain().focus().insertContent({ type: 'forumVideo', attrs: { src: src } }).run();
+            focusTrailingEmbedParagraph();
+        }
+
+        function updateLivePreview() {
+            if (!editorRef.current || editorContentIsEmpty(editorRef.current.getHTML())) return;
+
+            var hasPlaceholder = false;
+            editorRef.current.state.doc.content.content.some(function (child) {
+                if (child.type.name === 'imageUploadPlaceholder') {
+                    hasPlaceholder = true;
+                    return true;
+                }
+                return false;
+            });
+            if (hasPlaceholder) return;
+
+            if (!previewArea || previewArea.style.display === 'none') return;
+
+            var previewHtml = transformPreviewHtml(editorRef.current.getHTML());
+            var previewContent = previewArea.querySelector('.preview-content');
+            if (previewContent) {
+                previewContent.innerHTML = previewHtml;
+                if (window.twemoji) {
+                    window.twemoji.parse(previewContent, { base: TWEMOJI_BASE, ext: '.svg' });
+                }
+            }
+            initPreviewQuotesAndSpoilers(previewArea);
+        }
+
+        function scheduleLivePreviewRefresh() {
+            if (!previewArea || previewArea.style.display === 'none') return;
+            if (livePreviewTimer) clearTimeout(livePreviewTimer);
+            livePreviewTimer = setTimeout(function () {
+                livePreviewTimer = null;
+                updateLivePreview();
+            }, CONFIG.LIVE_PREVIEW_DEBOUNCE_MS);
+        }
+
+        var undoBtn = mkBtn('fa-regular fa-undo', 'Undo', 'Control+Z');
+        var redoBtn = mkBtn('fa-regular fa-redo', 'Redo', 'Control+Shift+Z');
+        undoBtn.disabled = true; redoBtn.disabled = true;
+        addSep();
+
+        var boldBtn      = mkBtn('fa-regular fa-bold', 'Bold', 'Control+B');
+        var italicBtn    = mkBtn('fa-regular fa-italic', 'Italic', 'Control+I');
+        var underlineBtn = mkBtn('fa-regular fa-underline', 'Underline', 'Control+U');
+        var strikeBtn    = mkBtn('fa-regular fa-strikethrough', 'Strikethrough');
+
+        var colorDrop = document.createElement('div');
+        colorDrop.className = 'modern-dropdown';
+        colorDrop.style.cssText = 'position:relative;display:inline-block';
+        var colorBtn = document.createElement('button');
+        colorBtn.type = 'button'; colorBtn.className = 'modern-editor-btn';
+        colorBtn.innerHTML = '<i class="fa-regular fa-palette"></i>';
+        colorBtn.title = 'Text color'; colorBtn.setAttribute('aria-label', 'Text color');
+        colorBtn.setAttribute('aria-haspopup', 'menu'); colorBtn.setAttribute('aria-expanded', 'false');
+        var colorMenu = document.createElement('div');
+        colorMenu.className = 'modern-dropdown-menu'; colorMenu.setAttribute('role', 'menu');
+        colorMenu.style.cssText = 'position:absolute;top:100%;left:0;background:var(--surface-color);border:1px solid var(--border-color);border-radius:var(--radius-sm);z-index:1000;min-width:180px;display:none;';
+        colorMenu.innerHTML =
+            '<button class="modern-dropdown-item" role="menuitem" data-color="primary"><span class="color-swatch color-swatch--primary"></span> Primary</button>' +
+            '<button class="modern-dropdown-item" role="menuitem" data-color="info"><span class="color-swatch color-swatch--info"></span> Info</button>' +
+            '<button class="modern-dropdown-item" role="menuitem" data-color="accent"><span class="color-swatch color-swatch--accent"></span> Accent</button>' +
+            '<button class="modern-dropdown-item" role="menuitem" data-color="warning"><span class="color-swatch color-swatch--warning"></span> Warning</button>' +
+            '<button class="modern-dropdown-item" role="menuitem" data-color="danger"><span class="color-swatch color-swatch--danger"></span> Danger</button>' +
+            '<button class="modern-dropdown-item" role="menuitem" data-color="muted"><span class="color-swatch color-swatch--muted"></span> Muted</button>' +
+            '<button class="modern-dropdown-item" role="menuitem" data-color="remove"><i class="fa-regular fa-eraser" aria-hidden="true"></i> Remove color</button>';
+        colorDrop.appendChild(colorBtn); colorDrop.appendChild(colorMenu);
+        toolbar.appendChild(colorDrop);
+        colorBtn.onclick = function (e) {
+            e.stopPropagation();
+            var wasOpen = colorMenu.classList.contains('is-open');
+            closeAllPopovers();
+            if (!wasOpen) openMenu(colorBtn, colorMenu);
+        };
+        colorMenu.addEventListener('click', function (e) { e.stopPropagation(); });
+        colorMenu.querySelectorAll('[data-color]').forEach(function (b) {
+            b.onclick = function () {
+                if (!editorRef.current) return;
+                var v = b.getAttribute('data-color');
+                if (v === 'remove') editorRef.current.chain().focus().unsetMark('semanticColor').run();
+                else editorRef.current.chain().focus().setMark('semanticColor', { variant: v }).run();
+                closeMenu(colorBtn, colorMenu);
+            };
+        });
+
+        var clearFormatBtn = mkBtn('fa-regular fa-remove-format', 'Clear formatting');
+        addSep();
+
+        var headDrop = document.createElement('div');
+        headDrop.className = 'modern-dropdown'; headDrop.style.cssText = 'position:relative;display:inline-block';
+        var headBtn = document.createElement('button');
+        headBtn.type = 'button'; headBtn.className = 'modern-editor-btn';
+        headBtn.innerHTML = '<i class="fa-regular fa-heading"></i>';
+        headBtn.title = 'Heading'; headBtn.setAttribute('aria-label', 'Heading');
+        headBtn.setAttribute('aria-haspopup', 'menu'); headBtn.setAttribute('aria-expanded', 'false');
+        var headMenu = document.createElement('div');
+        headMenu.className = 'modern-dropdown-menu'; headMenu.setAttribute('role', 'menu');
+        headMenu.style.cssText = 'position:absolute;top:100%;left:0;background:var(--surface-color);border:1px solid var(--border-color);border-radius:var(--radius-sm);z-index:1000;min-width:160px;display:none;';
+        headMenu.innerHTML =
+            '<button class="modern-dropdown-item" role="menuitem" data-level="1">Heading 1</button>' +
+            '<button class="modern-dropdown-item" role="menuitem" data-level="2">Heading 2</button>' +
+            '<button class="modern-dropdown-item" role="menuitem" data-level="3">Heading 3</button>';
+        headDrop.appendChild(headBtn); headDrop.appendChild(headMenu);
+        toolbar.appendChild(headDrop);
+        headBtn.onclick = function (e) {
+            e.stopPropagation();
+            var wasOpen = headMenu.classList.contains('is-open');
+            closeAllPopovers();
+            if (!wasOpen) openMenu(headBtn, headMenu);
+        };
+        headMenu.addEventListener('click', function (e) { e.stopPropagation(); });
+        var headingButtons = { h1: headMenu.querySelector('[data-level="1"]'), h2: headMenu.querySelector('[data-level="2"]'), h3: headMenu.querySelector('[data-level="3"]') };
+
+        var listDrop = document.createElement('div');
+        listDrop.className = 'modern-dropdown'; listDrop.style.cssText = 'position:relative;display:inline-block';
+        var listBtn = document.createElement('button');
+        listBtn.type = 'button'; listBtn.className = 'modern-editor-btn';
+        listBtn.innerHTML = '<i class="fa-regular fa-list"></i>';
+        listBtn.title = 'Insert list'; listBtn.setAttribute('aria-label', 'Insert list');
+        listBtn.setAttribute('aria-haspopup', 'menu'); listBtn.setAttribute('aria-expanded', 'false');
+        var listMenu = document.createElement('div');
+        listMenu.className = 'modern-dropdown-menu'; listMenu.setAttribute('role', 'menu');
+        listMenu.style.cssText = 'position:absolute;top:100%;left:0;background:var(--surface-color);border:1px solid var(--border-color);border-radius:var(--radius-sm);z-index:1000;min-width:160px;display:none;';
+        listMenu.innerHTML =
+            '<button class="modern-dropdown-item" role="menuitem" id="bullet-list-option"><i class="fa-regular fa-list"></i> Bullet list</button>' +
+            '<button class="modern-dropdown-item" role="menuitem" id="ordered-list-option"><i class="fa-regular fa-list-ol"></i> Ordered list</button>';
+        listDrop.appendChild(listBtn); listDrop.appendChild(listMenu);
+        toolbar.appendChild(listDrop);
+        listBtn.onclick = function (e) {
+            e.stopPropagation();
+            var wasOpen = listMenu.classList.contains('is-open');
+            closeAllPopovers();
+            if (!wasOpen) openMenu(listBtn, listMenu);
+        };
+        listMenu.addEventListener('click', function (e) { e.stopPropagation(); });
+
+        var blockquoteBtn = mkBtn('fa-regular fa-quote-left', 'Blockquote');
+
+        var codeDrop = document.createElement('div');
+        codeDrop.className = 'modern-dropdown'; codeDrop.style.cssText = 'position:relative;display:inline-block';
+        var codeBtn = document.createElement('button');
+        codeBtn.type = 'button'; codeBtn.className = 'modern-editor-btn';
+        codeBtn.innerHTML = '<i class="fa-regular fa-code"></i>';
+        codeBtn.title = 'Code'; codeBtn.setAttribute('aria-label', 'Code');
+        codeBtn.setAttribute('aria-haspopup', 'menu'); codeBtn.setAttribute('aria-expanded', 'false');
+        var codeMenu = document.createElement('div');
+        codeMenu.className = 'modern-dropdown-menu'; codeMenu.setAttribute('role', 'menu');
+        codeMenu.style.cssText = 'position:absolute;top:100%;left:0;background:var(--surface-color);border:1px solid var(--border-color);border-radius:var(--radius-sm);z-index:1000;min-width:180px;display:none;';
+        codeMenu.innerHTML =
+            '<button class="modern-dropdown-item" role="menuitem" id="inline-code-option"><i class="fa-regular fa-code" aria-hidden="true"></i> Inline code</button>' +
+            '<button class="modern-dropdown-item" role="menuitem" id="block-code-option"><i class="fa-regular fa-file-code" aria-hidden="true"></i> Code block</button>';
+        codeDrop.appendChild(codeBtn); codeDrop.appendChild(codeMenu);
+        toolbar.appendChild(codeDrop);
+        codeBtn.onclick = function (e) {
+            e.stopPropagation();
+            var wasOpen = codeMenu.classList.contains('is-open');
+            closeAllPopovers();
+            if (!wasOpen) openMenu(codeBtn, codeMenu);
+        };
+        codeMenu.addEventListener('click', function (e) { e.stopPropagation(); });
+
+        codeMenu.querySelector('#inline-code-option').onclick = function () {
+            if (!editorRef.current) return;
+            exec(function () { editorRef.current.chain().focus().toggleCode().run(); });
+            closeMenu(codeBtn, codeMenu);
+        };
+        codeMenu.querySelector('#block-code-option').onclick = function () {
+            if (!editorRef.current) return;
+            closeMenu(codeBtn, codeMenu);
+            if (editorRef.current.isActive('codeBlock')) {
+                var lang = editorRef.current.getAttributes('codeBlock').language || '';
+                showCodeLangModal(lang, function (l) {
+                    editorRef.current.chain().focus().updateAttributes('codeBlock', { language: l || null }).run();
+                }, editorRef.current);
+                return;
+            }
+            showCodeLangModal('', function (l) {
+                var chain = editorRef.current.chain().focus();
+                if (l) chain.setCodeBlock({ language: l }).run();
+                else chain.setCodeBlock().run();
+            }, editorRef.current);
+        };
+
+        addSep();
+        var linkBtn = mkBtn('fa-regular fa-link', 'Insert link', 'Control+K');
+        var imageBtn = mkBtn('fa-regular fa-image', 'Insert image or video');
+        addSep();
+        var spoilerBtn = mkBtn('fa-regular fa-square-caret-down', 'Spoiler', 'Control+Shift+S');
+        var nsfwBtn = mkBtn('fa-regular fa-eye-slash', 'NSFW (hidden content)', 'Control+Shift+N');
+
+        var emojiBtn = mkBtn('fa-regular fa-face-smile', 'Insert emoji');
+        var emojiPanel = document.createElement('div');
+        emojiPanel.className = 'modern-emoji-picker';
+        emojiPanel.setAttribute('role', 'dialog');
+        emojiPanel.setAttribute('aria-label', 'Emoji picker');
+        emojiPanel.style.cssText = 'position:absolute;bottom:100%;left:0;background:var(--surface-color);border:1px solid var(--border-color);border-radius:var(--radius);padding:var(--space-sm);z-index:1000;display:none;grid-template-columns:repeat(8,1fr);gap:var(--space-xs);width:min(340px, calc(100vw - 2rem));max-height:280px;overflow-y:auto;';
+        toolbar.style.position = 'relative';
+        toolbar.appendChild(emojiPanel);
+
+        function renderEmojiPicker() {
+            emojiPanel.innerHTML = '';
+            var recents = loadEmojiRecents();
+            var allGroups = recents.length ? [{ name: 'Recently used', emojis: recents }].concat(EMOJI_GROUPS) : EMOJI_GROUPS;
+            allGroups.forEach(function (group, gi) {
+                if (gi > 0) {
+                    var sep = document.createElement('div');
+                    sep.className = 'emoji-group-separator';
+                    emojiPanel.appendChild(sep);
+                }
+                var lbl = document.createElement('div');
+                lbl.className = 'emoji-group-label';
+                lbl.textContent = group.name;
+                emojiPanel.appendChild(lbl);
+                group.emojis.forEach(function (emoji) {
+                    var item = document.createElement('button');
+                    item.type = 'button'; item.className = 'modern-emoji-item';
+                    item.setAttribute('data-emoji', emoji);
+                    item.setAttribute('aria-label', emoji); item.title = emoji;
+                    var img = document.createElement('img');
+                    img.src = TWEMOJI_BASE + emojiToCodePoint(emoji) + '.svg';
+                    img.alt = emoji;
+                    img.style.width = '1.5rem'; img.style.height = '1.5rem';
+                    img.onerror = function () { item.innerHTML = ''; item.textContent = emoji; item.style.fontSize = '1.5rem'; };
+                    item.appendChild(img);
+                    item.onclick = function (e) {
+                        e.stopPropagation();
+                        if (editorRef.current) {
+                            editorRef.current.chain().focus().insertContent({
+                                type: 'emoji',
+                                attrs: { src: TWEMOJI_BASE + emojiToCodePoint(emoji) + '.svg', alt: emoji, loading: 'lazy', decoding: 'async', width: 24, height: 24 }
+                            }).run();
+                            pushEmojiRecent(emoji);
+                        }
+                        closeAllPopovers();
+                    };
+                    emojiPanel.appendChild(item);
+                });
+            });
+        }
+
+        emojiBtn.onclick = function (e) {
+            e.stopPropagation();
+            var wasOpen = emojiPanel.classList.contains('is-open');
+            closeAllPopovers();
+            if (wasOpen) return;
+            renderEmojiPicker();
+            if (isMobile()) {
+                emojiPanel.classList.add('is-open', 'is-sheet');
+                emojiPanel.style.display = 'grid';
+                ensureBackdrop().classList.add('is-active');
+                document.body.classList.add('dropdown-sheet-open');
+            } else {
+                emojiPanel.classList.add('is-open');
+                emojiPanel.style.display = 'grid';
+            }
+        };
+        emojiPanel.addEventListener('click', function (e) { e.stopPropagation(); });
+
+        var _uploadRegistryLocal = new Map();
+        function uploadImageToWorker(file) {
+            if (!file || !editorRef.current) return;
+            var id = 'up-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9);
+            _uploadRegistryLocal.set(id, { file: file });
+            editorRef.current.chain().focus().insertContent({
+                type: 'imageUploadPlaceholder',
+                attrs: { uploadId: id, filename: file.name || 'image', filesize: file.size || 0, progress: 0, status: 'uploading' }
+            }).run();
+        }
+
+        imageBtn.onclick = function () {
+            if (!editorRef.current) return;
+            editorRef.current.chain().focus().insertContent({ type: 'imageUploadPlaceholder', attrs: { status: 'idle' } }).run();
+        };
+
+        linkBtn.onclick = function () {
+            if (!editorRef.current) return;
+            if (editorRef.current.isActive('link')) {
+                var h = editorRef.current.getAttributes('link').href || '';
+                showLinkModal(h, function (url) {
+                    if (url) editorRef.current.chain().focus().extendMarkRange('link').setLink({ href: url }).run();
+                }, editorRef.current);
+                return;
+            }
+            var from = editorRef.current.state.selection.from;
+            var to = editorRef.current.state.selection.to;
+            var selText = editorRef.current.state.doc.textBetween(from, to, '');
+            showLinkModal(null, function (url, custom) {
+                if (selText) {
+                    editorRef.current.chain().focus().setLink({ href: url }).run();
+                } else {
+                    var display = custom || url;
+                    editorRef.current.chain().focus().insertContent(display).run();
+                    var p = editorRef.current.state.selection.from;
+                    var tl = display.length;
+                    editorRef.current.chain().focus()
+                        .setTextSelection({ from: p - tl, to: p })
+                        .setLink({ href: url })
+                        .setTextSelection(p).run();
+                }
+            }, editorRef.current);
+        };
+
+        spoilerBtn.onclick = function () {
+            if (!editorRef.current) return;
+            if (editorRef.current.isActive('spoiler')) {
+                var t = editorRef.current.getAttributes('spoiler').title || '';
+                showSpoilerTitleModal(t, function (title) {
+                    editorRef.current.chain().focus().updateAttributes('spoiler', { title: title || null }).run();
+                }, editorRef.current);
+                return;
+            }
+            showSpoilerTitleModal('', function (title) {
+                var chain = editorRef.current.chain().focus();
+                if (title) chain.wrapIn('spoiler', { title: title }).run();
+                else chain.wrapIn('spoiler').run();
+            }, editorRef.current);
+        };
+
+        nsfwBtn.onclick = function () { exec(function () { editorRef.current.chain().focus().toggleNSFW().run(); }); };
+
+        undoBtn.onclick = function () { exec(function () { editorRef.current.chain().focus().undo().run(); }); };
+        redoBtn.onclick = function () { exec(function () { editorRef.current.chain().focus().redo().run(); }); };
+        clearFormatBtn.onclick = function () { exec(function () { editorRef.current.chain().focus().unsetAllMarks().clearNodes().run(); }); };
+        boldBtn.onclick      = function () { exec(function () { editorRef.current.chain().focus().toggleBold().run(); }); };
+        italicBtn.onclick    = function () { exec(function () { editorRef.current.chain().focus().toggleItalic().run(); }); };
+        underlineBtn.onclick = function () { exec(function () { editorRef.current.chain().focus().toggleUnderline().run(); }); };
+        strikeBtn.onclick    = function () { exec(function () { editorRef.current.chain().focus().toggleStrike().run(); }); };
+        headingButtons.h1.onclick = function () { exec(function () { editorRef.current.chain().focus().toggleHeading({ level: 1 }).run(); }); closeMenu(headBtn, headMenu); };
+        headingButtons.h2.onclick = function () { exec(function () { editorRef.current.chain().focus().toggleHeading({ level: 2 }).run(); }); closeMenu(headBtn, headMenu); };
+        headingButtons.h3.onclick = function () { exec(function () { editorRef.current.chain().focus().toggleHeading({ level: 3 }).run(); }); closeMenu(headBtn, headMenu); };
+        listMenu.querySelector('#bullet-list-option').onclick = function () { exec(function () { editorRef.current.chain().focus().toggleBulletList().run(); }); closeMenu(listBtn, listMenu); };
+        listMenu.querySelector('#ordered-list-option').onclick = function () { exec(function () { editorRef.current.chain().focus().toggleOrderedList().run(); }); closeMenu(listBtn, listMenu); };
+        blockquoteBtn.onclick = function () { exec(function () { editorRef.current.chain().focus().toggleBlockquote().run(); }); };
+
+        const CustomBlockquote = Blockquote.extend({
+            addAttributes() {
+                return {
+                    author: {
+                        default: null,
+                        parseHTML: el => el.getAttribute('data-author') || null,
+                        renderHTML: a => a.author ? { 'data-author': a.author } : {},
+                    },
+                    timestamp: {
+                        default: null,
+                        parseHTML: el => el.getAttribute('data-timestamp') || null,
+                        renderHTML: a => a.timestamp ? { 'data-timestamp': a.timestamp } : {},
+                    },
+                    url: {
+                        default: null,
+                        parseHTML: el => el.getAttribute('data-url') || null,
+                        renderHTML: a => a.url ? { 'data-url': a.url } : {},
+                    },
+                };
+            },
+        });
+
+        const ImageUploadPlaceholder = Node.create({
+            name: 'imageUploadPlaceholder',
+            group: 'block', atom: true, draggable: false, selectable: true,
+            addAttributes() {
+                return {
+                    uploadId:     { default: null },
+                    filename:     { default: '' },
+                    filesize:     { default: 0 },
+                    progress:     { default: 0 },
+                    status:       { default: 'idle' },
+                    errorMessage: { default: '' },
+                };
+            },
+            parseHTML() { return []; },
+            renderHTML({ node }) {
+                return ['span', { class: 'ff-upload-placeholder-marker', 'data-upload-id': node.attrs.uploadId || '' }];
+            },
+            addNodeView() {
+                return ({ node, editor, getPos }) => {
+                    const dom = document.createElement('div');
+                    dom.className = 'ff-upload-placeholder';
+                    dom.setAttribute('contenteditable', 'false');
+
+                    const dropzone = document.createElement('div');
+                    dropzone.className = 'ff-upload-dropzone';
+                    dropzone.innerHTML =
+                        '<div class="ff-upload-dropzone-icon"><i class="fa-regular fa-cloud-arrow-up" aria-hidden="true"></i></div>' +
+                        '<div class="ff-upload-dropzone-text">' +
+                            '<div class="ff-upload-dropzone-primary"><em>Click to upload</em> or drag and drop</div>' +
+                            '<div class="ff-upload-dropzone-secondary">or <button type="button" class="ff-upload-by-url">insert by URL</button></div>' +
+                            '<div class="ff-upload-dropzone-hint">Max 32 MB per image. Videos: insert a direct .mp4 / .webm link.</div>' +
+                        '</div>' +
+                        '<button type="button" class="ff-upload-btn is-danger ff-upload-dismiss-btn" aria-label="Remove"><i class="fa-regular fa-xmark" aria-hidden="true"></i></button>';
+
+                    const progress = document.createElement('div');
+                    progress.className = 'ff-upload-progress';
+                    progress.innerHTML =
+                        '<div class="ff-upload-progress-track"><div class="ff-upload-progress-fill"></div></div>' +
+                        '<div class="ff-upload-icon"><i class="fa-regular fa-cloud-arrow-up" aria-hidden="true"></i></div>' +
+                        '<div class="ff-upload-info"><div class="ff-upload-filename"></div><div class="ff-upload-meta"></div></div>' +
+                        '<div class="ff-upload-actions">' +
+                            '<span class="ff-upload-percent">0%</span>' +
+                            '<button type="button" class="ff-upload-btn ff-upload-retry-btn" hidden aria-label="Retry upload"><i class="fa-regular fa-arrow-rotate-right" aria-hidden="true"></i></button>' +
+                            '<button type="button" class="ff-upload-btn is-danger ff-upload-cancel-btn" aria-label="Cancel upload"><i class="fa-regular fa-xmark" aria-hidden="true"></i></button>' +
+                        '</div>';
+
+                    dom.appendChild(dropzone); dom.appendChild(progress);
+
+                    const dismissBtn = dropzone.querySelector('.ff-upload-dismiss-btn');
+                    const urlBtn = dropzone.querySelector('.ff-upload-by-url');
+                    const filenameEl = progress.querySelector('.ff-upload-filename');
+                    const metaEl = progress.querySelector('.ff-upload-meta');
+                    const percentEl = progress.querySelector('.ff-upload-percent');
+                    const fillEl = progress.querySelector('.ff-upload-progress-fill');
+                    const retryBtn = progress.querySelector('.ff-upload-retry-btn');
+                    const cancelBtn = progress.querySelector('.ff-upload-cancel-btn');
+                    const cancelIcon = cancelBtn.querySelector('i');
+
+                    let currentXhr = null;
+
+                    function findSelf() {
+                        const pos = getPos();
+                        if (typeof pos !== 'number') return null;
+                        const n = editor.state.doc.nodeAt(pos);
+                        if (!n || n.type.name !== 'imageUploadPlaceholder') return null;
+                        return { pos, node: n };
+                    }
+                    function patch(p) {
+                        const s = findSelf(); if (!s) return;
+                        editor.view.dispatch(editor.state.tr.setNodeMarkup(s.pos, undefined, Object.assign({}, s.node.attrs, p)));
+                    }
+                    function deleteSelf() {
+                        const s = findSelf(); if (!s) return;
+                        if (s.node.attrs.uploadId) _uploadRegistryLocal.delete(s.node.attrs.uploadId);
+                        editor.view.dispatch(editor.state.tr.delete(s.pos, s.pos + s.node.nodeSize));
+                    }
+                    function replaceWithImage(attrs) {
+                        const s = findSelf(); if (!s) return;
+                        if (s.node.attrs.uploadId) _uploadRegistryLocal.delete(s.node.attrs.uploadId);
+                        const img = editor.schema.nodes.image.create(attrs);
+                        const p = editor.schema.nodes.paragraph.create(null, img);
+                        const tr = editor.state.tr.replaceWith(s.pos, s.pos + s.node.nodeSize, p);
+                        let np = s.pos;
+                        while (np > 0) {
+                            const prev = tr.doc.resolve(np).nodeBefore;
+                            if (prev && prev.type.name === 'paragraph' && prev.content.size === 0) { tr.delete(np - prev.nodeSize, np); np -= prev.nodeSize; }
+                            else break;
+                        }
+                        tr.setSelection(TextSelection.create(tr.doc, np + 2));
+                        editor.view.dispatch(tr); editor.view.focus();
+                    }
+
+                    function replaceWithVideo(src) {
+                        const s = findSelf(); if (!s) return;
+                        if (s.node.attrs.uploadId) _uploadRegistryLocal.delete(s.node.attrs.uploadId);
+                        const vid = editor.schema.nodes.forumVideo.create({ src: src });
+                        const tr = editor.state.tr.replaceWith(s.pos, s.pos + s.node.nodeSize, vid);
+                        const after = s.pos + vid.nodeSize;
+                        if (!tr.doc.resolve(after).nodeAfter) tr.insert(after, editor.schema.nodes.paragraph.create());
+                        tr.setSelection(TextSelection.near(tr.doc.resolve(after), 1));
+                        editor.view.dispatch(tr); editor.view.focus();
+                    }
+
+                    function render(n) {
+                        const idle = n.attrs.status === 'idle';
+                        dropzone.style.display = idle ? '' : 'none';
+                        progress.style.display = idle ? 'none' : '';
+                        dom.classList.toggle('is-idle', idle);
+                        if (idle) return;
+                        const failed = n.attrs.status === 'failed';
+                        dom.classList.toggle('is-failed', failed);
+                        filenameEl.textContent = n.attrs.filename || 'image';
+                        metaEl.textContent = failed ? (n.attrs.errorMessage || 'Upload failed') : (formatBytes(n.attrs.filesize) + ' · Uploading…');
+                        percentEl.textContent = failed ? '!' : n.attrs.progress + '%';
+                        fillEl.style.width = (failed ? 100 : n.attrs.progress) + '%';
+                        retryBtn.hidden = !failed || !n.attrs.uploadId;
+                        cancelIcon.className = failed ? 'fa-regular fa-trash-can' : 'fa-regular fa-xmark';
+                        cancelBtn.title = failed ? 'Remove' : 'Cancel upload';
+                        cancelBtn.setAttribute('aria-label', failed ? 'Remove' : 'Cancel upload');
+                    }
+
+                    function startUpload() {
+                        if (currentXhr) { try { currentXhr.abort(); } catch (e) {} currentXhr = null; }
+                        const s = findSelf(); if (!s) return;
+                        const uid = s.node.attrs.uploadId; if (!uid) return;
+                        const entry = _uploadRegistryLocal.get(uid);
+                        if (!entry || !entry.file) { patch({ status: 'failed', errorMessage: 'File no longer available' }); return; }
+
+                        // measure the local file while it uploads (used if the server reports no size)
+                        const localDims = readLocalImageSize(entry.file);
+                        const xhr = new XMLHttpRequest();
+                        currentXhr = xhr;
+                        xhr.open('POST', UPLOAD_WORKER_URL);
+                        xhr.upload.addEventListener('progress', function (e) {
+                            if (!e.lengthComputable) return;
+                            patch({ progress: Math.round(e.loaded / e.total * 100) });
+                        });
+                        xhr.addEventListener('load', function () {
+                            currentXhr = null;
+                            if (xhr.status < 200 || xhr.status >= 300) { patch({ status: 'failed', errorMessage: 'Server error (' + xhr.status + ')' }); return; }
+                            let d;
+                            try { d = JSON.parse(xhr.responseText); } catch (e) { patch({ status: 'failed', errorMessage: 'Invalid response' }); return; }
+                            if (!d.url) { patch({ status: 'failed', errorMessage: 'No URL in response' }); return; }
+                            const serverW = d.width ? parseInt(d.width, 10) : null;
+                            const serverH = d.height ? parseInt(d.height, 10) : null;
+                            Promise.resolve(localDims).then(function (local) {
+                                const haveServer = serverW > 0 && serverH > 0;
+                                replaceWithImage({
+                                    src: d.url, alt: entry.file.name || 'Uploaded image',
+                                    loading: 'lazy', decoding: 'async',
+                                    width: haveServer ? serverW : (local ? local.width : null),
+                                    height: haveServer ? serverH : (local ? local.height : null)
+                                });
+                            });
+                            showToast('Image uploaded', 'success');
+                        });
+                        xhr.addEventListener('error', function () { currentXhr = null; patch({ status: 'failed', errorMessage: 'Network error' }); });
+                        const fd = new FormData(); fd.append('image', entry.file); xhr.send(fd);
+                    }
+
+                    function handleFile(file) {
+                        if (file.size > MAX_UPLOAD_BYTES) {
+                            patch({ status: 'failed', filename: file.name || 'image', filesize: file.size || 0, progress: 0, errorMessage: 'File exceeds 32 MB limit' });
+                            return;
+                        }
+                        const uid = 'up-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9);
+                        _uploadRegistryLocal.set(uid, { file: file });
+                        patch({ uploadId: uid, filename: file.name || 'image', filesize: file.size || 0, progress: 0, status: 'uploading', errorMessage: '' });
+                        startUpload();
+                    }
+
+                    function openPicker() {
+                        const input = document.createElement('input');
+                        input.type = 'file'; input.accept = 'image/*';
+                        input.onchange = function () { if (input.files && input.files[0]) handleFile(input.files[0]); };
+                        input.click();
+                    }
+
+                    dropzone.addEventListener('click', function (e) {
+                        if (e.target.closest('.ff-upload-by-url')) return;
+                        if (e.target.closest('.ff-upload-dismiss-btn')) return;
+                        e.preventDefault(); e.stopPropagation(); openPicker();
+                    });
+                    urlBtn.addEventListener('click', function (e) {
+                        e.preventDefault(); e.stopPropagation();
+                        showInputModal('Insert image or video URL', 'https://example.com/image.jpg or video.mp4', 'fa-image', function (url) {
+                            if (isVideoUrl(url)) { replaceWithVideo(url); return; }
+                            const img = new Image();
+                            img.onload = function () { replaceWithImage({ src: url, alt: 'image', loading: 'lazy', decoding: 'async', width: this.naturalWidth, height: this.naturalHeight }); };
+                            img.onerror = function () { replaceWithImage({ src: url, alt: 'image', loading: 'lazy', decoding: 'async' }); };
+                            img.src = url;
+                        }, editorRef.current);
+                    });
+                    dismissBtn.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); deleteSelf(); });
+                    dropzone.addEventListener('dragover', function (e) { e.preventDefault(); e.stopPropagation(); dropzone.classList.add('is-dragover'); });
+                    dropzone.addEventListener('dragleave', function (e) { e.preventDefault(); e.stopPropagation(); dropzone.classList.remove('is-dragover'); });
+                    dropzone.addEventListener('drop', function (e) {
+                        e.preventDefault(); e.stopPropagation(); dropzone.classList.remove('is-dragover');
+                        const files = e.dataTransfer && e.dataTransfer.files;
+                        if (!files || !files.length) return;
+                        const f = files[0];
+                        if (!f.type || f.type.indexOf('image/') !== 0) return;
+                        handleFile(f);
+                    });
+                    cancelBtn.addEventListener('click', function (e) {
+                        e.preventDefault(); e.stopPropagation();
+                        if (currentXhr) { try { currentXhr.abort(); } catch (err) {} currentXhr = null; }
+                        deleteSelf();
+                    });
+                    retryBtn.addEventListener('click', function (e) {
+                        e.preventDefault(); e.stopPropagation();
+                        if (currentXhr) { try { currentXhr.abort(); } catch (err) {} currentXhr = null; }
+                        patch({ status: 'uploading', progress: 0, errorMessage: '' }); startUpload();
+                    });
+
+                    render(node);
+                    if (node.attrs.status === 'uploading') startUpload();
+
+                    return {
+                        dom,
+                        update(u) { if (u.type.name !== 'imageUploadPlaceholder') return false; render(u); return true; },
+                        destroy() {
+                            if (currentXhr) { try { currentXhr.abort(); } catch (e) {} currentXhr = null; }
+                            const s = findSelf();
+                            if (s && s.node.attrs.uploadId) _uploadRegistryLocal.delete(s.node.attrs.uploadId);
+                        },
+                        stopEvent(e) {
+                            const t = e.target;
+                            if (!t || !t.closest) return false;
+                            return !!t.closest('.ff-upload-dropzone, .ff-upload-progress, .ff-upload-btn, .ff-upload-by-url');
+                        },
+                        ignoreMutation() { return true; }
+                    };
+                };
+            }
+        });
+
+        const Emoji = Node.create({
+            name: 'emoji', inline: true, group: 'inline', atom: true, selectable: false,
+            addAttributes() { return { src: { default: null }, alt: { default: '' }, loading: { default: 'lazy' }, decoding: { default: 'async' }, width: { default: 24 }, height: { default: 24 } }; },
+            parseHTML() { return [{ tag: 'img[src*="twemoji"]' }]; },
+            renderHTML({ node, HTMLAttributes }) {
+                return ['img', Object.assign({}, HTMLAttributes, {
+                    src: node.attrs.src, alt: node.attrs.alt,
+                    loading: node.attrs.loading, decoding: node.attrs.decoding,
+                    width: node.attrs.width, height: node.attrs.height,
+                    class: 'twemoji'
+                })];
+            }
+        });
+
+        const CustomImage = BaseImage.extend({
+            inline: true, group: 'inline', draggable: false, selectable: true,
+            addAttributes() {
+                return Object.assign({}, this.parent && this.parent(), {
+                    src: { default: null },
+                    alt: { default: 'image' },
+                    width: { default: null }, height: { default: null },
+                    loading: { default: 'lazy' }, decoding: { default: 'async' },
+                    nsfw: {
+                        default: false,
+                        parseHTML: el => el.getAttribute('data-nsfw') === 'true',
+                        renderHTML: a => a.nsfw ? { 'data-nsfw': 'true' } : {}
+                    },
+                    size: {
+                        default: null,
+                        parseHTML: el => el.getAttribute('data-size') || null,
+                        renderHTML: a => a.size ? { 'data-size': a.size } : {}
+                    }
+                });
+            },
+            renderHTML({ node, HTMLAttributes }) {
+                return ['img', Object.assign({}, HTMLAttributes, {
+                    src: node.attrs.src, alt: node.attrs.alt,
+                    loading: node.attrs.loading, decoding: node.attrs.decoding,
+                    width: node.attrs.width, height: node.attrs.height,
+                    draggable: 'false'
+                })];
+            }
+        });
+
+        const CustomCodeBlock = CodeBlockLowlight.extend({
+            addAttributes() {
+                return Object.assign({}, this.parent && this.parent(), {
+                    language: {
+                        default: null,
+                        parseHTML: el => el.getAttribute('data-language') || null,
+                        renderHTML: a => a.language ? { 'data-language': a.language } : {}
+                    }
+                });
+            }
+        }).configure({ lowlight });
+
+        const emoticonPattern = Object.keys(ASCII_EMOTICON_MAP)
+            .sort(function (a, b) { return b.length - a.length; })
+            .map(function (e) { return e.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); })
+            .join('|');
+        const emoticonRegex = new RegExp('(?:^|\\s)(' + emoticonPattern + ')$');
+
+        const EmoticonRule = Extension.create({
+            name: 'emoticonRule',
+            addInputRules() {
+                return [new InputRule({
+                    find: emoticonRegex,
+                    handler: function ({ state, range, match }) {
+                        const emo = match[1];
+                        const cp = ASCII_EMOTICON_MAP[emo];
+                        if (!cp) return;
+                        const uni = String.fromCodePoint(parseInt(cp, 16));
+                        state.tr.replaceWith(range.to - emo.length, range.to, state.schema.nodes.emoji.create({
+                            src: TWEMOJI_BASE + cp + '.svg', alt: uni, loading: 'lazy', decoding: 'async', width: 24, height: 24
+                        }));
+                    }
+                })];
+            }
+        });
+
+        const UnicodeEmojiRule = Extension.create({
+            name: 'unicodeEmojiRule',
+            addInputRules() {
+                return [new InputRule({
+                    find: /([\u{1F300}-\u{1F9FF}\u{2600}-\u{27BF}\u{1F000}-\u{1F02F}])$/u,
+                    handler: function ({ state, range, match }) {
+                        var emoji = match[1];
+                        var cp = emojiToCodePoint(emoji);
+                        state.tr.replaceWith(
+                            (range.to - emoji.length >= 0 &&
+                                    state.doc.textBetween(range.to - emoji.length, range.to, '\ufffc', '\ufffc') === emoji)
+                                    ? range.to - emoji.length   /* composition input: the emoji is already in the doc */
+                                    : range.from,               /* typed input: it is not inserted yet */
+                            range.to,
+                            state.schema.nodes.emoji.create({
+                                src: TWEMOJI_BASE + cp + '.svg',
+                                alt: emoji,
+                                loading: 'lazy',
+                                decoding: 'async',
+                                width: 24,
+                                height: 24
+                            })
+                        );
+                    }
+                })];
+            }
+        });
+
+        const LiteYouTube = Node.create({
+            name: 'liteYouTube',
+            group: 'block', atom: true, draggable: true, selectable: true,
+            addAttributes() {
+                return {
+                    videoid: {
+                        default: null,
+                        parseHTML: el => el.getAttribute('videoid') || el.getAttribute('data-videoid') || null,
+                        renderHTML: attrs => attrs.videoid ? { videoid: attrs.videoid } : {},
+                    },
+                    title:  { default: '' },
+                    author: { default: '' },
+                    start: {
+                        default: null,
+                        parseHTML: el => el.getAttribute('start') || null,
+                        renderHTML: attrs => attrs.start ? { start: String(attrs.start) } : {},
+                    },
+                    end: {
+                        default: null,
+                        parseHTML: el => el.getAttribute('end') || null,
+                        renderHTML: attrs => attrs.end ? { end: String(attrs.end) } : {},
+                    },
+                };
+            },
+            parseHTML() {
+                return [
+                    {
+                        tag: 'div.lite-embed-wrapper',
+                        getAttrs: el => {
+                            const lite = el.querySelector('lite-youtube');
+                            if (!lite) return false;
+                            return {
+                                videoid: lite.getAttribute('videoid') || el.getAttribute('data-videoid') || null,
+                                title: el.getAttribute('data-title') || '',
+                                author: el.getAttribute('data-author') || '',
+                                start: el.getAttribute('data-start') || lite.getAttribute('start') || null,
+                                end: el.getAttribute('data-end') || lite.getAttribute('end') || null,
+                            };
+                        },
+                    },
+                    {
+                        tag: 'lite-youtube',
+                        getAttrs: el => ({
+                            videoid: el.getAttribute('videoid') || el.getAttribute('data-videoid') || null,
+                            title: el.getAttribute('data-title') || '',
+                            author: el.getAttribute('data-author') || '',
+                            start: el.getAttribute('start') || null,
+                            end: el.getAttribute('end') || null,
+                        }),
+                    },
+                    { tag: 'span.ff-lite-youtube' },
+                ];
+            },
+            renderHTML({ node, HTMLAttributes }) {
+                const title = node.attrs.title || '';
+                const author = node.attrs.author || '';
+                const caption = (title || author)
+                    ? ['div', { class: 'lite-embed-caption' },
+                        title ? ['span', { class: 'lite-embed-title' }, title] : '',
+                        author ? ['span', { class: 'lite-embed-author' }, author] : ''
+                      ]
+                    : '';
+                return [
+                    'div',
+                    {
+                        class: 'lite-embed-wrapper',
+                        'data-videoid': node.attrs.videoid || '',
+                        'data-title': title || null,
+                        'data-author': author || null,
+                        'data-start': node.attrs.start != null ? String(node.attrs.start) : null,
+                        'data-end':   node.attrs.end   != null ? String(node.attrs.end)   : null,
+                    },
+                    ['lite-youtube', HTMLAttributes],
+                    caption,
+                ];
+            },
+        });
+
+        const LiteVimeo = Node.create({
+            name: 'liteVimeo',
+            group: 'block', atom: true, draggable: true, selectable: true,
+            addAttributes() {
+                return {
+                    videoid: {
+                        default: null,
+                        parseHTML: el => el.getAttribute('videoid') || el.getAttribute('data-videoid') || null,
+                        renderHTML: attrs => attrs.videoid ? { videoid: attrs.videoid } : {},
+                    },
+                    title:  { default: '' },
+                    author: { default: '' },
+                    start: {
+                        default: null,
+                        parseHTML: el => el.getAttribute('start') || null,
+                        renderHTML: attrs => attrs.start ? { start: String(attrs.start) } : {},
+                    },
+                };
+            },
+            parseHTML() {
+                return [
+                    {
+                        tag: 'div.lite-embed-wrapper',
+                        getAttrs: el => {
+                            const lite = el.querySelector('lite-vimeo');
+                            if (!lite) return false;
+                            return {
+                                videoid: lite.getAttribute('videoid') || el.getAttribute('data-videoid') || null,
+                                title: el.getAttribute('data-title') || '',
+                                author: el.getAttribute('data-author') || '',
+                                start: el.getAttribute('data-start') || lite.getAttribute('start') || null,
+                            };
+                        },
+                    },
+                    {
+                        tag: 'lite-vimeo',
+                        getAttrs: el => ({
+                            videoid: el.getAttribute('videoid') || el.getAttribute('data-videoid') || null,
+                            title: el.getAttribute('data-title') || '',
+                            author: el.getAttribute('data-author') || '',
+                            start: el.getAttribute('start') || null,
+                        }),
+                    },
+                    { tag: 'span.ff-lite-vimeo' },
+                ];
+            },
+            renderHTML({ node, HTMLAttributes }) {
+                const title = node.attrs.title || '';
+                const author = node.attrs.author || '';
+                const caption = (title || author)
+                    ? ['div', { class: 'lite-embed-caption' },
+                        title ? ['span', { class: 'lite-embed-title' }, title] : '',
+                        author ? ['span', { class: 'lite-embed-author' }, author] : ''
+                      ]
+                    : '';
+                return [
+                    'div',
+                    {
+                        class: 'lite-embed-wrapper',
+                        'data-videoid': node.attrs.videoid || '',
+                        'data-title': title || null,
+                        'data-author': author || null,
+                        'data-start': node.attrs.start != null ? String(node.attrs.start) : null,
+                    },
+                    ['lite-vimeo', HTMLAttributes],
+                    caption,
+                ];
+            },
+        });
+
+        // <video class="forum-video" controls preload="none" playsinline src="…">
+        // Plain HTML5 video from a direct file link. The saved markup is always
+        // normalised (preload="none", no width/height) so sizing comes from the
+        // theme CSS and no video bytes are fetched until someone presses play.
+        const ForumVideo = Node.create({
+            name: 'forumVideo',
+            group: 'block', atom: true, draggable: false, selectable: true,
+            addAttributes() {
+                return {
+                    src:    { default: null },
+                    poster: { default: null },
+                };
+            },
+            parseHTML() {
+                return [{
+                    tag: 'video',
+                    getAttrs: el => {
+                        const source = el.querySelector('source');
+                        const src = el.getAttribute('src') || (source && source.getAttribute('src')) || '';
+                        if (!/^https?:\/\//i.test(src)) return false;
+                        const poster = el.getAttribute('poster') || '';
+                        return { src: src, poster: /^https?:\/\//i.test(poster) ? poster : null };
+                    },
+                }];
+            },
+            renderHTML({ node }) {
+                const a = { class: 'forum-video', controls: '', preload: 'none', playsinline: '', src: node.attrs.src };
+                if (node.attrs.poster) a.poster = node.attrs.poster;
+                return ['video', a];
+            },
+            addNodeView() {
+                return ({ node, editor, getPos }) => {
+                    const dom = document.createElement('div');
+                    dom.className = 'forum-video-wrap';
+                    dom.setAttribute('contenteditable', 'false');
+
+                    const video = document.createElement('video');
+                    video.className = 'forum-video';
+                    video.controls = true;
+                    video.preload = 'none';
+                    video.setAttribute('playsinline', '');
+                    if (node.attrs.poster) video.poster = node.attrs.poster;
+                    video.src = node.attrs.src || '';
+
+                    const remove = document.createElement('button');
+                    remove.type = 'button';
+                    remove.className = 'ff-video-remove';
+                    remove.setAttribute('aria-label', 'Remove video');
+                    remove.title = 'Remove video';
+                    remove.innerHTML = '<i class="fa-regular fa-xmark" aria-hidden="true"></i>';
+                    remove.addEventListener('click', function (e) {
+                        e.preventDefault(); e.stopPropagation();
+                        const pos = getPos();
+                        if (typeof pos !== 'number') return;
+                        const n = editor.state.doc.nodeAt(pos);
+                        if (!n || n.type.name !== 'forumVideo') return;
+                        editor.view.dispatch(editor.state.tr.delete(pos, pos + n.nodeSize));
+                        editor.view.focus();
+                    });
+
+                    dom.appendChild(video);
+                    dom.appendChild(remove);
+
+                    return {
+                        dom,
+                        update(u) {
+                            if (u.type.name !== 'forumVideo') return false;
+                            return u.attrs.src === (node.attrs.src || '') && (u.attrs.poster || null) === (node.attrs.poster || null);
+                        },
+                        // let the native controls (play, seek, volume) and the remove
+                        // button work without ProseMirror treating them as a selection
+                        stopEvent(e) {
+                            const t = e.target;
+                            return !!(t && t.closest && t.closest('video, .ff-video-remove'));
+                        },
+                        ignoreMutation() { return true; },
+                        destroy() {
+                            try { video.pause(); video.removeAttribute('src'); video.load(); } catch (e) {}
+                        },
+                    };
+                };
+            },
+        });
+
+        const LinkPreview = Node.create({
+            name: 'linkPreview',
+            inline: true, group: 'inline', atom: true, draggable: true, selectable: true,
+            addAttributes() {
+                return {
+                    href: {
+                        default: '',
+                        parseHTML: el => el.getAttribute('data-href') || '',
+                        renderHTML: attrs => attrs.href ? { 'data-href': attrs.href } : {},
+                    },
+                    title: {
+                        default: '',
+                        parseHTML: el => el.getAttribute('data-title') || '',
+                        renderHTML: attrs => attrs.title ? { 'data-title': attrs.title } : {},
+                    },
+                    description: {
+                        default: '',
+                        parseHTML: el => el.getAttribute('data-description') || '',
+                        renderHTML: attrs => attrs.description ? { 'data-description': attrs.description } : {},
+                    },
+                    author: {
+                        default: '',
+                        parseHTML: el => el.getAttribute('data-author') || '',
+                        renderHTML: attrs => attrs.author ? { 'data-author': attrs.author } : {},
+                    },
+                    imageSrc: {
+                        default: '',
+                        parseHTML: el => el.getAttribute('data-image-src') || '',
+                        renderHTML: attrs => attrs.imageSrc ? { 'data-image-src': attrs.imageSrc } : {},
+                    },
+                    loading: {
+                        default: false,
+                        parseHTML: el => el.getAttribute('data-loading') === 'true',
+                        renderHTML: attrs => attrs.loading ? { 'data-loading': 'true' } : {},
+                    },
+                };
+            },
+            parseHTML() {
+                return [{ tag: 'span[data-type="link-preview"]' }];
+            },
+            renderHTML({ node, HTMLAttributes }) {
+                var href = node.attrs.href;
+                var title = node.attrs.title;
+                var description = node.attrs.description;
+                var imageSrc = node.attrs.imageSrc;
+                var loading = node.attrs.loading;
+
+                var hostname = '';
+                try {
+                    hostname = new URL(href).hostname.replace(/^www\./, '');
+                } catch (e) {
+                    hostname = href.replace(/^https?:\/\//, '').split('/')[0].replace(/^www\./, '');
+                }
+
+                if (loading) {
+                    return [
+                        'span',
+                        { class: 'link-preview-card link-preview-card--loading', 'data-type': 'link-preview', ...HTMLAttributes },
+                        ['span', { class: 'link-preview-skeleton' },
+                            ['span', { class: 'link-preview-skeleton-bar', style: 'width:40%;' }],
+                            ['span', { class: 'link-preview-skeleton-bar', style: 'width:80%;' }],
+                            ['span', { class: 'link-preview-skeleton-bar', style: 'width:60%;' }]
+                        ]
+                    ];
+                }
+
+                var finalImageUrl = imageSrc;
+                if (imageSrc && imageSrc.startsWith('/')) {
+                    try { finalImageUrl = new URL(href).origin + imageSrc; }
+                    catch (e) { finalImageUrl = imageSrc; }
+                }
+
+                var faviconUrl = 'https://www.google.com/s2/favicons?domain=' + hostname + '&sz=32';
+                var isRich = finalImageUrl && finalImageUrl.trim() !== '';
+
+                function isGenericTitle(t, h) {
+                    if (!t || t === h) return true;
+                    var generic = ['just a moment', 'access denied', 'verification required', 'please wait', 'captcha', 'challenge', 'checking your browser'];
+                    var lower = t.toLowerCase();
+                    return generic.some(function (term) { return lower.indexOf(term) !== -1; });
+                }
+                function needsProxy(url) {
+                    if (!url) return false;
+                    var blocked = ['discordapp.com', 'cdn.discordapp.com', 'media.discordapp.net', 'github.com', 'raw.githubusercontent.com', 'redd.it', 'reddit.com', 'twimg.com', 'pbs.twimg.com'];
+                    try {
+                        var host = new URL(url).hostname;
+                        return blocked.some(function (d) { return host.includes(d); });
+                    } catch (_) { return false; }
+                }
+
+                if (!isRich) {
+                    var showTitle = !isGenericTitle(title, href);
+                    var titlePart = showTitle ? (' – ' + title) : '';
+                    return [
+                        'span',
+                        { class: 'link-preview-simple', 'data-type': 'link-preview', ...HTMLAttributes },
+                        [
+                            'a',
+                            { href: href, target: '_blank', rel: 'noopener noreferrer', class: 'simple-link' },
+                            ['img', { src: faviconUrl, class: 'simple-favicon', alt: '', loading: 'lazy' }],
+                            ['span', { class: 'simple-hostname' }, hostname],
+                            ['span', { class: 'simple-title' }, titlePart]
+                        ]
+                    ];
+                }
+
+                var proxiedImage = finalImageUrl;
+                if (needsProxy(finalImageUrl)) {
+                    proxiedImage = 'https://images.weserv.nl/?url=' + encodeURIComponent(finalImageUrl) + '&output=webp&q=85';
+                }
+
+                return [
+                    'span',
+                    { class: 'link-preview-card', 'data-type': 'link-preview', ...HTMLAttributes },
+                    [
+                        'a',
+                        { href: href, target: '_blank', rel: 'noopener noreferrer', class: 'link-preview-link' },
+                        [
+                            'span',
+                            { class: 'link-preview-content' },
+                            [
+                                'span',
+                                { class: 'embedded-link-image' },
+                                ['img', { src: proxiedImage, class: 'link-preview-image', loading: 'lazy', alt: '' }]
+                            ],
+                            [
+                                'span',
+                                { class: 'link-preview-text' },
+                                ['span', { class: 'link-preview-title' }, title || href],
+                                node.attrs.author
+                                    ? ['span', { class: 'link-preview-author' }, node.attrs.author]
+                                    : '',
+                                description ? ['span', { class: 'link-preview-description' }, description] : '',
+                                [
+                                    'span',
+                                    { class: 'link-preview-url-wrapper' },
+                                    ['img', { src: faviconUrl, class: 'link-preview-favicon', alt: '' }],
+                                    ['span', { class: 'link-preview-hostname' }, hostname]
+                                ]
+                            ]
+                        ]
+                    ]
+                ];
+            },
+        });
+
+        const Spoiler = Node.create({
+            name: 'spoiler', group: 'block', content: 'block+', defining: true,
+            addAttributes() {
+                return { title: { default: null, parseHTML: el => el.getAttribute('data-title') || null, renderHTML: a => a.title ? { 'data-title': a.title } : {} } };
+            },
+            parseHTML: () => [{ tag: 'div.spoiler' }],
+            renderHTML({ HTMLAttributes }) { return ['div', { class: 'spoiler', ...HTMLAttributes }, 0]; }
+        });
+
+        const NSFW = Mark.create({
+            name: 'nsfw', inclusive: true,
+            parseHTML() { return [{ tag: 'span', getAttrs: el => el.classList.contains('ff-nsfw') ? {} : false }]; },
+            renderHTML() { return ['span', { class: 'ff-nsfw' }, 0]; },
+            addCommands() {
+                return {
+                    setNSFW:    () => ({ commands }) => commands.setMark(this.name),
+                    toggleNSFW: () => ({ commands }) => commands.toggleMark(this.name),
+                    unsetNSFW:  () => ({ commands }) => commands.unsetMark(this.name),
+                };
+            },
+        });
+
+        const CustomMention = Mention.extend({
+            addAttributes() {
+                return {
+                    id: {
+                        default: null,
+                        parseHTML: function (el) { return el.getAttribute('data-uid'); },
+                        renderHTML: function (attrs) {
+                            return attrs.id != null ? { 'data-uid': attrs.id } : {};
+                        },
+                    },
+                    label: {
+                        default: null,
+                        parseHTML: function (el) {
+                            var v = el.getAttribute('data-username') || el.textContent || '';
+                            return decodeHtmlEntities(v).replace(/^@/, '');
+                        },
+                        renderHTML: function (attrs) {
+                            return attrs.label ? { 'data-username': attrs.label } : {};
+                        },
+                    },
+                };
+            },
+            renderHTML: function ({ node }) {
+                return ['mark', {
+                    'data-uid': node.attrs.id,
+                    'data-username': node.attrs.label || '',
+                }, node.attrs.label || ''];
+            },
+            parseHTML: function () {
+                return [{
+                    tag: 'mark[data-uid]',
+                    getAttrs: function (el) {
+                        var raw = el.getAttribute('data-username') || el.textContent || '';
+                        raw = decodeHtmlEntities(raw).replace(/^@/, '');
+                        return { id: el.getAttribute('data-uid'), label: raw };
+                    },
+                }];
+            },
+        }).configure({
+            HTMLAttributes: { class: 'user-tag' },
+            renderText: function ({ node }) {
+                return '@' + (node.attrs.label || '');
+            },
+            suggestion: {
+                char: '@',
+                allowSpaces: false,
+                allow: function ({ state, range }) {
+                    try {
+                        var $from = state.doc.resolve(range.from);
+                        return $from.parent.type.name !== 'codeBlock';
+                    } catch (e) { return true; }
+                },
+                items: function ({ query }) { return searchMentions(query); },
+                render: function () {
+                    var popup = null;
+                    var items = [];
+                    var selectedIndex = 0;
+                    var itemEls = [];
+                    var lastProps = null;
+
+                    function updateSelected() {
+                        itemEls.forEach(function (el, i) {
+                            el.classList.toggle('is-selected', i === selectedIndex);
+                        });
+                    }
+                    function makeInitialAvatar(name, userId) {
+                        var initial = getInitialFromName(name);
+                        var span = document.createElement('span');
+                        span.className = 'mention-suggestion-avatar mention-suggestion-avatar--initial';
+                        span.style.backgroundColor = '#' + getColorFromNickname(name, userId);
+                        span.textContent = initial;
+                        return span;
+                    }
+                    function buildList(props) {
+                        items = props.items || [];
+                        var seen = {};
+                        items = items.filter(function (u) {
+                            var k = String(u.id);
+                            if (seen[k]) return false;
+                            seen[k] = true;
+                            return true;
+                        });
+                        selectedIndex = 0;
+                        itemEls = [];
+                        if (!popup) return;
+                        popup.innerHTML = '';
+                        if (items.length === 0) {
+                            var emptyRow = document.createElement('div');
+                            emptyRow.style.cssText = 'padding:var(--pad-2) var(--pad-3);color:var(--text-tertiary);font-size:var(--text-xs);font-style:italic;';
+                            emptyRow.textContent = 'No users found';
+                            popup.appendChild(emptyRow);
+                            popup.style.display = 'block';
+                            return;
+                        }
+                        items.forEach(function (user) {
+                            var el = document.createElement('button');
+                            el.type = 'button';
+                            el.className = 'mention-suggestion-item';
+                            el.setAttribute('role', 'option');
+
+                            var rawAvatar = (typeof user.avatar === 'string' && user.avatar) ? user.avatar : null;
+                            var avatarUrl = (rawAvatar && !shouldUseInitialAvatar(rawAvatar))
+                                ? (optimizeAvatarUrl(rawAvatar, 28, 28) || rawAvatar)
+                                : null;
+                            var userName = decodeHtmlEntities(user.name || '');
+
+                            if (avatarUrl) {
+                                var img = document.createElement('img');
+                                img.className = 'mention-suggestion-avatar';
+                                img.src = avatarUrl;
+                                img.alt = '';
+                                img.width = 28; img.height = 28; img.loading = 'lazy';
+                                img.onerror = function () { this.replaceWith(makeInitialAvatar(userName, user.id)); };
+                                img.onload = function () {
+                                    if (this.naturalWidth <= 1 || this.naturalHeight <= 1) {
+                                        this.replaceWith(makeInitialAvatar(userName, user.id));
+                                    }
+                                };
+                                el.appendChild(img);
+                            } else {
+                                el.appendChild(makeInitialAvatar(userName, user.id));
+                            }
+
+                            var name = document.createElement('span');
+                            name.className = 'mention-suggestion-name';
+                            name.textContent = userName;
+                            el.appendChild(name);
+
+                            el.addEventListener('mousedown', function (e) {
+                                e.preventDefault();
+                                props.command({ id: String(user.id), label: userName || String(user.id) });
+                            });
+                            itemEls.push(el);
+                            popup.appendChild(el);
+                        });
+                        popup.style.display = 'block';
+                        updateSelected();
+                    }
+                    function positionPopup(props) {
+                        if (!popup) return;
+                        var rect = props.clientRect && props.clientRect();
+                        if (!rect) return;
+                        var scrollX = window.pageXOffset || document.documentElement.scrollLeft;
+                        var scrollY = window.pageYOffset || document.documentElement.scrollTop;
+                        popup.style.left = (rect.left + scrollX) + 'px';
+                        popup.style.top = (rect.bottom + scrollY + 4) + 'px';
+                    }
+                    function reposition() {
+                        if (lastProps && popup) positionPopup(lastProps);
+                    }
+
+                    return {
+                        onStart: function (props) {
+                            lastProps = props;
+                            popup = document.createElement('div');
+                            popup.className = 'mention-suggestions';
+                            popup.setAttribute('role', 'listbox');
+                            document.body.appendChild(popup);
+                            window.addEventListener('scroll', reposition, true);
+                            window.addEventListener('resize', reposition);
+                            buildList(props);
+                            positionPopup(props);
+                        },
+                        onUpdate: function (props) {
+                            lastProps = props;
+                            if (!popup) return;
+                            buildList(props);
+                            positionPopup(props);
+                        },
+                        onKeyDown: function (props) {
+                            if (!popup || popup.style.display === 'none' || items.length === 0) return false;
+                            if (props.event.key === 'ArrowDown') {
+                                selectedIndex = (selectedIndex + 1) % items.length;
+                                updateSelected();
+                                return true;
+                            }
+                            if (props.event.key === 'ArrowUp') {
+                                selectedIndex = (selectedIndex - 1 + items.length) % items.length;
+                                updateSelected();
+                                return true;
+                            }
+                            if (props.event.key === 'Enter') {
+                                var user = items[selectedIndex];
+                                if (user) {
+                                    props.command({
+                                        id: String(user.id),
+                                        label: decodeHtmlEntities(user.name || '') || String(user.id),
+                                    });
+                                }
+                                return true;
+                            }
+                            if (props.event.key === 'Escape') {
+                                if (popup) { popup.remove(); popup = null; }
+                                return true;
+                            }
+                            return false;
+                        },
+                        onExit: function () {
+                            window.removeEventListener('scroll', reposition, true);
+                            window.removeEventListener('resize', reposition);
+                            if (popup) { popup.remove(); popup = null; }
+                            items = [];
+                            itemEls = [];
+                            lastProps = null;
+                        },
+                    };
+                },
+            },
+        });
+
+        const SemanticColor = Mark.create({
+            name: 'semanticColor',
+            addAttributes() { return { variant: { default: 'primary' } }; },
+            parseHTML() {
+                return [{ tag: 'span[data-color]', getAttrs: el => {
+                    var v = el.getAttribute('data-color');
+                    if (v === 'success') v = 'primary';
+                    return v ? { variant: v } : false;
+                }}];
+            },
+            renderHTML({ HTMLAttributes }) {
+                var v = HTMLAttributes.variant || 'primary';
+                return ['span', { class: 'text-' + v, 'data-color': v }, 0];
+            }
+        });
+
+        const linkPreviewPlugin = new Plugin({
+            key: new PluginKey('linkPreview'),
+            props: {
+                handlePaste: function (view, event) {
+                    var text = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
+                    if (!text) return false;
+                    var trimmed = text.trim();
+                    var urlRegex = /^(https?:\/\/[^\s]+)$/;
+                    if (!urlRegex.test(trimmed)) return false;
+                    event.preventDefault();
+
+                    var url = trimmed;
+                    var state = view.state;
+                    var tr = state.tr.replaceWith(
+                        state.selection.from, state.selection.to,
+                        state.schema.nodes.linkPreview.create({
+                            href: url, title: '', description: '', imageSrc: '', loading: true
+                        })
+                    );
+                    view.dispatch(tr);
+
+                    function replaceSkeletonWithText() {
+                        var foundPos = -1;
+                        view.state.doc.descendants(function (node, pos) {
+                            if (node.type.name === 'linkPreview' && node.attrs.href === url && node.attrs.loading) {
+                                foundPos = pos;
+                                return false;
+                            }
+                            return true;
+                        });
+                        if (foundPos === -1) return;
+                        view.dispatch(view.state.tr.replaceWith(foundPos, foundPos + 1, view.state.schema.text(url)));
+                    }
+
+                    fetchWithTimeout(OG_WORKER_URL + encodeURIComponent(url), {}, OG_FETCH_TIMEOUT)
+                        .then(function (res) { return res.json(); })
+                        .then(function (data) {
+                            var foundPos = -1;
+                            view.state.doc.descendants(function (node, pos) {
+                                if (node.type.name === 'linkPreview' && node.attrs.href === url && node.attrs.loading) {
+                                    foundPos = pos;
+                                    return false;
+                                }
+                                return true;
+                            });
+                            if (foundPos === -1) return;
+                            if (data.error || (!data.imageSrc && (!data.title || data.title === url))) {
+                                view.dispatch(view.state.tr.replaceWith(foundPos, foundPos + 1, view.state.schema.text(url)));
+                                return;
+                            }
+                            var newNode = view.state.schema.nodes.linkPreview.create({
+                                href: data.href || url,
+                                title: data.title || url,
+                                description: data.description || '',
+                                author: data.author || '',
+                                imageSrc: data.imageSrc || '',
+                                loading: false,
+                            });
+                            view.dispatch(view.state.tr.replaceWith(foundPos, foundPos + 1, newNode));
+                        })
+                        .catch(function (err) {
+                            if (err && err.name === 'AbortError') { replaceSkeletonWithText(); return; }
+                            replaceSkeletonWithText();
+                        });
+                    return true;
+                },
+            },
+        });
+
+        const DeleteAdjacentAtom = Extension.create({
+            name: 'deleteAdjacentAtom',
+            addProseMirrorPlugins() {
+                const BLOCK = new Set(['liteYouTube', 'liteVimeo', 'forumVideo', 'horizontalRule', 'imageUploadPlaceholder']);
+                const INLINE = new Set(['image', 'emoji', 'linkPreview']);
+                const isBlock = n => n && !n.isText && !n.isInline && BLOCK.has(n.type.name);
+                return [new Plugin({
+                    key: new PluginKey('deleteAdjacentAtom'),
+                    props: {
+                        handleKeyDown(view, event) {
+                            const key = event.key;
+                            if (key !== 'Backspace' && key !== 'Delete') return false;
+                            const st = view.state;
+                            const sel = st.selection;
+                            if (!sel.empty) {
+                                let hit = false;
+                                st.doc.nodesBetween(sel.from, sel.to, n => {
+                                    if (INLINE.has(n.type.name)) { hit = true; return false; }
+                                    return true;
+                                });
+                                if (hit) { view.dispatch(st.tr.deleteSelection()); return true; }
+                                return false;
+                            }
+                            if (sel instanceof NodeSelection) {
+                                view.dispatch(st.tr.delete(sel.from, sel.to));
+                                return true;
+                            }
+                            const $f = sel.$from;
+                            if (key === 'Backspace') {
+                                if ($f.parentOffset > 0) {
+                                    const nb = $f.nodeBefore;
+                                    if (nb && INLINE.has(nb.type.name)) {
+                                        view.dispatch(st.tr.delete($f.pos - nb.nodeSize, $f.pos));
+                                        return true;
+                                    }
+                                }
+                                if ($f.parentOffset !== 0 || $f.depth === 0) return false;
+                                const bs = $f.before($f.depth);
+                                const nbBlock = st.doc.resolve(bs).nodeBefore;
+                                if (!isBlock(nbBlock)) return false;
+                                view.dispatch(st.tr.delete(bs - nbBlock.nodeSize, bs));
+                                return true;
+                            }
+                            if ($f.parentOffset < $f.parent.content.size) {
+                                const na = $f.nodeAfter;
+                                if (na && INLINE.has(na.type.name)) {
+                                    view.dispatch(st.tr.delete($f.pos, $f.pos + na.nodeSize));
+                                    return true;
+                                }
+                            }
+                            if ($f.parentOffset !== $f.parent.content.size) return false;
+                            const be = $f.after($f.depth);
+                            const naBlock = st.doc.resolve(be).nodeAfter;
+                            if (!isBlock(naBlock)) return false;
+                            view.dispatch(st.tr.delete(be, be + naBlock.nodeSize));
+                            return true;
+                        }
+                    }
+                })];
+            }
+        });
+
+        const TrailingEmbedParagraph = Extension.create({
+            name: 'trailingEmbedParagraph',
+            addProseMirrorPlugins() {
+                return [new Plugin({
+                    key: new PluginKey('trailingEmbedParagraph'),
+                    appendTransaction(trs, old, nw) {
+                        if (!trs.some(t => t.docChanged)) return null;
+                        const last = nw.doc.lastChild;
+                        if (!last) return null;
+                        const name = last.type.name;
+                        if (name !== 'liteYouTube' && name !== 'liteVimeo' && name !== 'imageUploadPlaceholder' && name !== 'forumVideo') return null;
+                        const p = nw.schema.nodes.paragraph.create();
+                        const tr = nw.tr.insert(nw.doc.content.size, p);
+                        tr.setSelection(TextSelection.near(tr.doc.resolve(tr.doc.content.size - 1)));
+                        return tr;
+                    }
+                })];
+            }
+        });
+
+        const InlineAtomSelectionHighlight = Extension.create({
+            name: 'inlineAtomSelectionHighlight',
+            addProseMirrorPlugins() {
+                return [new Plugin({
+                    key: new PluginKey('inlineAtomSelectionHighlight'),
+                    props: {
+                        decorations(state) {
+                            const { from, to, empty } = state.selection;
+                            if (empty) return null; 
+                            
+                            const decos = [];
+                            state.doc.nodesBetween(from, to, (node, pos) => {
+                                if (node.type.name === 'emoji' || node.type.name === 'image') {
+                                    decos.push(Decoration.node(pos, pos + node.nodeSize, {
+                                        class: 'atom-in-selection'
+                                    }));
+                                }
+                            });
+                            return decos.length ? DecorationSet.create(state.doc, decos) : null;
+                        }
+                    }
+                })];
+            }
+        });
+
+        const ForceImageSelection = Extension.create({
+            name: 'forceImageSelection',
+            addProseMirrorPlugins() {
+                let isDragging = false;
+                let anchorPos = null;
+
+                return [new Plugin({
+                    key: new PluginKey('forceImageSelection'),
+                    props: {
+                        handleDOMEvents: {
+                            mousedown(view, event) {
+                                if (event.button === 0) {
+                                    const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
+                                    if (coords) {
+                                        isDragging = true;
+                                        anchorPos = coords.pos;
+                                        view.dom.classList.add('is-dragging-text');
+                                    }
+                                }
+                                return false;
+                            },
+                            mousemove(view, event) {
+                                if (!isDragging || anchorPos === null) return false;
+                                if (event.buttons !== 1) {
+                                    isDragging = false;
+                                    anchorPos = null;
+                                    view.dom.classList.remove('is-dragging-text');
+                                    return false;
+                                }
+
+                                const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
+                                if (!coords) return false;
+
+                                const headPos = coords.pos;
+                                const start = Math.min(anchorPos, headPos);
+                                const end = Math.max(anchorPos, headPos);
+
+                                let hasImage = false;
+                                view.state.doc.nodesBetween(start, end, (node, pos) => {
+                                    if (node.type.name === 'image' || node.type.name === 'emoji') {
+                                        const domNode = view.nodeDOM(pos);
+                                        
+                                        if (domNode && domNode.classList) {
+                                            if (domNode.classList.contains('ProseMirror-separator')) {
+                                                return true;
+                                            }
+                                            if (domNode.classList.contains('twemoji')) {
+                                                return true;
+                                            }
+                                        }
+
+                                        hasImage = true;
+                                        return false;
+                                    }
+                                });
+
+                                if (hasImage) {
+                                    const { selection } = view.state;
+                                    if (selection.from !== start || selection.to !== end) {
+                                        try {
+                                            const $anchor = view.state.doc.resolve(start);
+                                            const $head = view.state.doc.resolve(end);
+                                            
+                                            const newSelection = TextSelection.between($anchor, $head);
+                                            
+                                            if (newSelection) {
+                                                view.dispatch(view.state.tr.setSelection(newSelection));
+                                            }
+                                        } catch (err) {
+                                            // Silently ignore
+                                        }
+                                    }
+                                }
+                                return false;
+                            },
+                            mouseup(view) {
+                                isDragging = false;
+                                anchorPos = null;
+                                view.dom.classList.remove('is-dragging-text');
+                                return false;
+                            },
+                            mouseleave(view) {
+                                isDragging = false;
+                                anchorPos = null;
+                                view.dom.classList.remove('is-dragging-text');
+                                return false;
+                            }
+                        }
+                    }
+                })];
+            }
+        });
+
+        var initialHtml = ensureTrailingParagraphInHtml(opts.initialHtml || '');
+
+        var editor = new Editor({
+            element: editorEl,
+            extensions: [
+                StarterKit.configure({ codeBlock: false, blockquote: false }),
+                CustomBlockquote,
+                CustomCodeBlock,
+                Placeholder.configure({
+                    placeholder: ({ node }) => {
+                        if (node.type.name === 'heading') return 'Heading…';
+                        if (node.type.name === 'codeBlock') return '';
+                        return opts.placeholder || 'Write your message…';
+                    }
+                }),
+                Underline, CustomImage, ImageUploadPlaceholder, Emoji,
+                Link.configure({ openOnClick: false, autolink: true, linkOnPaste: true, HTMLAttributes: { target: '_blank', rel: 'noopener noreferrer' } }),
+                LiteYouTube, LiteVimeo, ForumVideo, Spoiler, NSFW, LinkPreview, SemanticColor, CustomMention,
+                EmoticonRule, UnicodeEmojiRule,
+                TrailingEmbedParagraph, DeleteAdjacentAtom, 
+                InlineAtomSelectionHighlight, 
+                ForceImageSelection,
+                CharacterCount.configure({ limit: MAX_MESSAGE_LENGTH > 0 ? MAX_MESSAGE_LENGTH : null }),
+                Typography
+            ],
+            content: initialHtml,
+            editorProps: {
+                attributes: { class: 'modern-wysiwyg-content', 'aria-label': 'Message body' },
+                plugins: [linkPreviewPlugin],
+                transformPastedHTML: function (html) {
+                    if (!html || typeof html !== 'string') return html;
+                    if (html.indexOf('&nbsp') === -1 &&
+                        html.indexOf('&#160') === -1 &&
+                        html.indexOf('\u00a0') === -1) {
+                        return html;
+                    }
+                    return html
+                        .replace(/&nbsp;?|&#160;|&#xA0;/gi, ' ')
+                        .replace(/\u00a0/g, ' ')
+                        .replace(/ {2,}/g, ' ');
+                },
+                handlePaste: function (view, event) {
+                    var files = event.clipboardData ? event.clipboardData.files : null;
+                    if (files && files.length) {
+                        var imgs = Array.prototype.slice.call(files).filter(function (f) { return f.type && f.type.indexOf('image/') === 0; });
+                        if (imgs.length) { event.preventDefault(); imgs.forEach(function (f) { uploadImageToWorker(f); }); return true; }
+                    }
+
+                    if (view.state.selection.empty) {
+                        var $from = view.state.selection.$from;
+                        var codeMarkType = view.state.schema.marks.code;
+                        var hasCode = codeMarkType && codeMarkType.isInSet($from.marks());
+                        if (hasCode) {
+                            var pasteText = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
+                            if (pasteText && pasteText.length > 0) {
+                                event.preventDefault();
+                                var collapsed = pasteText.replace(/\s+/g, ' ').trim();
+                                if (collapsed) view.dispatch(view.state.tr.insertText(collapsed));
+                                return true;
+                            }
+                        }
+                    }
+
+                    if (event.shiftKey) {
+                        var t = event.clipboardData.getData('text/plain');
+                        if (t) { event.preventDefault(); view.dispatch(view.state.tr.insertText(t)); return true; }
+                    }
+
+                    if (view.state.selection.empty) {
+                        var txt = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
+                        if (txt) {
+                            var url = txt.trim();
+                            if (/^https?:\/\/\S+$/.test(url) && isVideoUrl(url)) {
+                                event.preventDefault();
+                                insertForumVideo(url);
+                                return true;
+                            }
+                            if (/^https?:\/\/\S+$/.test(url) && isImageUrl(url)) {
+                                event.preventDefault();
+                                var img = new Image();
+                                img.onload = function () {
+                                    editorRef.current.chain().focus().insertContent({
+                                        type: 'image', attrs: { src: url, alt: 'image', loading: 'lazy', decoding: 'async', width: this.naturalWidth, height: this.naturalHeight }
+                                    }).run();
+                                };
+                                img.onerror = function () {
+                                    editorRef.current.chain().focus().insertContent({
+                                        type: 'image', attrs: { src: url, alt: 'image', loading: 'lazy', decoding: 'async' }
+                                    }).run();
+                                };
+                                img.src = url;
+                                return true;
+                            }
+                        }
+                    }
+
+                    var clipboard = event.clipboardData;
+                    if (clipboard) {
+                        var htmlData = clipboard.getData('text/html');
+                        if (htmlData && htmlData.indexOf('<iframe') !== -1) {
+                            var srcMatch = htmlData.match(/<iframe[^>]+src=["']([^"']+)["']/i);
+                            var iframeSrc = srcMatch ? srcMatch[1].replace(/&amp;/g, '&') : '';
+                            if (iframeSrc) {
+                                var ytFromIframe = parseYouTubeUrl(iframeSrc);
+                                if (ytFromIframe) {
+                                    event.preventDefault();
+                                    insertLiteEmbed('liteYouTube', ytFromIframe.videoid, { start: ytFromIframe.start, end: ytFromIframe.end });
+                                    return true;
+                                }
+                                var vmFromIframe = parseVimeoUrl(iframeSrc);
+                                if (vmFromIframe) {
+                                    event.preventDefault();
+                                    insertLiteEmbed('liteVimeo', vmFromIframe.videoid, { start: vmFromIframe.start });
+                                    return true;
+                                }
+                            }
+                        }
+
+                        var textData = clipboard.getData('text/plain');
+                        if (textData) {
+                            var candidate = textData.trim();
+                            if (/^https?:\/\/\S+$/.test(candidate)) {
+                                var yt = parseYouTubeUrl(candidate);
+                                if (yt) {
+                                    event.preventDefault();
+                                    insertLiteEmbed('liteYouTube', yt.videoid, { start: yt.start, end: yt.end });
+                                    return true;
+                                }
+                                var vm = parseVimeoUrl(candidate);
+                                if (vm) {
+                                    event.preventDefault();
+                                    insertLiteEmbed('liteVimeo', vm.videoid, { start: vm.start });
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+
+                    return false;
+                },
+                handleDOMEvents: {
+                    keydown: function (view, event) {
+                        var mod = event.ctrlKey || event.metaKey;
+                        if (mod && event.key === 'Enter') {
+                            event.preventDefault();
+                            if (submitBtn && !submitBtn.disabled) submitBtn.click();
+                            return true;
+                        }
+                        if (mod && !event.shiftKey && (event.key === 'k' || event.key === 'K')) { event.preventDefault(); linkBtn.click(); return true; }
+                        if (mod && !event.shiftKey && (event.key === 'e' || event.key === 'E')) { event.preventDefault(); editor.chain().focus().toggleCode().run(); return true; }
+                        if (event.ctrlKey && event.shiftKey && (event.key === 's' || event.key === 'S')) { event.preventDefault(); spoilerBtn.click(); return true; }
+                        if (event.ctrlKey && event.shiftKey && (event.key === 'n' || event.key === 'N')) { event.preventDefault(); nsfwBtn.click(); return true; }
+                        return false;
+                    }
+                }
+            },
+            onCreate: function ({ editor }) {
+                (function ensureTrailingParagraph() {
+                    var doc = editor.state.doc;
+                    var last = doc.lastChild;
+                    if (!last) return;
+                    var n = last.type.name;
+                    if (n !== 'liteYouTube' && n !== 'liteVimeo' && n !== 'imageUploadPlaceholder' && n !== 'forumVideo') return;
+                    var p = editor.schema.nodes.paragraph.create();
+                    var tr = editor.state.tr.insert(doc.content.size, p);
+                    tr.setSelection(TextSelection.near(tr.doc.resolve(tr.doc.content.size - 1)));
+                    editor.view.dispatch(tr);
+                })();
+
+                if (opts.mode === 'reply') return;
+
+                if (opts.mode === 'fastedit') {
+                    setTimeout(function () {
+                        if (editor && !editor.isDestroyed && !editor.isFocused) {
+                            editor.commands.focus('end');
+                        }
+                    }, 50);
+                    return;
+                }
+
+                if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+                var a = document.activeElement;
+                if (a && a !== document.body && a !== document.documentElement) return;
+                editor.commands.focus('end');
+            },
+            onUpdate: function ({ editor }) {
+                scheduleSync();
+                updateSendState();
+                scheduleLivePreviewRefresh();
+                if (opts.metaSection && typeof opts.metaSection.onEditorUpdate === 'function') {
+                    opts.metaSection.onEditorUpdate();
+                }
+            }
+        });
+
+        editorRef.current = editor;
+        _baselineHtml = editor.getHTML();
+
+        if (opts.metaSection) {
+            if (typeof opts.metaSection.attachEditor === 'function') {
+                opts.metaSection.attachEditor(editor);
+            }
+            if (typeof opts.metaSection.setSendStateUpdater === 'function') {
+                opts.metaSection.setSendStateUpdater(updateSendState);
+            }
+        }
+
+        if (opts.onSync && opts.mode !== 'reply') {
+            var _initHtml = editor.getHTML();
+            if (!editorContentIsEmpty(_initHtml)) {
+                try {
+                    opts.onSync(htmlToLegacy(_initHtml));
+                } catch (e) {
+                    console.warn('[EditorModule] Initial sync to legacy textarea failed:', e);
+                }
+            }
+        }
+
+        var _origViewUpdateState = editor.view.updateState.bind(editor.view);
+        editor.view.updateState = function (state) {
+            try {
+                _origViewUpdateState(state);
+            } catch (err) {
+                var errMsg = String((err && err.message) || '');
+                if (errMsg.indexOf('localsInner') !== -1) {
+                    if (!editor.__localsInnerLogged) {
+                        console.warn('[EditorModule] Transient rendering glitch (localsInner) — ignoring, no rebuild:', err);
+                        editor.__localsInnerLogged = true;
+                    }
+                    return;
+                }
+                console.error('[EditorModule] view.updateState crashed — scheduling rebuild:', err);
+                scheduleEditorRebuild();
+            }
+        };
+
+        var _origViewDispatch = editor.view.dispatch.bind(editor.view);
+        editor.view.dispatch = function (tr) {
+            try {
+                var focusMeta = typeof tr.getMeta === 'function' && tr.getMeta('focus');
+                if (focusMeta && tr.steps && tr.steps.length === 0) {
+                    return;
+                }
+            } catch (e) {}
+            try {
+                _origViewDispatch(tr);
+            } catch (err) {
+                console.error('[EditorModule] view.dispatch crashed — scheduling rebuild:', err);
+                scheduleEditorRebuild();
+            }
+        };
+
+        var _lastNonEmptyCount = countNonEmptyContainers(editor.state.doc);
+
+        editor.on('update', function () {
+            var newCount = countNonEmptyContainers(editor.state.doc);
+            var oldCount = _lastNonEmptyCount;
+            _lastNonEmptyCount = newCount;
+
+            if (newCount < oldCount) {
+                setTimeout(function () {
+                    if (!editorRef.current || editorRef.current.isDestroyed) return;
+                    removeEmptyContainers();
+                }, 0);
+            }
+        });
+
+        var _healPending = false;
+        function healViewDesync() {
+            if (_healPending) return;
+            if (!editor || editor.isDestroyed || !editor.view) return;
+            var dom = editor.view.dom;
+            if (!dom || !dom.isConnected) return;
+            if (dom.childElementCount > 0) return;
+
+            _healPending = true;
+            requestAnimationFrame(function () {
+                _healPending = false;
+                if (!editor || editor.isDestroyed || !editor.view) return;
+                var dom2 = editor.view.dom;
+                if (!dom2 || !dom2.isConnected) return;
+                if (dom2.childElementCount > 0) return;
+
+                var stateHasContent = false;
+                editor.state.doc.forEach(function (node) {
+                    if (node.textContent.trim()) { stateHasContent = true; return; }
+                    var nm = node.type.name;
+                    if (nm === 'image' || nm === 'emoji' || nm === 'liteYouTube' || nm === 'liteVimeo' || nm === 'forumVideo' ||
+                        nm === 'linkPreview' || nm === 'imageUploadPlaceholder' || nm === 'horizontalRule') {
+                        stateHasContent = true;
+                    }
+                });
+                if (!stateHasContent) return;
+
+                console.warn('[EditorModule] View desync detected — scheduling rebuild.');
+                scheduleEditorRebuild();
+            });
+        }
+        editor.on('transaction', function (tr) { if (tr.docChanged) healViewDesync(); });
+        setTimeout(healViewDesync, 0);
+
+        function updateActive() {
+            undoBtn.disabled = !editor.can().undo();
+            redoBtn.disabled = !editor.can().redo();
+            boldBtn.classList.toggle('active', editor.isActive('bold'));
+            italicBtn.classList.toggle('active', editor.isActive('italic'));
+            underlineBtn.classList.toggle('active', editor.isActive('underline'));
+            strikeBtn.classList.toggle('active', editor.isActive('strike'));
+            blockquoteBtn.classList.toggle('active', editor.isActive('blockquote'));
+            codeBtn.classList.toggle('active', editor.isActive('code') || editor.isActive('codeBlock'));
+            spoilerBtn.classList.toggle('active', editor.isActive('spoiler'));
+            nsfwBtn.classList.toggle('active', editor.isActive('nsfw'));
+            linkBtn.classList.toggle('active', editor.isActive('link'));
+            var hOn = editor.isActive('heading', { level: 1 }) || editor.isActive('heading', { level: 2 }) || editor.isActive('heading', { level: 3 });
+            headBtn.style.backgroundColor = hOn ? 'var(--primary-color)' : '';
+            headBtn.style.color = hOn ? 'white' : '';
+        }
+        editor.on('selectionUpdate', updateActive);
+        editor.on('transaction', updateActive);
+        updateActive();
+
+        var editorRoot = editorEl.querySelector('.ProseMirror');
+        if (editorRoot) {
+            editorRoot.setAttribute('dropzone', 'copy');
+            editorRoot.addEventListener('dragover', function (e) { e.preventDefault(); });
+            editorRoot.addEventListener('drop', function (e) {
+                e.preventDefault();
+                var f = e.dataTransfer.files[0];
+                if (f && f.type.startsWith('image/')) uploadImageToWorker(f);
+            });
+            setupImageToolbar(editorRoot, editor);
+            setupSpoilerTitleEdit(editorRoot, editor);
+            setupEmoticonAutocomplete(editor, editorRoot);
+        }
+
+        function setupImageToolbar(root, ed) {
+            var scrollContainer = root.parentNode;
+
+            var toolbarEl = document.createElement('div');
+            toolbarEl.className = 'editor-image-toolbar';
+            toolbarEl.style
+.display = 'none';
+
+            var nsfwB = document.createElement('button');
+            nsfwB.type = 'button'; nsfwB.className = 'editor-image-nsfw-btn';
+            nsfwB.innerHTML = '<i class="fa-regular fa-eye-slash" aria-hidden="true"></i>';
+            nsfwB.title = 'Mark as NSFW'; nsfwB.setAttribute('aria-label', 'Toggle NSFW');
+
+            var editB = document.createElement('button');
+            editB.type = 'button'; editB.className = 'editor-image-edit-btn';
+            editB.innerHTML = '<i class="fa-regular fa-pen" aria-hidden="true"></i>';
+            editB.title = 'Edit image'; editB.setAttribute('aria-label', 'Edit image');
+
+            var delB = document.createElement('button');
+            delB.type = 'button'; delB.className = 'editor-image-delete-btn';
+            delB.innerHTML = '<i class="fa-regular fa-trash-can" aria-hidden="true"></i>';
+            delB.title = 'Delete image'; delB.setAttribute('aria-label', 'Delete image');
+
+            toolbarEl.appendChild(nsfwB); toolbarEl.appendChild(editB); toolbarEl.appendChild(delB);
+
+            scrollContainer.appendChild(toolbarEl);
+
+            [nsfwB, editB, delB].forEach(function (b) { b.addEventListener('mousedown', function (e) { e.preventDefault(); }); });
+
+            var hovered = null;
+            var hideTimer = null;
+
+            function isEligible(img) {
+                if (!img) return false;
+                if (img.classList.contains('twemoji')) return false;
+                if (img.classList.contains('ProseMirror-separator')) return false;
+                var src = img.getAttribute('src') || '';
+                if (!src) return false;
+                if (src.indexOf('twemoji') !== -1) return false;
+                var alt = img.getAttribute('alt') || '';
+                if (alt.startsWith(':') && alt.endsWith(':')) return false;
+                if (img.closest('.link-preview-card, .simple-link, .modern-embedded-link')) return false;
+                if (img.closest('.ff-upload-placeholder')) return false;
+                return true;
+            }
+
+            function position(img) {
+                var r = img.getBoundingClientRect();
+                var rootRect = scrollContainer.getBoundingClientRect();
+                var w = toolbarEl.offsetWidth || 108;
+                var h = toolbarEl.offsetHeight || 32;
+
+                var top = (r.top - rootRect.top) + scrollContainer.scrollTop + 6;
+                var left = (r.right - rootRect.left) + scrollContainer.scrollLeft - w - 8;
+
+                toolbarEl.style.top = Math.max(4, top) + 'px';
+                toolbarEl.style.left = Math.max(4, left) + 'px';
+            }
+
+            function show(img) {
+                if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+                hovered = img;
+                var isN = img.getAttribute('data-nsfw') === 'true';
+                nsfwB.classList.toggle('is-active', isN);
+                toolbarEl.style.display = 'flex';
+                position(img);
+            }
+
+            function hide() {
+                if (hideTimer) clearTimeout(hideTimer);
+                hideTimer = setTimeout(function () { toolbarEl.style.display = 'none'; hovered = null; }, 120);
+            }
+
+            function resolve(img) {
+                if (!img) return null;
+                var view = ed.view;
+                var pos;
+                try { pos = view.posAtDOM(img, 0); } catch (e) { return null; }
+                var $pos = view.state.doc.resolve(pos);
+                if ($pos.nodeAfter && $pos.nodeAfter.type.name === 'image') return { node: $pos.nodeAfter, pos: pos };
+                if ($pos.nodeBefore && $pos.nodeBefore.type.name === 'image') return { node: $pos.nodeBefore, pos: pos - $pos.nodeBefore.nodeSize };
+                return null;
+            }
+
+            root.addEventListener('mouseover', function (e) {
+                var img = e.target.closest('img');
+                if (isEligible(img)) show(img);
+            });
+            root.addEventListener('click', function (e) {
+                var img = e.target.closest('img');
+                if (!isEligible(img)) return;
+                show(img);
+                if (hideTimer) clearTimeout(hideTimer);
+                hideTimer = setTimeout(function () { if (!toolbarEl.matches(':hover')) { toolbarEl.style.display = 'none'; hovered = null; } }, 4000);
+            });
+            root.addEventListener('mouseout', function (e) {
+                var img = e.target.closest('img');
+                if (!img || img !== hovered) return;
+                if (toolbarEl.contains(e.relatedTarget)) return;
+                var next = e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest('img');
+                if (next === img) return;
+                hide();
+            });
+            toolbarEl.addEventListener('mouseenter', function () { if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; } });
+            toolbarEl.addEventListener('mouseleave', function () { if (hovered) hide(); });
+
+            nsfwB.addEventListener('click', function (e) {
+                e.preventDefault(); e.stopPropagation();
+                if (!hovered) return;
+                var r = resolve(hovered); if (!r) return;
+                ed.view.dispatch(ed.view.state.tr.setNodeMarkup(r.pos, undefined, Object.assign({}, r.node.attrs, { nsfw: !r.node.attrs.nsfw })));
+                toolbarEl.style.display = 'none'; hovered = null;
+            });
+            editB.addEventListener('click', function (e) {
+                e.preventDefault(); e.stopPropagation();
+                if (!hovered) return;
+                var r = resolve(hovered); if (!r) return;
+                showImageEditModal(r.node.attrs.alt || '', r.node.attrs.size || null, function (alt, size) {
+                    ed.view.dispatch(ed.view.state.tr.setNodeMarkup(r.pos, undefined, Object.assign({}, r.node.attrs, { alt: alt || 'image', size: size })));
+                }, ed);
+                toolbarEl.style.display = 'none'; hovered = null;
+            });
+            delB.addEventListener('click', function (e) {
+                e.preventDefault(); e.stopPropagation();
+                if (!hovered) return;
+                var r = resolve(hovered); if (!r) return;
+                ed.view.dispatch(ed.view.state.tr.delete(r.pos, r.pos + r.node.nodeSize));
+                toolbarEl.style.display = 'none'; hovered = null;
+            });
+
+            ed.on('transaction', function () {
+                if (!hovered) return;
+                if (!document.body.contains(hovered)) { if (hideTimer) clearTimeout(hideTimer); toolbarEl.style.display = 'none'; hovered = null; }
+            });
+            ed.on('blur', function () { toolbarEl.style.display = 'none'; hovered = null; });
+        }
+
+        function setupSpoilerTitleEdit(root, ed) {
+            root.addEventListener('mousedown', function (e) {
+                if (e.button !== 0) return;
+                var spoiler = e.target.closest('div.spoiler');
+                if (!spoiler) return;
+                var rect = spoiler.getBoundingClientRect();
+                if ((e.clientY - rect.top) > 60) return;
+                e.preventDefault(); e.stopPropagation();
+                var pos;
+                try { pos = ed.view.posAtDOM(spoiler, 0); } catch (err) { return; }
+                var $pos = ed.state.doc.resolve(pos);
+                var spPos = null;
+                for (var d = $pos.depth; d > 0; d--) {
+                    if ($pos.node(d).type.name === 'spoiler') { spPos = $pos.before(d); break; }
+                }
+                if (spPos === null) return;
+                var node = ed.state.doc.nodeAt(spPos);
+                if (!node) return;
+                showSpoilerTitleModal(node.attrs.title || '', function (title) {
+                    ed.view.dispatch(ed.state.tr.setNodeMarkup(spPos, undefined, Object.assign({}, node.attrs, { title: title || null })));
+                }, ed);
+            }, true);
+        }
+
+        function setupEmoticonAutocomplete(ed, root) {
+            var popup = null, items = [], sel = 0, itemEls = [], query = '';
+
+            function close() {
+                if (popup) { popup.remove(); popup = null; }
+                items = []; itemEls = []; sel = 0; query = '';
+            }
+            function ensurePopup() {
+                if (!popup) {
+                    popup = document.createElement('div');
+                    popup.className = 'mention-suggestions emoticon-suggestions';
+                    popup.setAttribute('role', 'listbox');
+                    document.body.appendChild(popup);
+                }
+                return popup;
+            }
+            function positionPopup() {
+                if (!popup) return;
+                try {
+                    var c = ed.view.coordsAtPos(ed.state.selection.from);
+                    popup.style.left = (c.left + window.pageXOffset) + 'px';
+                    popup.style.top = (c.bottom + window.pageYOffset + 4) + 'px';
+                } catch (e) {}
+            }
+            function updateSel() { itemEls.forEach(function (el, i) { el.classList.toggle('is-selected', i === sel); }); }
+            function build() {
+                if (!popup) return;
+                popup.innerHTML = '';
+                itemEls = [];
+                items.forEach(function (item) {
+                    var el = document.createElement('button');
+                    el.type = 'button'; el.className = 'mention-suggestion-item'; el.setAttribute('role', 'option');
+                    var img = document.createElement('img');
+                    img.className = 'emoticon-suggestion-icon';
+                    img.src = TWEMOJI_BASE + emojiToCodePoint(item.emoji) + '.svg';
+                    img.alt = item.emoji; img.loading = 'lazy';
+                    img.onerror = function () { var s = document.createElement('span'); s.className = 'emoticon-suggestion-icon'; s.textContent = item.emoji; this.replaceWith(s); };
+                    el.appendChild(img);
+                    var lbl = document.createElement('span');
+                    lbl.className = 'mention-suggestion-name';
+                    lbl.textContent = ':' + item.name;
+                    el.appendChild(lbl);
+                    el.addEventListener('mousedown', function (e) { e.preventDefault(); commit(item); });
+                    itemEls.push(el); popup.appendChild(el);
+                });
+                popup.style.display = 'block';
+                updateSel();
+            }
+            function trigger() {
+                var s = ed.state.selection;
+                if (!s || !s.empty) return null;
+                var from = s.from;
+                var start = Math.max(0, from - 80);
+                var text = ed.state.doc.textBetween(start, from, '\n', '\uFFFC');
+                var m = text.match(/(^|\s):([a-zA-Z0-9_+\-]*)$/);
+                return m ? { query: m[2] } : null;
+            }
+            function refresh() {
+                var t = trigger();
+                if (!t) { close(); return; }
+                var q = t.query.toLowerCase();
+                var matches = [];
+                Object.keys(EMOJI_NAME_MAP).forEach(function (n) {
+                    if (n.indexOf(q) === 0) matches.push({ name: n, emoji: EMOJI_NAME_MAP[n] });
+                });
+                if (matches.length === 0) { close(); return; }
+                matches.sort(function (a, b) {
+                    var ae = a.name === q ? 0 : 1;
+                    var be = b.name === q ? 0 : 1;
+                    if (ae !== be) return ae - be;
+                    return a.name.localeCompare(b.name);
+                });
+                items = matches.slice(0, 25); sel = 0; query = t.query;
+                ensurePopup(); build(); positionPopup();
+            }
+            function commit(item) {
+                if (!item) return;
+                var from = ed.state.selection.from;
+                var triggerStart = from - query.length - 1;
+                var cp = emojiToCodePoint(item.emoji);
+                ed.chain().focus().deleteRange({ from: triggerStart, to: from }).insertContent({
+                    type: 'emoji',
+                    attrs: { src: TWEMOJI_BASE + cp + '.svg', alt: item.emoji, loading: 'lazy', decoding: 'async', width: 24, height: 24 }
+                }).run();
+                pushEmojiRecent(item.emoji);
+                close();
+            }
+            root.addEventListener('keydown', function (e) {
+                if (!popup) return;
+                if (e.ctrlKey || e.metaKey || e.altKey) return;
+                if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); return; }
+                if (e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); sel = (sel + 1) % items.length; updateSel(); return; }
+                if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); sel = (sel - 1 + items.length) % items.length; updateSel(); return; }
+                if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); commit(items[sel]); return; }
+                if (e.key === ' ') close();
+            }, true);
+            ed.on('update', refresh);
+            ed.on('selectionUpdate', refresh);
+            ed.on('blur', function () {
+                setTimeout(function () {
+                    if (document.activeElement !== root && !(popup && popup.contains(document.activeElement))) close();
+                }, 0);
+            });
+        }
+
+        function updateSendState() {
+            if (!submitBtn) return;
+            if (submitBtn.hasAttribute('data-saving')) { submitBtn.disabled = true; return; }
+
+            var empty = editorContentIsEmpty(editor.getHTML());
+            var hasPlaceholder = false;
+            editor.state.doc.descendants(function (n) {
+                if (n.type.name === 'imageUploadPlaceholder') { hasPlaceholder = true; return false; }
+                return true;
+            });
+
+            var metaReady = true;
+            if (opts.metaSection && typeof opts.metaSection.isReady === 'function') {
+                metaReady = opts.metaSection.isReady();
+            }
+
+            var sendReady = !empty && !hasPlaceholder && metaReady;
+            submitBtn.disabled = !sendReady;
+            submitBtn.setAttribute('aria-disabled', String(!sendReady));
+            if (sendReady) {
+                submitBtn.removeAttribute('title');
+            } else {
+                var why = hasPlaceholder ? 'Finish or remove the image placeholder'
+                    : empty            ? 'Write something before submitting'
+                    : !metaReady       ? 'Add a topic title'
+                    :                    'Cannot submit yet';
+                submitBtn.setAttribute('title', why);
+            }
+
+            if (previewBtn) {
+                var previewReady = !empty;
+                previewBtn.disabled = !previewReady;
+                previewBtn.setAttribute('aria-disabled', String(!previewReady));
+                if (previewReady) previewBtn.removeAttribute('title');
+                else previewBtn.setAttribute('title', 'Write something to preview it');
+            }
+
+            if (empty && previewArea && previewArea.style.display !== 'none') {
+                previewArea.style.display = 'none';
+            }
+        }
+
+        previewBtn.onclick = function () {
+            if (!editorRef.current || editorContentIsEmpty(editorRef.current.getHTML())) return;
+            previewArea.style.display = 'block';
+            updateLivePreview();
+            previewArea.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        };
+
+        submitBtn.onclick = function (e) {
+            e.preventDefault();
+            if (!editorRef.current) return;
+            if (submitBtn.hasAttribute('data-saving')) return;          // already posting
+            if (editorContentIsEmpty(editorRef.current.getHTML())) return;
+            syncToLegacyNow();                                           // flush the debounced sync
+            var sig = document.getElementById('enablesig');
+            var trk = document.getElementById('track_topic');
+            if (sig) sig.checked = true;
+            if (trk) trk.checked = true;
+
+            // Fast edit saves over fetch and manages its own "Saving…" state
+            // (and restores its own label), so it keeps its original flow.
+            if (opts.mode === 'fastedit') {
+                if (opts.onSubmit) opts.onSubmit();
+                return;
+            }
+
+            // Posting state: the native submit navigates away, so without this a
+            // double click (or Ctrl+Enter twice) can send the post twice.
+            var originalLabel = submitBtn.innerHTML;
+            function restoreSubmit() {
+                submitBtn.removeAttribute('data-saving');
+                submitBtn.removeAttribute('aria-busy');
+                submitBtn.innerHTML = originalLabel;
+                updateSendState();
+            }
+            submitBtn.setAttribute('data-saving', '1');
+            submitBtn.setAttribute('aria-busy', 'true');
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<i class="fa-regular fa-spinner fa-spin" aria-hidden="true"></i> Posting…';
+
+            var aborted = false;
+            try {
+                if (opts.onSubmit && opts.onSubmit() === false) aborted = true;   // e.g. title validation failed
+            } catch (err) {
+                console.error('[EditorModule] Submit failed:', err);
+                aborted = true;
+            }
+            if (aborted) { restoreSubmit(); return; }
+
+            // If the page is still here shortly after (blocked submit, or restored
+            // from the back/forward cache), give the button back.
+            var restoreTimer = setTimeout(restoreSubmit, 15000);
+            window.addEventListener('pageshow', function onShow(ev) {
+                if (!ev.persisted) return;
+                clearTimeout(restoreTimer);
+                window.removeEventListener('pageshow', onShow);
+                restoreSubmit();
+            });
+        };
+
+        if (cancelBtn) {
+            cancelBtn.onclick = function (e) {
+                e.preventDefault();
+                if (opts.mode === 'full' && isDirty() &&
+                    !window.confirm('Discard your changes?')) return;
+                if (editorRef.current) {
+                    editorRef.current.destroy();
+                    editorRef.current = null;
+                }
+                if (opts.onCancel) opts.onCancel();
+            };
+        }
+
+        updateSendState();
+
+        // Leaving the full composer (new topic / edit opening post / send page)
+        // with unposted changes asks first. Replies and fast edits are covered by
+        // the forum's own draft, so they are not affected.
+        if (opts.mode === 'full') {
+            addGlobalListener(window, 'beforeunload', function (ev) {
+                if (submitBtn && submitBtn.hasAttribute('data-saving')) return;
+                if (!isDirty()) return;
+                ev.preventDefault();
+                ev.returnValue = '';
+            });
+        }
+
+        host.__editorInstance = editor;
+host.__editorSync = function () {
+    if (!editor) return '';
+
+    var html = editor.getHTML();
+    if (editorContentIsEmpty(html)) return '';
+
+    var synced = htmlToLegacy(html);
+    if (document.body && document.body.id === 'send') {
+        synced = wrapHashtagsInSendMarkup(synced);
+    }
+
+    return synced;
+};
+        
+        host.__editorDestroy = function () {
+            if (_syncTimer) { clearTimeout(_syncTimer); _syncTimer = null; }
+            if (editor) {
+                try { editor.destroy(); } catch (e) {}
+            }
+            if (host.__dockObserver) {
+                host.__dockObserver.disconnect();
+                host.__dockObserver = null;
+            }
+            if (typeof host.__dockCleanup === 'function') {
+                host.__dockCleanup();
+            }
+        };
+    }
+
+    function ensureToastContainer() {
+        var c = document.getElementById('editor-toasts');
+        if (!c) {
+            c = document.createElement('div');
+            c.id = 'editor-toasts';
+            c.setAttribute('aria-live', 'polite');
+            c.style.cssText = 'position:fixed;bottom:var(--space-lg);right:var(--space-lg);z-index:100000;display:flex;flex-direction:column;gap:var(--space-xs);pointer-events:none;';
+            document.body.appendChild(c);
+        }
+        return c;
+    }
+
+    function showToast(msg, type) {
+        type = type || 'info';
+        var color = 'var(--success-color)';
+        var icon = 'fa-regular fa-circle-check';
+        if (type === 'error') { color = 'var(--danger-color)'; icon = 'fa-regular fa-circle-exclamation'; }
+        else if (type === 'warning') { color = 'var(--warning-color)'; icon = 'fa-regular fa-triangle-exclamation'; }
+
+        var t = document.createElement('div');
+        t.setAttribute('role', 'status');
+        t.style.cssText = 'display:flex;align-items:center;gap:var(--space-sm);padding:var(--pad-3) var(--pad-5);background:var(--surface-color);color:var(--text-primary);border:1px solid var(--border-color);border-left-width:3px;border-left-color:' + color + ';border-radius:var(--radius);box-shadow:var(--shadow-lg);font-family:var(--font-primary);font-size:var(--text-sm);max-width:360px;pointer-events:auto;opacity:0;transform:translateY(8px);transition:opacity .2s ease,transform .2s ease;';
+        t.innerHTML = '<i class="' + icon + '" aria-hidden="true" style="color:' + color + ';"></i><span style="flex:1;">' + escapeHtml(msg) + '</span>';
+        ensureToastContainer().appendChild(t);
+        requestAnimationFrame(function () { t.style.opacity = '1'; t.style.transform = 'translateY(0)'; });
+        setTimeout(function () {
+            t.style.opacity = '0'; t.style.transform = 'translateY(8px)';
+            setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 250);
+        }, 3000);
+    }
+
+    // Submits the legacy form.
+    // body#send: click the forum's own submit button, so the click/submit events
+    // fire (HashTags plugin etc.) and submit_post=<value> is part of the request.
+    // Everywhere else: unchanged behaviour (programmatic form.submit()).
+    function submitLegacyForm(form, button) {
+        if (document.body && document.body.id === 'send' && button) {
+            button.disabled = false;
+            button.click();
+            return;
+        }
+        if (form && form instanceof HTMLFormElement) {
+            try { HTMLFormElement.prototype.submit.call(form); }
+            catch (e) { form.submit(); }
+        } else if (button) {
+            button.click();
+        }
+    }
+
+    async function buildFastReplyEditor() {
+        var legacySend = document.querySelector('.fast.send');
+        if (!legacySend) return;
+        if (document.getElementById('modern-editor-fastreply')) return;
+
+        var legacyPost = document.getElementById('Post');
+        var legacyForm = window.REPLIER || (legacyPost ? legacyPost.form : null);
+        var legacySubmit = document.querySelector('input[name="sub-mit"]');
+
+        var legacyHtml = legacyPost ? legacyPost.value : '';
+
+        var draftKey = null;
+        if (legacyPost) {
+            var onkeyup = legacyPost.getAttribute('onkeyup') || '';
+            var dm = onkeyup.match(/localStorage\.setItem\(['"]([^'"]+)['"]/);
+            if (dm) draftKey = dm[1];
+        }
+
+        function persistDraft(legacy) {
+            if (!draftKey) return;
+            try {
+                var trimmed = (legacy || '').trim();
+                if (trimmed) localStorage.setItem(draftKey, trimmed);
+                else localStorage.removeItem(draftKey);
+            } catch (e) {}
+        }
+
+        var container = document.createElement('div');
+        container.id = 'modern-editor-fastreply';
+        container.className = 'modern-editor-container modern-editor-container--reply';
+
+        var insertAfter = document.getElementById('modern-pagination');
+        var wrapper = document.getElementById('modern-forum-wrapper');
+
+        if (insertAfter && insertAfter.parentNode) {
+            insertAfter.parentNode.insertBefore(container, insertAfter.nextSibling);
+        } else if (wrapper) {
+            wrapper.appendChild(container);
+        } else {
+            document.body.appendChild(container);
+        }
+
+        var anchorEl = document.getElementById('fastreply');
+        if (anchorEl) {
+            var anchorNode = (anchorEl.parentElement && anchorEl.parentElement.classList.contains('anchor'))
+                ? anchorEl.parentElement
+                : anchorEl;
+            container.parentNode.insertBefore(anchorNode, container);
+        }
+
+        try {
+            await buildEditorInto(container, {
+                mode: 'reply',
+                initialHtml: await legacyToHtmlAsync(legacyHtml),
+                placeholder: 'Write your reply…',
+                headerLabel: 'Replying as:',
+                submitLabel: 'Post reply',
+                onSync: function (legacy) {
+                    if (legacyPost) legacyPost.value = legacy;
+                    persistDraft(legacy);
+                },
+                onSubmit: function () {
+                    var sig = document.getElementById('enablesig');
+                    var trk = document.getElementById('track_topic');
+                    if (sig) sig.checked = true;
+                    if (trk) trk.checked = true;
+                    if (legacySubmit) legacySubmit.disabled = false;
+                    // The page we land on after posting must not read a stale cached topic.
+                    try { if (globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.markDirty) globalThis.ForumApiPrefetch.markDirty(); } catch (e) {}
+                    submitLegacyForm(legacyForm, legacySubmit);
+                }
+            });
+
+            if (window.location.hash === '#fastreply') {
+                setTimeout(function () {
+                    container.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }, 100);
+            }
+
+            console.log('[EditorModule] Fast reply editor built');
+        } catch (err) {
+            console.error('[EditorModule] Fast reply build failed:', err);
+            container.innerHTML = '<div style="color:red;padding:1rem;">Editor failed to load. <button onclick="location.reload()">Reload</button></div>';
+        }
+    }
+
+async function buildFullEditor() {
+    var legacySend = document.querySelector('.send');
+    if (!legacySend) return;
+    if (document.getElementById('modern-editor-full')) return;
+
+    var legacyPost   = document.getElementById('Post');
+    var legacyForm   = window.REPLIER || (legacyPost ? legacyPost.form : null);
+    var legacySubmit = (legacyForm && legacyForm.querySelector('input[type="submit"][name="submit_post"]')) ||
+                       document.querySelector('input[name="submit_post"]');
+    var legacyHtml   = legacyPost ? legacyPost.value : '';
+
+    // Detect whether this is a topic composer (create / edit OP)
+    // versus a plain send form. #TopicTitle is unique to the topic
+    // composer; reply forms and the reply-edit form don't carry it.
+    var metaSection  = null;
+    var composerMode = null;
+    if (legacyForm && legacyForm.querySelector('#TopicTitle')) {
+        var codeInput = legacyForm.querySelector('input[name="CODE"]');
+        var codeValue = codeInput ? codeInput.value : '01';
+        composerMode = (codeValue === '09') ? 'edit' : 'create';
+        metaSection = buildTopicMetaSection({ legacyForm: legacyForm, mode: composerMode });
+    }
+
+    var container = document.createElement('div');
+    container.id = 'modern-editor-full';
+    container.className = 'modern-editor-container modern-editor-container--full';
+
+    var summary = document.getElementById('modern-summary-container');
+    var wrapper = document.getElementById('modern-forum-wrapper');
+    if (summary && summary.parentNode) {
+        summary.parentNode.insertBefore(container, summary);
+    } else if (wrapper) {
+        wrapper.appendChild(container);
+    } else {
+        document.body.appendChild(container);
+    }
+
+    var sig = document.getElementById('enablesig');
+    var trk = document.getElementById('track_topic');
+    if (sig) sig.checked = true;
+    if (trk) trk.checked = true;
+
+    try {
+        await buildEditorInto(container, {
+            mode: 'full',
+            initialHtml: await legacyToHtmlAsync(legacyHtml),
+            placeholder:
+                composerMode === 'edit' ? 'Edit your post…' :
+                composerMode === 'create' ? 'Write your opening post…' :
+                'Write your post…',
+            headerLabel:
+                composerMode === 'edit' ? 'Editing as:' :
+                composerMode === 'create' ? 'Writing as:' :
+                'Writing as:',
+            submitLabel:
+                composerMode === 'edit' ? 'Save changes' :
+                composerMode === 'create' ? 'Post new topic' :
+                'Submit post',
+            metaSection: metaSection,
+            onCancel: composerMode ? function () { history.back(); } : null,
+            onSync: function (legacy) {
+                if (legacyPost) legacyPost.value = legacy;
+            },
+            onSubmit: function () {
+                // Validate meta fields before submitting
+                if (metaSection && typeof metaSection.validate === 'function') {
+                    if (!metaSection.validate()) return false;
+                }
+                if (metaSection && typeof metaSection.flush === 'function') {
+                    metaSection.flush();
+                }
+
+                // Ensure the latest wrapped markup is written to #Post right before submit
+                var synced = '';
+                if (typeof container.__editorSync === 'function') {
+                    synced = container.__editorSync();
+                }
+                if (legacyPost && typeof synced === 'string') {
+                    legacyPost.value = synced;
+                }
+
+                var s2 = document.getElementById('enablesig');
+                var t2 = document.getElementById('track_topic');
+                if (s2) s2.checked = true;
+                if (t2) t2.checked = true;
+                if (legacySubmit) legacySubmit.disabled = false;
+
+                // The page we land on after posting must not read a stale cached topic.
+                try {
+                    if (globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.markDirty) {
+                        globalThis.ForumApiPrefetch.markDirty();
+                    }
+                } catch (e) {}
+
+                submitLegacyForm(legacyForm, legacySubmit);
+            }
+        });
+        console.log('[EditorModule] Full editor built' +
+            (composerMode ? ' (topic ' + composerMode + ')' : ''));
+    } catch (err) {
+        console.error('[EditorModule] Full editor build failed:', err);
+        container.innerHTML =
+            '<div style="color:red;padding:1rem;">Editor failed to load. ' +
+            '<button onclick="location.reload()">Reload</button></div>';
     }
 }
 
-// ---- Global fix after page load and also when DOM is ready ----
-(function() {
-    function runFix() {
-        if (window.ForumPostsModule && typeof window.ForumPostsModule.fixBrokenWeservImages === 'function') {
-            setTimeout(window.ForumPostsModule.fixBrokenWeservImages, 100);
+    function findPostContent(scope) {
+        if (!scope) return null;
+        return scope.querySelector('.right.Item table.color') ||
+               scope.querySelector('td.Item table.color') ||
+               scope.querySelector('.color');
+    }
+
+    function findEditLink(postEl) {
+        if (!postEl) return null;
+        return postEl.querySelector('.mini_buttons > a[href*="act=Post&CODE=08"]') ||
+               postEl.querySelector('a[href*="act=Post&CODE=08"]');
+    }
+
+    function cleanupFastEditEntry(entry) {
+        if (!entry) return;
+
+        if (entry.contentArea) {
+            entry.contentArea.style.display = '';
+            entry.contentArea = null;
+        }
+
+        var container = entry.container;
+        if (container && container.parentNode) {
+            if (typeof container.__editorDestroy === 'function') {
+                try { container.__editorDestroy(); } catch (e) {}
+            } else if (container.__editorInstance && !container.__editorInstance.isDestroyed) {
+                try { container.__editorInstance.destroy(); } catch (e) {}
+            }
+            container.remove();
+        }
+
+        if (entry.modernCard) {
+            entry.modernCard.classList.remove('is-being-edited');
+            entry.modernCard.classList.remove('is-fast-editing');
+        }
+        if (entry.legacyPost && entry.legacyPost.classList.contains('is-being-edited')) {
+            entry.legacyPost.classList.remove('is-being-edited');
         }
     }
-    if (document.readyState === 'complete') {
-        runFix();
-    } else {
-        window.addEventListener('load', runFix);
+
+    async function startFastEdit(postEl) {
+        if (!postEl) return;
+
+        var existing = _activeFastEdits.get(postEl);
+        if (existing) {
+            if (existing.state === 'active') focusFastEdit(postEl);
+            return;
+        }
+
+        var postId = (postEl.id || '').replace(/^ee/, '');
+        if (!postId) return;
+
+        var others = [];
+        _activeFastEdits.forEach(function (_entry, pe) {
+            if (pe !== postEl) others.push(pe);
+        });
+        others.forEach(function (pe) { cancelFastEdit(pe); });
+
+        var entry = {
+            state: 'pending',
+            controller: new AbortController(),
+            container: null,
+            modernCard: null,
+            legacyPost: null,
+            contentArea: null,
+            pageCharset: null
+        };
+        _activeFastEdits.set(postEl, entry);
+
+        function isStillPending() {
+            return entry.state === 'pending' && _activeFastEdits.get(postEl) === entry;
+        }
+
+        var editLink = findEditLink(postEl);
+        if (!editLink) {
+            _activeFastEdits.delete(postEl);
+            showToast('Edit link not found on this post', 'error');
+            return;
+        }
+
+        var html;
+        var pageCharset = 'utf-8';
+        try {
+            var decoded = await fetchHtmlDecoded(editLink.href, {
+                credentials: 'include',
+                signal: entry.controller.signal
+            });
+            html = decoded.text;
+            pageCharset = decoded.charset;
+        } catch (err) {
+            _activeFastEdits.delete(postEl);
+            if (err && err.name === 'AbortError') return;
+            console.error('[EditorModule] Fast edit load failed:', err);
+            showToast('Could not load the editor', 'error');
+            return;
+        }
+        entry.pageCharset = pageCharset;
+
+        if (!isStillPending()) return;
+
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        var form = doc.querySelector('form[name="REPLIER"]');
+        var postArea = form && form.querySelector('#Post');
+        if (!form || !postArea) {
+            _activeFastEdits.delete(postEl);
+            showToast('Session expired — please log in again', 'error');
+            return;
+        }
+
+        var bbcode = postArea.value || '';
+
+// Collect EVERY named form field, not just hidden inputs.
+//
+// Reply-edit forms only carry hidden fields, so the previous
+// input[type="hidden"] selector was sufficient for them.
+//
+// OP-edit forms are topic-edit forms in disguise: they carry
+// TopicTitle, TopicDesc, PollTitle, POLL_0..2, allow_multi,
+// allow_view, allow_del, pollonly, submit_post — all of which
+// the server requires for a topic-edit save. Dropping them
+// makes CODE=09 fail validation and re-render the edit page,
+// which is what "Save failed" was really reporting.
+var fields = {};
+form.querySelectorAll('input[name], textarea[name], select[name]').forEach(function (el) {
+    var name = el.name;
+    if (!name) return;
+    if (el.tagName === 'INPUT') {
+        if (el.type === 'submit' || el.type === 'image' ||
+            el.type === 'file' || el.type === 'button' ||
+            el.type === 'reset') return;
+        if (el.type === 'checkbox' || el.type === 'radio') {
+            if (el.checked) fields[name] = el.value;
+            return;
+        }
     }
-})()
+    if (el.tagName === 'SELECT' && el.multiple) {
+        fields[name] = Array.from(el.selectedOptions)
+            .map(function (o) { return o.value; })
+            .join(',');
+        return;
+    }
+    fields[name] = el.value;
+});
+
+// Include the submit button. The browser sends it natively on a
+// real form submission and the server dispatches on it:
+//   reply-edit → sub-mit
+//   OP-edit    → submit_post
+var submitBtn = form.querySelector('input[type="submit"][name], button[type="submit"][name]');
+if (submitBtn) fields[submitBtn.name] = submitBtn.value || '1';
+
+        var initialHtml = '';
+        if (bbcode.trim()) {
+            try {
+                initialHtml = await legacyToHtmlAsync(bbcode);
+            } catch (e) {
+                console.warn('[EditorModule] legacyToHtmlAsync failed:', e);
+                initialHtml = '';
+            }
+        }
+
+        if (!isStillPending()) return;
+
+        entry.modernCard = document.querySelector(
+            '.post-card[data-original-id="' + postEl.id + '"]'
+        );
+
+        var container = document.createElement('div');
+        container.className = 'modern-editor-container modern-editor-container--fastedit';
+        entry.container = container;
+
+        if (entry.modernCard && entry.modernCard.parentNode) {
+            var contentArea = entry.modernCard.querySelector('.post-content');
+            if (contentArea) {
+                entry.contentArea = contentArea;
+                contentArea.style.display = 'none';
+                entry.modernCard.classList.add('is-fast-editing');
+                contentArea.parentNode.insertBefore(container, contentArea.nextSibling);
+            } else {
+                entry.modernCard.classList.add('is-being-edited');
+                entry.modernCard.parentNode.insertBefore(container, entry.modernCard.nextSibling);
+            }
+        } else {
+            entry.legacyPost = postEl;
+            postEl.classList.add('is-being-edited');
+            postEl.parentNode.insertBefore(container, postEl.nextSibling);
+        }
+
+        try {
+            await buildEditorInto(container, {
+                mode: 'fastedit',
+                initialHtml: initialHtml,
+                placeholder: 'Edit your post…',
+                hideHeader: true,
+                submitLabel: 'Save changes',
+                onCancel: function () {
+                    _activeFastEdits.delete(postEl);
+                    cleanupFastEditEntry(entry);
+                },
+                onSubmit: async function () {
+                    var editorInst = container.__editorInstance;
+                    if (!editorInst) return;
+
+                    var submitBtn = container.querySelector('.modern-editor-submit-btn');
+                    var origLabel = submitBtn ? submitBtn.innerHTML : '';
+                    if (submitBtn) {
+                        submitBtn.setAttribute('data-saving', '1');
+                        submitBtn.disabled = true;
+                        submitBtn.innerHTML = '<i class="fa-regular fa-spinner fa-spin"></i> Saving…';
+                    }
+
+                    var newBbcode = wrapHashtagsInLegacyHtml(htmlToLegacy(editorInst.getHTML()), 1);
+
+                    var body = new URLSearchParams();
+Object.keys(fields).forEach(function (k) {
+    body.set(k, fields[k]);
+});
+
+// Include the form's submit button — the browser does this natively,
+// and the server distinguishes reply-save from OP-save by its name.
+// Reply forms use sub-mit, OP edit forms use submit_post. Without it,
+// the OP save is silently rejected and re-renders the edit form.
+var formSubmit = form.querySelector('input[type="submit"][name], button[type="submit"][name]');
+if (formSubmit && formSubmit.name) {
+    body.set(formSubmit.name, formSubmit.value || '1');
+}
+
+// Add only what the form doesn't already provide. Don't clobber
+// hidden fields — the OP form's hidden CODE differs from the reply
+// form's, and forcing 09 breaks OP saves.
+if (!body.has('act'))       body.set('act', 'Post');
+if (!body.has('CODE'))      body.set('CODE', '09');
+if (!body.has('enablesig')) body.set('enablesig', '1');
+
+body.set('Post', newBbcode);
+
+                    var saveText;
+                    try {
+                        var saveCharset = entry.pageCharset || 'utf-8';
+                        var bodyString = buildFormBody(Array.from(body.entries()), saveCharset);
+                        var saveResp = await fetch('/', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=' + saveCharset },
+                            body: bodyString,
+                            credentials: 'include'
+                        });
+                        var saveBuf = await saveResp.arrayBuffer();
+                        saveText = decodeHtmlBuffer(saveBuf, saveResp.headers.get('content-type') || '').text;
+                    } catch (err) {
+                        if (submitBtn) {
+                            submitBtn.removeAttribute('data-saving');
+                            submitBtn.disabled = false;
+                            submitBtn.innerHTML = origLabel;
+                        }
+                        showToast('Save failed — network error', 'error');
+                        return;
+                    }
+
+                    var saveDoc = new DOMParser().parseFromString(saveText, 'text/html');
+                    var responsePost = saveDoc.getElementById(postEl.id);
+                    var newColor = findPostContent(responsePost);
+                    var liveColor = findPostContent(postEl);
+
+                    if (!newColor || !liveColor) {
+                        if (submitBtn) {
+                            submitBtn.removeAttribute('data-saving');
+                            submitBtn.disabled = false;
+                            submitBtn.innerHTML = origLabel;
+                        }
+                        showToast('Save failed — please try again', 'error');
+                        return;
+                    }
+
+                    liveColor.innerHTML = newColor.innerHTML;
+
+                    _activeFastEdits.delete(postEl);
+                    cleanupFastEditEntry(entry);
+                    showToast('Post updated', 'success');
+                    triggerPostReconversion();
+                }
+            });
+        } catch (err) {
+            console.error('[EditorModule] Fast edit build failed:', err);
+            _activeFastEdits.delete(postEl);
+            cleanupFastEditEntry(entry);
+            showToast('Failed to load editor', 'error');
+            return;
+        }
+
+        if (!isStillPending()) {
+            cleanupFastEditEntry(entry);
+            _activeFastEdits.delete(postEl);
+            return;
+        }
+
+        entry.state = 'active';
+    }
+
+    function cancelFastEdit(postEl) {
+        var entry = _activeFastEdits.get(postEl);
+        if (!entry) return false;
+        if (entry.controller) {
+            try { entry.controller.abort(); } catch (e) {}
+        }
+        cleanupFastEditEntry(entry);
+        _activeFastEdits.delete(postEl);
+        return true;
+    }
+
+    function isFastEditActive(postEl) {
+        var entry = _activeFastEdits.get(postEl);
+        return !!(entry && entry.state === 'active');
+    }
+
+    function focusFastEdit(postEl) {
+        var entry = _activeFastEdits.get(postEl);
+        if (!entry || entry.state !== 'active') return false;
+        var container = entry.container;
+        if (!container || !container.__editorInstance) return false;
+        try {
+            container.__editorInstance.commands.focus('end');
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function triggerPostReconversion() {
+    if (typeof window.ForumPostsModule === 'undefined') return;
+    try {
+        if (typeof window.ForumPostsModule.forceCacheBust === 'function') {
+            window.ForumPostsModule.forceCacheBust();
+        }
+        window.ForumPostsModule.reset();
+        window.ForumPostsModule.initialize();
+        console.log('[EditorModule] Post re-conversion triggered');
+    } catch (e) {
+        console.warn('[EditorModule] Post re-conversion failed:', e);
+    }
+}
+
+    function startQuote(postEl) {
+        _quoteQueue = _quoteQueue
+            .then(function () { return doStartQuote(postEl); })
+            .catch(function (err) {
+                console.warn('[EditorModule] Quote queue error:', err);
+            });
+        return _quoteQueue;
+    }
+
+    async function doStartQuote(postEl) {
+        if (!postEl) return;
+
+        var quoteLink =
+            postEl.querySelector('.mini_buttons a[href*="CODE=02"]') ||
+            postEl.querySelector('a[href*="CODE=02"]');
+
+        if (!quoteLink) {
+            showToast('Quote link not found on this post', 'error');
+            return;
+        }
+
+        var fastReplyHost = document.getElementById('modern-editor-fastreply');
+        if (!fastReplyHost || !fastReplyHost.__editorInstance) {
+            console.info('[EditorModule] Quote: falling back to full editor (no fast reply editor present)');
+            window.location.href = quoteLink.href;
+            return;
+        }
+
+        var bbcode;
+        try {
+            var decoded = await fetchHtmlDecoded(quoteLink.href, {
+                credentials: 'include'
+            });
+            var doc = new DOMParser().parseFromString(decoded.text, 'text/html');
+            var form = doc.querySelector('form[name="REPLIER"]');
+            var postArea = form && form.querySelector('#Post');
+            bbcode = postArea ? postArea.value : '';
+        } catch (err) {
+            console.warn('[EditorModule] Quote fetch failed:', err);
+            showToast('Could not load the quote', 'error');
+            return;
+        }
+
+        if (!bbcode || !bbcode.trim()) {
+            showToast('Quote came back empty', 'warning');
+            return;
+        }
+
+        var html;
+        try {
+            html = await legacyToHtmlAsync(bbcode);
+        } catch (err) {
+            console.warn('[EditorModule] Quote conversion failed:', err);
+            showToast('Could not convert the quote', 'error');
+            return;
+        }
+
+        var editorInst = fastReplyHost.__editorInstance;
+        try {
+            editorInst.chain().focus('end').insertContent(html).run();
+        } catch (err) {
+            console.warn('[EditorModule] Quote insert failed:', err);
+            showToast('Could not insert the quote', 'error');
+            return;
+        }
+
+        var docAfter = editorInst.state.doc;
+        var endPos = docAfter.content.size;
+        var lastBlock = docAfter.lastChild;
+
+        if (lastBlock && lastBlock.type.name === 'blockquote') {
+            editorInst.chain()
+                .insertContentAt(endPos, { type: 'paragraph' })
+                .setTextSelection(endPos + 1)
+                .focus()
+                .run();
+        } else if (lastBlock && lastBlock.type.name === 'paragraph') {
+            editorInst.chain()
+                .setTextSelection(endPos - 1)
+                .focus()
+                .run();
+        }
+
+        fastReplyHost.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        showToast('Quote added', 'success');
+    }
+
+    function startQuoteBatch(postEls) {
+        _quoteQueue = _quoteQueue
+            .then(function () { return doStartQuoteBatch(postEls); })
+            .catch(function (err) { console.warn('[EditorModule] Batch quote error:', err); });
+        return _quoteQueue;
+    }
+
+    async function doStartQuoteBatch(postEls) {
+        if (!postEls || postEls.length === 0) return;
+
+        var fastReplyHost = document.getElementById('modern-editor-fastreply');
+        if (!fastReplyHost || !fastReplyHost.__editorInstance) {
+            console.info('[EditorModule] Batch quote: no fast reply editor');
+            return;
+        }
+
+        // Fetch every quote in parallel. Each fetch returns the BBCode
+        // payload the legacy forum would have inserted into the reply
+        // textarea.
+        var fetches = postEls.map(function (postEl) {
+            var quoteLink =
+                postEl.querySelector('.mini_buttons a[href*="CODE=02"]') ||
+                postEl.querySelector('a[href*="CODE=02"]');
+            if (!quoteLink) return Promise.resolve(null);
+            return fetchHtmlDecoded(quoteLink.href, { credentials: 'include' })
+                .then(function (decoded) {
+                    var doc = new DOMParser().parseFromString(decoded.text, 'text/html');
+                    var form = doc.querySelector('form[name="REPLIER"]');
+                    var postArea = form && form.querySelector('#Post');
+                    return postArea ? postArea.value : null;
+                })
+                .catch(function () { return null; });
+        });
+
+        var bbcodeBlocks = (await Promise.all(fetches)).filter(function (b) {
+            return b && b.trim();
+        });
+        if (bbcodeBlocks.length === 0) return;
+
+        // Convert each to HTML through the existing pipeline.
+        var htmlBlocks = [];
+        for (var i = 0; i < bbcodeBlocks.length; i++) {
+            try {
+                htmlBlocks.push(await legacyToHtmlAsync(bbcodeBlocks[i]));
+            } catch (e) {
+                console.warn('[EditorModule] Quote conversion failed:', e);
+            }
+        }
+        if (htmlBlocks.length === 0) return;
+
+        // Insert everything in one transaction. Empty <p> between quotes
+        // gives the user a caret slot between blocks. TrailingEmbedParagraph
+        // and CustomBlockquote already handle the block boundaries.
+        var editorInst = fastReplyHost.__editorInstance;
+        var combined = htmlBlocks.join('<p></p>');
+        editorInst.chain().focus('end').insertContent(combined).run();
+
+        // Ensure a trailing paragraph so the user can type after the last
+        // quote without selecting the blockquote first.
+        var doc = editorInst.state.doc;
+        var last = doc.lastChild;
+        if (last && (last.type.name === 'blockquote' || last.type.name === 'paragraph')) {
+            var endPos = doc.content.size;
+            if (last.type.name === 'blockquote') {
+                editorInst.chain()
+                    .insertContentAt(endPos, { type: 'paragraph' })
+                    .setTextSelection(endPos + 1)
+                    .focus()
+                    .run();
+            } else if (last.content.size === 0) {
+                editorInst.chain()
+                    .setTextSelection(endPos - 1)
+                    .focus()
+                    .run();
+            }
+        }
+
+        // One scroll at the end — not N scrolls during the loop.
+        fastReplyHost.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        showToast(
+            htmlBlocks.length + ' ' + (htmlBlocks.length === 1 ? 'quote' : 'quotes') + ' inserted',
+            'success'
+        );
+    }
+
+    function registerObservers() {
+        if (!globalThis.forumObserver || typeof globalThis.forumObserver.register !== 'function') return;
+
+        try {
+            var id = globalThis.forumObserver.register({
+                id: 'editor-module-fastreply',
+                selector: '.fast.send',
+                priority: 'high',
+                pageTypes: ['topic'],
+                callback: function () { buildFastReplyEditor(); }
+            });
+            if (id) _observerIds.push(id);
+        } catch (e) { console.error('[EditorModule] observer (fastreply) failed:', e); }
+
+        try {
+            var id2 = globalThis.forumObserver.register({
+                id: 'editor-module-full',
+                selector: '.send',
+                priority: 'high',
+                pageTypes: ['send'],
+                callback: function () { buildFullEditor(); }
+            });
+            if (id2) _observerIds.push(id2);
+        } catch (e) { console.error('[EditorModule] observer (full) failed:', e); }
+    }
+
+        function initialize() {
+        if (isInitialized) return Promise.resolve();
+        if (!globalThis.forumObserver) {
+            console.error('[EditorModule] forumObserver not available');
+            return Promise.reject(new Error('forumObserver missing'));
+        }
+        isInitialized = true;
+
+        if (document.body.id === 'topic' || document.body.id === 'send') {
+            fetchCurrentUserData();
+        }
+
+        var promises = [];
+        if (document.body.id === 'topic' && document.querySelector('.fast.send')) {
+            promises.push(buildFastReplyEditor());
+        }
+        if (document.body.id === 'send' && document.querySelector('.send')) {
+            promises.push(buildFullEditor());
+        }
+
+        registerObservers();
+
+        return Promise.all(promises).then(function () {
+            console.log('[EditorModule] Initialized');
+        }).catch(function (err) {
+            console.error('[EditorModule] Initialization error:', err);
+        });
+    }
+
+    function reset() {
+        isInitialized = false;
+        _activeFastEdits.forEach(function (entry) {
+            if (entry && entry.controller) {
+                try { entry.controller.abort(); } catch (e) {}
+            }
+            cleanupFastEditEntry(entry);
+        });
+        _activeFastEdits.clear();
+        _observerIds.forEach(function (id) {
+            if (globalThis.forumObserver && typeof globalThis.forumObserver.unregister === 'function') {
+                try { globalThis.forumObserver.unregister(id); } catch (e) {}
+            }
+        });
+        _observerIds = [];
+        _boundHandlers.forEach(function (h) {
+            try { h.el.removeEventListener(h.type, h.handler, h.opts); } catch (e) {}
+        });
+        _boundHandlers = [];
+        if (_dropdownBackdrop && _dropdownBackdrop.parentNode) {
+            _dropdownBackdrop.parentNode.removeChild(_dropdownBackdrop);
+        }
+        _dropdownBackdrop = null;
+        _currentUserCache = null;
+    }
+
+   if (typeof window !== 'undefined') {
+        window.addEventListener('pageshow', function (e) {
+            if (e.persisted) _currentUserCache = null;
+        });
+    }
+
+    return {
+        initialize: initialize,
+        reset: reset,
+        startFastEdit: startFastEdit,
+        cancelFastEdit: cancelFastEdit,
+        isFastEditActive: isFastEditActive,
+        focusFastEdit: focusFastEdit,
+        startQuote: startQuote,
+        startQuoteBatch: startQuoteBatch
+    };
+})(
+    typeof ForumDOMUtils !== 'undefined' ? ForumDOMUtils : window.ForumDOMUtils,
+    typeof ForumEventBus !== 'undefined' ? ForumEventBus : window.ForumEventBus
+);
+
+if (typeof window !== 'undefined') {
+    window.EditorModule = EditorModule;
+    window.dispatchEvent(new CustomEvent('editor-module-ready'));
+}
