@@ -6255,7 +6255,6 @@ body#topic .post .fastedit > :not(.modern-editor-container--fastedit) {
   .modern-editor-container .modern-preview { margin: var(--space-sm) var(--pad-3); }
   .modern-editor-container--fastedit .modern-wysiwyg { max-height: 40vh; }
   .modern-editor-container--fastedit .modern-preview { margin: var(--space-sm) var(--pad-3); }
-}
   .modern-editor-toolbar {
     flex-wrap: nowrap;
     justify-content: flex-start;      /* must override the centered rule */
@@ -6269,8 +6268,7 @@ body#topic .post .fastedit > :not(.modern-editor-container--fastedit) {
   }
   .modern-editor-toolbar::-webkit-scrollbar { display: none; }
   .modern-editor-toolbar > * { flex: 0 0 auto; }
-  .modern-editor-btn { width: 2.5rem; height: 2.5rem; }
-
+  }
 /* ── Sticky Docked Editor ────────────────────────────────────────── */
 .modern-editor-dockable {
     transition: opacity 0.3s ease, transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
