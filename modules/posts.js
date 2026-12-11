@@ -957,13 +957,62 @@ function postProcessPreviewContent(el) {
         return { hasReactions, reactionCount, reactions };
     }
 
-    function getMaskedIp($post) {
-        const ipLink = $post.querySelector('.ip_address dd a');
-        if (!ipLink) return '';
-        const ip = ipLink.textContent.trim();
-        const parts = ip.split('.');
-        if (parts.length === 4) return parts[0] + '.' + parts[1] + '.' + parts[2] + '.xxx';
-        return ip;
+    // Staff-only IP (the server only includes it for admins and moderators).
+    // Returns { ip, href } or null. href is the forum's own lookup link when it
+    // has one, otherwise a RIPE lookup for the address.
+    function getPostIpInfo($post) {
+        const link = $post.querySelector('.ip_address dd a');
+        if (!link) return null;
+        const ip = link.textContent.trim();
+        // IPv4 or IPv6 only; anything else is not an address and is not shown
+        if (!/^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:]+:[0-9a-f:.]*)$/i.test(ip)) return null;
+        let href = link.getAttribute('href') || '';
+        if (!/^https?:\/\//i.test(href)) href = 'https://apps.db.ripe.net/db-web-ui/#/query?searchtext=' + encodeURIComponent(ip);
+        return { ip: ip, href: href };
+    }
+
+    // The address itself is not in the card until the button is pressed.
+    function buildPostIpHtml(info) {
+        if (!info) return '';
+        return '<div class="post-ip">' +
+            '<button type="button" class="post-ip-toggle" aria-expanded="false" aria-label="Show IP address"' +
+            ' data-ip="' + escapeHtml(info.ip) + '" data-ip-href="' + escapeHtml(info.href) + '">' +
+            '<i class="fa-regular fa-eye" aria-hidden="true"></i> IP</button></div>';
+    }
+
+    const IP_TIP_HTML = '<div class="tip-info"><div class="tip-info-title">IP address</div><div class="tip-info-text">Visible to staff only. Click to show or hide.</div></div>';
+
+    function toggleIp(btn) {
+        const box = btn.closest('.post-ip');
+        if (!box) return;
+        let detail = box.querySelector('.post-ip-detail');
+        if (btn.getAttribute('aria-expanded') === 'true') {
+            if (detail) detail.hidden = true;
+            btn.setAttribute('aria-expanded', 'false');
+            btn.setAttribute('aria-label', 'Show IP address');
+            return;
+        }
+        if (!detail) {
+            detail = document.createElement('span');
+            detail.className = 'post-ip-detail';
+            const val = document.createElement('span');
+            val.className = 'post-ip-value';
+            val.textContent = btn.getAttribute('data-ip') || '';
+            const a = document.createElement('a');
+            a.className = 'post-ip-lookup';
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.textContent = 'Look up';
+            const href = btn.getAttribute('data-ip-href') || '';
+            a.href = /^https?:\/\//i.test(href) ? href
+                : 'https://apps.db.ripe.net/db-web-ui/#/query?searchtext=' + encodeURIComponent(val.textContent);
+            detail.appendChild(val);
+            detail.appendChild(a);
+            box.appendChild(detail);
+        }
+        detail.hidden = false;
+        btn.setAttribute('aria-expanded', 'true');
+        btn.setAttribute('aria-label', 'Hide IP address');
     }
 
     function getAvailableActions($post, postId) {
@@ -2552,11 +2601,9 @@ function setupTooltipObserver() {
                 { placement: 'top' });
         }
 
-        const ipEl = card.querySelector('.post-ip');
-        if (ipEl && data.ipAddress) {
-            applyTip(ipEl,
-                '<div class="tip-info"><div class="tip-info-title">IP Address</div><div class="tip-info-text">Last three octets masked for privacy.</div></div>',
-                { placement: 'top' });
+        const ipBtn = card.querySelector('.post-ip-toggle');
+        if (ipBtn && data.ipInfo) {
+            applyTip(ipBtn, IP_TIP_HTML, { placement: 'top' });
         }
 
         const userTags = card.querySelectorAll('.user-tag');
@@ -3086,7 +3133,7 @@ emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
         }
 
         const signatureHtml = data.signatureHtml ? '<div class="post-signature">' + data.signatureHtml + '</div>' : '';
-        const ipHtml = data.ipAddress ? '<div class="post-ip">IP: ' + data.ipAddress + '</div>' : '';
+        const ipHtml = buildPostIpHtml(data.ipInfo);
         const postTimeHtml = '<div class="post-time"><time datetime="' + (data.postDate ? data.postDate.toISOString() : '') + '">' + escapeHtml(data.relativeTime) + '</time></div>';
 
         let actionsHtml = '';
@@ -3732,6 +3779,10 @@ function resolveFaviconUrl(domain) {
     }
 
     function attachEventHandlers() {
+        document.addEventListener('click', function (e) {
+            const ipBtn = e.target.closest('.post-ip-toggle');
+            if (ipBtn) { e.preventDefault(); toggleIp(ipBtn); }
+        });
         document.addEventListener('click', function (e) {
             const btn = e.target.closest('.action-icon[data-action="quote"]');
             if (btn) { e.preventDefault(); handleQuote(btn.getAttribute('data-pid')); }
@@ -5202,7 +5253,7 @@ function buildPostDataFromApi({ message, topicData, apiUser, viewerContext, post
         hasReactions: false,
         reactionCount: 0,
         reactions: [],
-        ipAddress: '',
+        ipInfo: null,
         relativeTime,
         postDate,
         availableActions: deriveAvailableActions({
@@ -5303,19 +5354,16 @@ function hydrateIpFromLegacy(postsData, container) {
         if (!data.postId) return;
         const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + data.postId);
         if (!legacyPost) return;
-        const ip = getMaskedIp(legacyPost);
-        if (!ip) return;
+        const info = getPostIpInfo(legacyPost);
+        if (!info) return;
         const card = container.querySelector('.post-card[data-original-id="' + CONFIG.POST_ID_PREFIX + data.postId + '"]');
         if (!card) return;
         const footer = card.querySelector('.post-footer');
         if (!footer || footer.querySelector('.post-ip')) return;
-        const ipEl = document.createElement('div');
-        ipEl.className = 'post-ip';
-        ipEl.textContent = 'IP: ' + ip;
+        const ipEl = createElementFromHTML(buildPostIpHtml(info));
+        if (!ipEl) return;
         footer.appendChild(ipEl);
-        applyTip(ipEl,
-            '<div class="tip-info"><div class="tip-info-title">IP Address</div><div class="tip-info-text">Last three octets masked for privacy.</div></div>',
-            { placement: 'top' });
+        applyTip(ipEl.querySelector('.post-ip-toggle'), IP_TIP_HTML, { placement: 'top' });
     });
 }
 
@@ -5675,7 +5723,7 @@ const postStartOffset = (() => {
                     rankIconClass: userTitleData.iconClass, contentHtml: getCleanContent($post),
                     signatureHtml: getSignatureHtml($post), editInfo, likes: getLikes($post),
                     hasReactions: reactionData.hasReactions, reactionCount: reactionData.reactionCount,
-                    reactions: reactionData.reactions, ipAddress: getMaskedIp($post),
+                    reactions: reactionData.reactions, ipInfo: getPostIpInfo($post),
                     relativeTime, postDate, availableActions, isMemberPostsPage,
                     topicLink: memberLinks.topicLink, topicTitle: memberLinks.topicTitle,
                     forumLink: memberLinks.forumLink, forumName: memberLinks.forumName,
