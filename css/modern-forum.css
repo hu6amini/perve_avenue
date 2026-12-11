@@ -5245,6 +5245,8 @@ video.forum-video {
   height: auto;
   aspect-ratio: 16 / 9;
   object-fit: contain;
+  margin: var(--space-md) var(--space-sm);
+  background: #000;
   border: 1px solid var(--border-color);
   border-radius: var(--radius);
   box-sizing: border-box;
@@ -5261,7 +5263,8 @@ video.forum-video {
   box-sizing: border-box;
 }
 .forum-video-wrap > video.forum-video { margin: 0; }
-.modern-wysiwyg .ProseMirror .forum-video-wrap.ProseMirror-selectednode > video.forum-video {
+.modern-wysiwyg .ProseMirror .forum-video-wrap.ProseMirror-selectednode > video.forum-video,
+.modern-wysiwyg .ProseMirror .forum-video-wrap.atom-in-selection > video.forum-video {
   box-shadow:
     0 0 0 2px var(--primary-color),
     0 0 0 4px var(--focus-ring);
@@ -5286,7 +5289,8 @@ video.forum-video {
 }
 .forum-video-wrap:hover > .ff-video-remove,
 .forum-video-wrap:focus-within > .ff-video-remove,
-.forum-video-wrap.ProseMirror-selectednode > .ff-video-remove { opacity: 1; }
+.forum-video-wrap.ProseMirror-selectednode > .ff-video-remove,
+.forum-video-wrap.atom-in-selection > .ff-video-remove { opacity: 1; }
 .ff-video-remove:hover { background: rgba(0, 0, 0, 0.85); }
 .ff-video-remove:focus-visible {
   outline: 2px solid var(--primary-color);
