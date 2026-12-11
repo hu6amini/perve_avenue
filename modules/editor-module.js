@@ -23,6 +23,7 @@ var EditorModule = (function (Utils, EventBus) {
         TWEMOJI_BASE: 'https://twemoji.maxcdn.com/v/latest/svg/',
         MAX_UPLOAD_BYTES: 32 * 1024 * 1024,
         IMAGE_URL_EXTENSIONS: /\.(?:jpe?g|png|gif|webp|svg|bmp|avif|ico)(?:[?#]|$)/i,
+        VIDEO_URL_EXTENSIONS: /\.(?:mp4|m4v|webm|mov|ogv)(?:[?#]|$)/i,
         IMAGE_URL_HOSTS: [
             'i.imgur.com', 'i.ibb.co', 'i.postimg.cc',
             'cdn.discordapp.com', 'media.discordapp.net',
@@ -43,6 +44,7 @@ var EditorModule = (function (Utils, EventBus) {
     var TWEMOJI_BASE         = CONFIG.TWEMOJI_BASE;
     var MAX_UPLOAD_BYTES     = CONFIG.MAX_UPLOAD_BYTES;
     var IMAGE_URL_EXTENSIONS = CONFIG.IMAGE_URL_EXTENSIONS;
+    var VIDEO_URL_EXTENSIONS = CONFIG.VIDEO_URL_EXTENSIONS;
     var IMAGE_URL_HOSTS      = CONFIG.IMAGE_URL_HOSTS;
     var MAX_MESSAGE_LENGTH   = CONFIG.MAX_MESSAGE_LENGTH;
     var EXCLUDE_GIF_THUMBNAILS = CONFIG.EXCLUDE_GIF_THUMBNAILS;
@@ -216,6 +218,14 @@ var EditorModule = (function (Utils, EventBus) {
             }
         } catch (e) {}
         return false;
+    }
+
+    // Direct links to a video file (http/https only). Page links such as
+    // YouTube/Vimeo are handled separately by the lite embeds.
+    function isVideoUrl(url) {
+        if (!url || typeof url !== 'string') return false;
+        if (!/^https?:\/\//i.test(url)) return false;
+        return VIDEO_URL_EXTENSIONS.test(url);
     }
 
     function editorContentIsEmpty(html) {
@@ -1286,6 +1296,10 @@ function transformLegacyEmbedLinks(html) {
         // draggable="false" is added to <img> only so the editor can't drag them
         // around; it has no business in the saved post.
         result = result.replace(/(<img\b[^>]*?)\sdraggable="false"/gi, '$1');
+        // <video controls="" playsinline=""> -> <video controls playsinline>
+        result = result.replace(/<video\b[^>]*>/gi, function (tag) {
+            return tag.replace(/\s(controls|playsinline)=""/gi, ' $1');
+        });
         for (var i = 0; i < 10; i++) {
             var before = result;
 
@@ -3172,7 +3186,7 @@ function syncToLegacyNow() {
                         return;
                     }
                     var nm = n.type.name;
-                    if (nm === 'image' || nm === 'liteYouTube' || nm === 'liteVimeo' ||
+                    if (nm === 'image' || nm === 'liteYouTube' || nm === 'liteVimeo' || nm === 'forumVideo' ||
                         nm === 'linkPreview' || nm === 'imageUploadPlaceholder' || nm === 'horizontalRule') {
                         hasContent = true;
                     }
@@ -3198,7 +3212,7 @@ function syncToLegacyNow() {
                             return;
                         }
                         var nm = n.type.name;
-                        if (nm === 'image' || nm === 'liteYouTube' || nm === 'liteVimeo' ||
+                        if (nm === 'image' || nm === 'liteYouTube' || nm === 'liteVimeo' || nm === 'forumVideo' ||
                             nm === 'linkPreview' || nm === 'imageUploadPlaceholder' || nm === 'horizontalRule') {
                             hasContent = true;
                         }
@@ -3392,7 +3406,7 @@ function syncToLegacyNow() {
             var secondLast = doc.child(doc.childCount - 2);
             if (last.type.name !== 'paragraph' || last.content.size !== 0) return;
             var atomName = secondLast.type.name;
-            if (atomName !== 'liteYouTube' && atomName !== 'liteVimeo' && atomName !== 'imageUploadPlaceholder') return;
+            if (atomName !== 'liteYouTube' && atomName !== 'liteVimeo' && atomName !== 'imageUploadPlaceholder' && atomName !== 'forumVideo') return;
             editorRef.current.chain().focus().setTextSelection(doc.content.size - 1).run();
         }
 
@@ -3439,6 +3453,12 @@ function syncToLegacyNow() {
             editorRef.current.chain().focus().insertContent({ type: kind, attrs: attrs }).run();
             focusTrailingEmbedParagraph();
             fetchEmbedMetadata(kind, videoid);
+        }
+
+        function insertForumVideo(src) {
+            if (!editorRef.current || !isVideoUrl(src)) return;
+            editorRef.current.chain().focus().insertContent({ type: 'forumVideo', attrs: { src: src } }).run();
+            focusTrailingEmbedParagraph();
         }
 
         function updateLivePreview() {
@@ -3624,7 +3644,7 @@ function syncToLegacyNow() {
 
         addSep();
         var linkBtn = mkBtn('fa-regular fa-link', 'Insert link', 'Control+K');
-        var imageBtn = mkBtn('fa-regular fa-image', 'Insert image');
+        var imageBtn = mkBtn('fa-regular fa-image', 'Insert image or video');
         addSep();
         var spoilerBtn = mkBtn('fa-regular fa-square-caret-down', 'Spoiler', 'Control+Shift+S');
         var nsfwBtn = mkBtn('fa-regular fa-eye-slash', 'NSFW (hidden content)', 'Control+Shift+N');
@@ -3825,7 +3845,7 @@ function syncToLegacyNow() {
                         '<div class="ff-upload-dropzone-text">' +
                             '<div class="ff-upload-dropzone-primary"><em>Click to upload</em> or drag and drop</div>' +
                             '<div class="ff-upload-dropzone-secondary">or <button type="button" class="ff-upload-by-url">insert by URL</button></div>' +
-                            '<div class="ff-upload-dropzone-hint">Max 32 MB per image</div>' +
+                            '<div class="ff-upload-dropzone-hint">Max 32 MB per image. Videos: insert a direct .mp4 / .webm link.</div>' +
                         '</div>' +
                         '<button type="button" class="ff-upload-btn is-danger ff-upload-dismiss-btn" aria-label="Remove"><i class="fa-regular fa-xmark" aria-hidden="true"></i></button>';
 
@@ -3884,6 +3904,17 @@ function syncToLegacyNow() {
                             else break;
                         }
                         tr.setSelection(TextSelection.create(tr.doc, np + 2));
+                        editor.view.dispatch(tr); editor.view.focus();
+                    }
+
+                    function replaceWithVideo(src) {
+                        const s = findSelf(); if (!s) return;
+                        if (s.node.attrs.uploadId) _uploadRegistryLocal.delete(s.node.attrs.uploadId);
+                        const vid = editor.schema.nodes.forumVideo.create({ src: src });
+                        const tr = editor.state.tr.replaceWith(s.pos, s.pos + s.node.nodeSize, vid);
+                        const after = s.pos + vid.nodeSize;
+                        if (!tr.doc.resolve(after).nodeAfter) tr.insert(after, editor.schema.nodes.paragraph.create());
+                        tr.setSelection(TextSelection.near(tr.doc.resolve(after), 1));
                         editor.view.dispatch(tr); editor.view.focus();
                     }
 
@@ -3969,7 +4000,8 @@ function syncToLegacyNow() {
                     });
                     urlBtn.addEventListener('click', function (e) {
                         e.preventDefault(); e.stopPropagation();
-                        showInputModal('Insert image URL', 'https://example.com/image.jpg', 'fa-image', function (url) {
+                        showInputModal('Insert image or video URL', 'https://example.com/image.jpg or video.mp4', 'fa-image', function (url) {
+                            if (isVideoUrl(url)) { replaceWithVideo(url); return; }
                             const img = new Image();
                             img.onload = function () { replaceWithImage({ src: url, alt: 'image', loading: 'lazy', decoding: 'async', width: this.naturalWidth, height: this.naturalHeight }); };
                             img.onerror = function () { replaceWithImage({ src: url, alt: 'image', loading: 'lazy', decoding: 'async' }); };
@@ -4270,6 +4302,90 @@ function syncToLegacyNow() {
                     ['lite-vimeo', HTMLAttributes],
                     caption,
                 ];
+            },
+        });
+
+        // <video class="forum-video" controls preload="none" playsinline src="…">
+        // Plain HTML5 video from a direct file link. The saved markup is always
+        // normalised (preload="none", no width/height) so sizing comes from the
+        // theme CSS and no video bytes are fetched until someone presses play.
+        const ForumVideo = Node.create({
+            name: 'forumVideo',
+            group: 'block', atom: true, draggable: false, selectable: true,
+            addAttributes() {
+                return {
+                    src:    { default: null },
+                    poster: { default: null },
+                };
+            },
+            parseHTML() {
+                return [{
+                    tag: 'video',
+                    getAttrs: el => {
+                        const source = el.querySelector('source');
+                        const src = el.getAttribute('src') || (source && source.getAttribute('src')) || '';
+                        if (!/^https?:\/\//i.test(src)) return false;
+                        const poster = el.getAttribute('poster') || '';
+                        return { src: src, poster: /^https?:\/\//i.test(poster) ? poster : null };
+                    },
+                }];
+            },
+            renderHTML({ node }) {
+                const a = { class: 'forum-video', controls: '', preload: 'none', playsinline: '', src: node.attrs.src };
+                if (node.attrs.poster) a.poster = node.attrs.poster;
+                return ['video', a];
+            },
+            addNodeView() {
+                return ({ node, editor, getPos }) => {
+                    const dom = document.createElement('div');
+                    dom.className = 'forum-video-wrap';
+                    dom.setAttribute('contenteditable', 'false');
+
+                    const video = document.createElement('video');
+                    video.className = 'forum-video';
+                    video.controls = true;
+                    video.preload = 'none';
+                    video.setAttribute('playsinline', '');
+                    if (node.attrs.poster) video.poster = node.attrs.poster;
+                    video.src = node.attrs.src || '';
+
+                    const remove = document.createElement('button');
+                    remove.type = 'button';
+                    remove.className = 'ff-video-remove';
+                    remove.setAttribute('aria-label', 'Remove video');
+                    remove.title = 'Remove video';
+                    remove.innerHTML = '<i class="fa-regular fa-xmark" aria-hidden="true"></i>';
+                    remove.addEventListener('click', function (e) {
+                        e.preventDefault(); e.stopPropagation();
+                        const pos = getPos();
+                        if (typeof pos !== 'number') return;
+                        const n = editor.state.doc.nodeAt(pos);
+                        if (!n || n.type.name !== 'forumVideo') return;
+                        editor.view.dispatch(editor.state.tr.delete(pos, pos + n.nodeSize));
+                        editor.view.focus();
+                    });
+
+                    dom.appendChild(video);
+                    dom.appendChild(remove);
+
+                    return {
+                        dom,
+                        update(u) {
+                            if (u.type.name !== 'forumVideo') return false;
+                            return u.attrs.src === (node.attrs.src || '') && (u.attrs.poster || null) === (node.attrs.poster || null);
+                        },
+                        // let the native controls (play, seek, volume) and the remove
+                        // button work without ProseMirror treating them as a selection
+                        stopEvent(e) {
+                            const t = e.target;
+                            return !!(t && t.closest && t.closest('video, .ff-video-remove'));
+                        },
+                        ignoreMutation() { return true; },
+                        destroy() {
+                            try { video.pause(); video.removeAttribute('src'); video.load(); } catch (e) {}
+                        },
+                    };
+                };
             },
         });
 
@@ -4739,7 +4855,7 @@ function syncToLegacyNow() {
         const DeleteAdjacentAtom = Extension.create({
             name: 'deleteAdjacentAtom',
             addProseMirrorPlugins() {
-                const BLOCK = new Set(['liteYouTube', 'liteVimeo', 'horizontalRule', 'imageUploadPlaceholder']);
+                const BLOCK = new Set(['liteYouTube', 'liteVimeo', 'forumVideo', 'horizontalRule', 'imageUploadPlaceholder']);
                 const INLINE = new Set(['image', 'emoji', 'linkPreview']);
                 const isBlock = n => n && !n.isText && !n.isInline && BLOCK.has(n.type.name);
                 return [new Plugin({
@@ -4808,7 +4924,7 @@ function syncToLegacyNow() {
                         const last = nw.doc.lastChild;
                         if (!last) return null;
                         const name = last.type.name;
-                        if (name !== 'liteYouTube' && name !== 'liteVimeo' && name !== 'imageUploadPlaceholder') return null;
+                        if (name !== 'liteYouTube' && name !== 'liteVimeo' && name !== 'imageUploadPlaceholder' && name !== 'forumVideo') return null;
                         const p = nw.schema.nodes.paragraph.create();
                         const tr = nw.tr.insert(nw.doc.content.size, p);
                         tr.setSelection(TextSelection.near(tr.doc.resolve(tr.doc.content.size - 1)));
@@ -4953,7 +5069,7 @@ function syncToLegacyNow() {
                 }),
                 Underline, CustomImage, ImageUploadPlaceholder, Emoji,
                 Link.configure({ openOnClick: false, autolink: true, linkOnPaste: true, HTMLAttributes: { target: '_blank', rel: 'noopener noreferrer' } }),
-                LiteYouTube, LiteVimeo, Spoiler, NSFW, LinkPreview, SemanticColor, CustomMention,
+                LiteYouTube, LiteVimeo, ForumVideo, Spoiler, NSFW, LinkPreview, SemanticColor, CustomMention,
                 EmoticonRule, UnicodeEmojiRule,
                 TrailingEmbedParagraph, DeleteAdjacentAtom, 
                 InlineAtomSelectionHighlight, 
@@ -5008,6 +5124,11 @@ function syncToLegacyNow() {
                         var txt = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
                         if (txt) {
                             var url = txt.trim();
+                            if (/^https?:\/\/\S+$/.test(url) && isVideoUrl(url)) {
+                                event.preventDefault();
+                                insertForumVideo(url);
+                                return true;
+                            }
                             if (/^https?:\/\/\S+$/.test(url) && isImageUrl(url)) {
                                 event.preventDefault();
                                 var img = new Image();
@@ -5093,7 +5214,7 @@ function syncToLegacyNow() {
                     var last = doc.lastChild;
                     if (!last) return;
                     var n = last.type.name;
-                    if (n !== 'liteYouTube' && n !== 'liteVimeo' && n !== 'imageUploadPlaceholder') return;
+                    if (n !== 'liteYouTube' && n !== 'liteVimeo' && n !== 'imageUploadPlaceholder' && n !== 'forumVideo') return;
                     var p = editor.schema.nodes.paragraph.create();
                     var tr = editor.state.tr.insert(doc.content.size, p);
                     tr.setSelection(TextSelection.near(tr.doc.resolve(tr.doc.content.size - 1)));
@@ -5218,7 +5339,7 @@ function syncToLegacyNow() {
                 editor.state.doc.forEach(function (node) {
                     if (node.textContent.trim()) { stateHasContent = true; return; }
                     var nm = node.type.name;
-                    if (nm === 'image' || nm === 'emoji' || nm === 'liteYouTube' || nm === 'liteVimeo' ||
+                    if (nm === 'image' || nm === 'emoji' || nm === 'liteYouTube' || nm === 'liteVimeo' || nm === 'forumVideo' ||
                         nm === 'linkPreview' || nm === 'imageUploadPlaceholder' || nm === 'horizontalRule') {
                         stateHasContent = true;
                     }
