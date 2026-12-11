@@ -790,6 +790,7 @@ function parseDateFromTitle(title) {
         html = html.replace(/<p>\s*<\/p>/g, '');
         html = html.trim();
         html = transformEmbeddedLinks(html);
+        html = transformLegacyVideos(html);
         html = transformLegacyQuotesAndSpoilers(html);
         html = transformLegacyAttachments(html);
         html = transformLegacyCodeBlocks(html);
@@ -837,6 +838,7 @@ function transformContentHtmlString(html) {
 
     let out = tempDiv.innerHTML.trim();
     out = transformEmbeddedLinks(out);
+    out = transformLegacyVideos(out);
     out = transformLegacyQuotesAndSpoilers(out);
     out = transformLegacyAttachments(out);
     out = transformLegacyCodeBlocks(out);
@@ -1214,6 +1216,7 @@ function postProcessPreviewContent(el) {
         let html = clone.innerHTML || '';
         html = html.trim();
         html = transformEmbeddedLinks(html);
+        html = transformLegacyVideos(html);
         html = transformLegacyQuotesAndSpoilers(html);
         html = transformLegacyAttachments(html);
         html = transformLegacyCodeBlocks(html);
@@ -1280,6 +1283,7 @@ function postProcessPreviewContent(el) {
             while (clone.lastChild && clone.lastChild.nodeType === Node.ELEMENT_NODE && clone.lastChild.tagName === 'BR') clone.removeChild(clone.lastChild);
             contentHtml = clone.innerHTML.trim();
             contentHtml = transformEmbeddedLinks(contentHtml);
+            contentHtml = transformLegacyVideos(contentHtml);
             contentHtml = transformLegacyQuotesAndSpoilers(contentHtml);
             contentHtml = transformLegacyAttachments(contentHtml);
             contentHtml = transformLegacyCodeBlocks(contentHtml);
@@ -1599,6 +1603,85 @@ function transformNSFWTags(htmlContent) {
 // the stylesheet applies. The custom element itself is upgraded by the
 // self-hosted lite-embed.js module loaded in Phase C.
 // ============================================================================
+// ---------------------------------------------------------------------------
+// Videos
+//   1. Existing <video> tags are normalised: preload="none" (nothing is fetched
+//      until play is pressed), class "forum-video" (theme sizing), controls and
+//      playsinline present, width/height dropped so the CSS sizes the player.
+//   2. A direct link to a video file that sits on a line of its own becomes the
+//      same player. Links inside a sentence, links with their own label, and
+//      links inside quotes stay as links.
+// Runs right after transformEmbeddedLinks in every chain, as a string-to-string
+// step, so the markup is normalised before any later step parses it.
+// ---------------------------------------------------------------------------
+function transformLegacyVideos(htmlContent) {
+    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+    const VIDEO_URL_RE = /^https?:\/\/[^\s"'<>]+\.(?:mp4|m4v|webm|mov|ogv)(?:[?#][^\s"'<>]*)?$/i;
+    const BLOCKISH = /^(?:BR|DIV|P|BLOCKQUOTE|UL|OL|LI|PRE|TABLE|HR|H[1-6])$/;
+    let out = htmlContent;
+
+    // 1. normalise existing players
+    if (/<video\b/i.test(out)) {
+        out = out.replace(/<video\b([^>]*)>/gi, function (m, attrs) {
+            attrs = attrs.replace(/\s*\/\s*$/, '');
+            attrs = attrs
+                .replace(/\s(?:preload|width|height)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+                .replace(/\s(?:preload|width|height)(?=\s|$)/gi, '');
+            let hasClass = false;
+            attrs = attrs.replace(/(\sclass\s*=\s*)(?:"([^"]*)"|'([^']*)')/i, function (mm, pre, dq, sq) {
+                hasClass = true;
+                const cls = (dq != null ? dq : sq) || '';
+                return pre + '"' + (/(^|\s)forum-video(\s|$)/.test(cls) ? cls : (cls ? cls + ' ' : '') + 'forum-video') + '"';
+            });
+            if (!hasClass) attrs += ' class="forum-video"';
+            if (!/\scontrols(?=[\s=]|$)/i.test(attrs) && !/\sautoplay(?=[\s=]|$)/i.test(attrs)) attrs += ' controls';
+            if (!/\splaysinline(?=[\s=]|$)/i.test(attrs)) attrs += ' playsinline';
+            return '<video' + attrs + ' preload="none">';
+        });
+    }
+
+    // 2. bare links to video files, alone on their line
+    if (!/<a\b[^>]*href\s*=\s*["']https?:[^"']*\.(?:mp4|m4v|webm|mov|ogv)/i.test(out)) return out;
+
+    const tempDiv = document.createElement('div');
+    tempDiv.innerHTML = out;
+
+    function standsAlone(a, dir) {
+        let n = a[dir];
+        while (n) {
+            if (n.nodeType === 3) {
+                if (n.textContent.trim()) return false;
+            } else if (n.nodeType === 1) {
+                return BLOCKISH.test(n.tagName);
+            }
+            n = n[dir];
+        }
+        const p = a.parentNode;
+        return !p || p === tempDiv || (p.nodeType === 1 && /^(?:DIV|P|LI|BLOCKQUOTE)$/.test(p.tagName));
+    }
+
+    let changed = false;
+    tempDiv.querySelectorAll('a[href]').forEach(function (a) {
+        const href = a.getAttribute('href') || '';
+        if (!VIDEO_URL_RE.test(href)) return;
+        if (a.closest('video, blockquote, [class*="quote"], .lite-embed-wrapper, .modern-embedded-link')) return;
+        if (a.querySelector('img')) return;
+        const label = a.textContent.trim();
+        if (label && !/^https?:\/\//i.test(label)) return; // custom label: keep as a link
+        if (!standsAlone(a, 'previousSibling') || !standsAlone(a, 'nextSibling')) return;
+
+        const v = document.createElement('video');
+        v.className = 'forum-video';
+        v.setAttribute('controls', '');
+        v.setAttribute('preload', 'none');
+        v.setAttribute('playsinline', '');
+        v.setAttribute('src', href);
+        a.replaceWith(v);
+        changed = true;
+    });
+    return changed ? tempDiv.innerHTML : out;
+}
+
 function transformLiteEmbeds(htmlContent) {
     if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
     if (htmlContent.indexOf('ff-lite-') === -1) return htmlContent;
@@ -5681,6 +5764,7 @@ const postStartOffset = (() => {
                 clone.querySelector('.signature')?.remove();
                 clone.querySelector('.edit')?.remove();
                 contentHtml = transformEmbeddedLinks(clone.innerHTML);
+                contentHtml = transformLegacyVideos(contentHtml);
                 contentHtml = transformLegacyQuotesAndSpoilers(contentHtml);
                 contentHtml = transformLegacyAttachments(contentHtml);
                 contentHtml = transformLegacyCodeBlocks(contentHtml);
