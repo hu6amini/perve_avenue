@@ -4141,7 +4141,10 @@ function syncToLegacyNow() {
                         var emoji = match[1];
                         var cp = emojiToCodePoint(emoji);
                         state.tr.replaceWith(
-                            range.from + (range.to - range.from - emoji.length),
+                            (range.to - emoji.length >= 0 &&
+                                    state.doc.textBetween(range.to - emoji.length, range.to, '\ufffc', '\ufffc') === emoji)
+                                    ? range.to - emoji.length   /* composition input: the emoji is already in the doc */
+                                    : range.from,               /* typed input: it is not inserted yet */
                             range.to,
                             state.schema.nodes.emoji.create({
                                 src: TWEMOJI_BASE + cp + '.svg',
