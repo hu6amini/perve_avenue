@@ -4392,6 +4392,41 @@ function syncToLegacyNow() {
             },
         });
 
+        // A document made only of empty paragraphs collapses to a single one, so the
+        // placeholder comes back and the editor reads as empty after text is deleted.
+        const NormalizeEmptyDoc = Extension.create({
+                name: 'normalizeEmptyDoc',
+                addProseMirrorPlugins() {
+                    return [
+                        new Plugin({
+                            key: new PluginKey('normalizeEmptyDoc'),
+                            appendTransaction(transactions, oldState, newState) {
+                                if (!transactions.some(tr => tr.docChanged)) return null;
+
+                                const doc = newState.doc;
+                                if (doc.childCount === 0) return null;
+
+                                const allEmptyParagraphs = doc.content.content.every(
+                                    child => child.type.name === 'paragraph' && child.content.size === 0
+                                );
+                                if (!allEmptyParagraphs) return null;
+
+                                if (doc.childCount === 1) return null;
+
+                                const paragraph = newState.schema.nodes.paragraph.create();
+                                const tr = newState.tr;
+                                tr.replaceWith(0, doc.content.size, paragraph);
+
+                                const $pos = tr.doc.resolve(1);
+                                tr.setSelection(TextSelection.near($pos));
+
+                                return tr;
+                            },
+                        }),
+                    ];
+                },
+            });
+
         const LinkPreview = Node.create({
             name: 'linkPreview',
             inline: true, group: 'inline', atom: true, draggable: true, selectable: true,
@@ -5072,7 +5107,7 @@ function syncToLegacyNow() {
                 }),
                 Underline, CustomImage, ImageUploadPlaceholder, Emoji,
                 Link.configure({ openOnClick: false, autolink: true, linkOnPaste: true, HTMLAttributes: { target: '_blank', rel: 'noopener noreferrer' } }),
-                LiteYouTube, LiteVimeo, ForumVideo, Spoiler, NSFW, LinkPreview, SemanticColor, CustomMention,
+                LiteYouTube, LiteVimeo, ForumVideo, NormalizeEmptyDoc, Spoiler, NSFW, LinkPreview, SemanticColor, CustomMention,
                 EmoticonRule, UnicodeEmojiRule,
                 TrailingEmbedParagraph, DeleteAdjacentAtom, 
                 InlineAtomSelectionHighlight, 
