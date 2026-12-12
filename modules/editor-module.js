@@ -220,6 +220,92 @@ var EditorModule = (function (Utils, EventBus) {
         return false;
     }
 
+    // ── Phone ergonomics and accessibility helpers ────────────────────────
+    // Smooth scrolling unless the visitor asked for reduced motion.
+    function smoothBehavior() {
+        return (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+    }
+
+    // Publishes --ff-kb-inset (px of the layout viewport the on-screen keyboard
+    // covers) and --ff-vv-h (visible height) on <html>, plus an .ff-keyboard-open
+    // class, so docked editors and bottom sheets can sit above the keyboard.
+    // Touch devices only; does nothing without visualViewport.
+    function trackKeyboardInset() {
+        var vv = window.visualViewport;
+        if (!vv || window.__ffKbInsetBound) return;
+        if (!window.matchMedia || !window.matchMedia('(pointer: coarse)').matches) return;
+        window.__ffKbInsetBound = true;
+        var root = document.documentElement;
+        var lastKey = '';
+        var raf = 0;
+        function update() {
+            raf = 0;
+            var h = Math.round(vv.height);
+            // the keyboard is open when the visible area is much shorter than the
+            // layout viewport; the browser's own bars only move it by tens of px
+            var open = vv.scale <= 1.01 && (window.innerHeight - h) >= 120;
+            var inset = open ? Math.max(0, Math.round(window.innerHeight - h - vv.offsetTop)) : 0;
+            var key = open ? (inset + ':' + h) : 'closed';
+            if (key === lastKey) return;
+            lastKey = key;
+            if (open) {
+                root.style.setProperty('--ff-kb-inset', inset + 'px');
+                root.style.setProperty('--ff-vv-h', h + 'px');
+                root.classList.add('ff-keyboard-open');
+            } else {
+                root.style.removeProperty('--ff-kb-inset');
+                root.style.removeProperty('--ff-vv-h');
+                root.classList.remove('ff-keyboard-open');
+            }
+        }
+        function schedule() { if (raf) return; raf = 1; requestAnimationFrame(update); }
+        vv.addEventListener('resize', schedule);
+        vv.addEventListener('scroll', schedule);
+        update();
+    }
+
+    // WAI-ARIA toolbar pattern: the toolbar is one Tab stop and the arrow keys,
+    // Home and End move between its buttons (roving tabindex).
+    function initToolbarKeyboardNav(toolbar) {
+        if (!toolbar || toolbar.__ffRoving) return;
+        toolbar.__ffRoving = true;
+        toolbar.setAttribute('aria-orientation', 'horizontal');
+        var SEL = 'button.modern-editor-btn';
+        function owned(b) { return !b.closest('.modern-dropdown-menu, .modern-emoji-picker'); }
+        function usable(b) {
+            return owned(b) && !b.disabled && !b.hidden && !b.closest('[hidden]') &&
+                window.getComputedStyle(b).display !== 'none';
+        }
+        function items() { return Array.prototype.filter.call(toolbar.querySelectorAll(SEL), usable); }
+        function setActive(active) {
+            Array.prototype.forEach.call(toolbar.querySelectorAll(SEL), function (b) {
+                if (owned(b)) b.tabIndex = (b === active) ? 0 : -1;
+            });
+        }
+        var first = items()[0];
+        if (first) setActive(first);
+        toolbar.addEventListener('focusin', function (e) {
+            var b = e.target.closest && e.target.closest(SEL);
+            if (b && usable(b)) setActive(b);
+        });
+        toolbar.addEventListener('keydown', function (e) {
+            if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+            var k = e.key;
+            if (k !== 'ArrowRight' && k !== 'ArrowLeft' && k !== 'Home' && k !== 'End') return;
+            var cur = e.target.closest && e.target.closest(SEL);
+            if (!cur || !owned(cur)) return;
+            var list = items();
+            var i = list.indexOf(cur);
+            if (i === -1) return;
+            var n = list.length;
+            var next = k === 'Home' ? 0 : k === 'End' ? n - 1 : (i + (k === 'ArrowRight' ? 1 : -1) + n) % n;
+            e.preventDefault();
+            setActive(list[next]);
+            list[next].focus();
+            if (list[next].scrollIntoView) list[next].scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
+        });
+    }
+
     // Direct links to a video file (http/https only). Page links such as
     // YouTube/Vimeo are handled separately by the lite embeds.
     function isVideoUrl(url) {
@@ -3269,6 +3355,8 @@ function syncToLegacyNow() {
         toolbar.setAttribute('role', 'toolbar');
         toolbar.setAttribute('aria-label', 'Formatting');
         host.appendChild(toolbar);
+        trackKeyboardInset();
+        Promise.resolve().then(function () { initToolbarKeyboardNav(toolbar); });
 
         var editorEl = document.createElement('div');
         editorEl.id = 'tiptap-editor-' + Math.random().toString(36).slice(2, 9);
@@ -5737,7 +5825,7 @@ function syncToLegacyNow() {
             if (!editorRef.current || editorContentIsEmpty(editorRef.current.getHTML())) return;
             previewArea.style.display = 'block';
             updateLivePreview();
-            previewArea.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            previewArea.scrollIntoView({ behavior: smoothBehavior(), block: 'nearest' });
         };
 
         submitBtn.onclick = function (e) {
@@ -5973,7 +6061,7 @@ host.__editorSync = function () {
 
             if (window.location.hash === '#fastreply') {
                 setTimeout(function () {
-                    container.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    container.scrollIntoView({ behavior: smoothBehavior(), block: 'start' });
                 }, 100);
             }
 
@@ -6515,7 +6603,7 @@ body.set('Post', newBbcode);
                 .run();
         }
 
-        fastReplyHost.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        fastReplyHost.scrollIntoView({ behavior: smoothBehavior(), block: 'start' });
         showToast('Quote added', 'success');
     }
 
@@ -6597,7 +6685,7 @@ body.set('Post', newBbcode);
         }
 
         // One scroll at the end — not N scrolls during the loop.
-        fastReplyHost.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        fastReplyHost.scrollIntoView({ behavior: smoothBehavior(), block: 'start' });
         showToast(
             htmlBlocks.length + ' ' + (htmlBlocks.length === 1 ? 'quote' : 'quotes') + ' inserted',
             'success'
