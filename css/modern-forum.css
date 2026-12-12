@@ -9707,3 +9707,75 @@ button.mfn-dd-link {
   height: 44px;
   z-index: 9990;
 }
+
+
+/* ------------------------------------------------------------
+   34. MOBILE EDITOR: ONE-ROW TOOLBAR, KEYBOARD AWARENESS, FOCUS RINGS
+   ------------------------------------------------------------ */
+
+/* Phones: one scrolling toolbar row instead of three wrapped rows, which
+   leaves more of the screen for writing. At this width the menus open as
+   position: fixed bottom sheets (isMobile() in the editor and messenger
+   scripts uses the same 680px breakpoint), so the scroll container does not
+   clip them. Edge shadows show where more tools are. No mask-image here:
+   a mask would also mask the fixed sheets inside the toolbar. */
+@media (max-width: 680px) {
+  .modern-editor-toolbar {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    background:
+      linear-gradient(to right, var(--bg-color) 30%, rgba(0, 0, 0, 0)) left center / 28px 100% no-repeat local,
+      linear-gradient(to left, var(--bg-color) 30%, rgba(0, 0, 0, 0)) right center / 28px 100% no-repeat local,
+      radial-gradient(farthest-side at 0 50%, rgba(0, 0, 0, 0.35), rgba(0, 0, 0, 0)) left center / 12px 100% no-repeat scroll,
+      radial-gradient(farthest-side at 100% 50%, rgba(0, 0, 0, 0.35), rgba(0, 0, 0, 0)) right center / 12px 100% no-repeat scroll,
+      var(--bg-color);
+  }
+  .modern-editor-toolbar::-webkit-scrollbar { display: none; }
+  .modern-editor-toolbar > * { flex: 0 0 auto; }
+  .modern-editor-btn { width: 2.5rem; height: 2.5rem; }
+}
+@media (max-width: 680px) and (pointer: coarse) {
+  .modern-editor-btn { width: 2.75rem; height: 2.75rem; }   /* 44px touch target */
+}
+
+/* On-screen keyboard: the editor script publishes --ff-kb-inset (px of the
+   layout viewport the keyboard covers) and --ff-vv-h (visible height) on
+   <html> while the keyboard is open, so the docked editor and the bottom
+   sheets sit above it instead of behind it. With no keyboard the variables
+   are unset and these rules fall back to the earlier values. */
+.modern-editor-dockable.is-docked {
+  bottom: var(--ff-kb-inset, 0px);
+  max-height: min(85vh, calc(var(--ff-vv-h, 100vh) - 8px));
+}
+.modern-editor-dockable.is-docked .modern-wysiwyg {
+  max-height: min(40vh, calc(var(--ff-vv-h, 100vh) * 0.4));
+}
+.ff-keyboard-open .modern-editor-dockable.is-docked .modern-actions {
+  padding-bottom: var(--pad-5);   /* the home-indicator inset is under the keyboard */
+}
+.modern-dropdown-menu.is-sheet,
+.modern-emoji-picker.is-sheet {
+  bottom: var(--ff-kb-inset, 0px) !important;
+  max-height: min(60vh, calc(var(--ff-vv-h, 100vh) - 16px)) !important;
+}
+
+/* The docked-editor rules above remove every focus outline inside the editor
+   (to avoid a flash while it docks), which also removed them for keyboard
+   users. Bring the rings back for controls, but not for the text area. */
+.modern-editor-dockable button:focus-visible,
+.modern-editor-dockable a:focus-visible,
+.modern-editor-dockable input:focus-visible,
+.modern-editor-dockable select:focus-visible,
+.modern-editor-dockable [role="button"]:focus-visible {
+  outline: 2px solid var(--primary-color) !important;
+  outline-offset: 2px !important;
+}
+.modern-editor-btn:focus-visible {
+  outline: 2px solid var(--primary-color);
+  outline-offset: 2px;
+}
