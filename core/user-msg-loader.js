@@ -245,7 +245,7 @@ whenBodyReady(() => {
             // PHASE E: Orchestrator.
             const phaseEStart = performance.now();
             try {
-                await loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@83a6b125cd2bba9bf1020e4a5fd63d1a6ddd2495/core/forum-enhancer.min.js");
+                await loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6f0f2d2953d406c83205a4466c8f3b48e72ab235/core/forum-enhancer.min.js");
                 console.debug(`[Boot] Phase E completed in ${(performance.now() - phaseEStart).toFixed(2)}ms`);
                 console.log("[Boot] System Fully Enhanced");
             } catch (err) {
