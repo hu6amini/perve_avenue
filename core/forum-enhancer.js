@@ -32,6 +32,7 @@
             boards: true, 
             'quote-queue': true,
             profile: true,
+            usercp: true,
             'similar-topics': true,
             editor: true,
             report: true,
@@ -383,6 +384,13 @@ if (typeof ProfileModule !== 'undefined') {
     registerModule('profile', ProfileModule, ['domUtils']);
 } else {
     ENHANCER_CONFIG.modules.profile = false;
+}
+
+// --- USER CONTROL PANEL MODULE (body#user only; usercp.js is loaded just on that page) ---
+if (typeof UserCPModule !== 'undefined') {
+    registerModule('usercp', UserCPModule, ['domUtils']);
+} else {
+    ENHANCER_CONFIG.modules.usercp = false;
 }
                  // --- EDITOR MODULE (NEW) ---
         if (typeof EditorModule !== 'undefined') {
