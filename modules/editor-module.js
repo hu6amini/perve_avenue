@@ -5571,7 +5571,8 @@ function syncToLegacyNow() {
                 scheduleEditorRebuild();
             });
         }
-        editor.on('transaction', function (tr) { if (tr.docChanged) healViewDesync(); });
+        // TipTap passes { editor, transaction }, not the transaction itself
+        editor.on('transaction', function (p) { if (p && p.transaction && p.transaction.docChanged) healViewDesync(); });
         setTimeout(healViewDesync, 0);
 
         function updateActive() {
