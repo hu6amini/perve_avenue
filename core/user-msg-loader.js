@@ -33,7 +33,7 @@ whenBodyReady(() => {
         messengerLink.rel = "preload";
         messengerLink.as = "script";
         messengerLink.crossOrigin = "anonymous";
-        messengerLink.href = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@b4b551e066cceda2436ff530f1b1243e582e803b/modules/messenger.min.js";
+        messengerLink.href = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4bf7dbcaff661cb88ce79641323d3e84dcec3534/modules/messenger.min.js";
         document.head.appendChild(messengerLink);
 
         [
@@ -164,7 +164,7 @@ whenBodyReady(() => {
             const phaseAStart = performance.now();
             const prereqs = await Promise.allSettled([
                 loadScript("https://cdn.jsdelivr.net/npm/@popperjs/core@2.11.8/dist/umd/popper.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@5b946c6a86148ff47588e7254a6059a0a386a837/modules/api-cache.js")
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@5b946c6a86148ff47588e7254a6059a0a386a837/modules/api-cache.min.js")
             ]);
             if (prereqs[0].status === "rejected") {
                 throw new Error("[Boot] Popper failed to load — critical");
@@ -211,7 +211,7 @@ whenBodyReady(() => {
                 loadScript("https://cdn.jsdelivr.net/npm/twemoji@14.0.2/dist/twemoji.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@9cdcc6c87d99bfce1f64f07fb1523b8b28f5a516/modules/lite-embed.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@aa4b053757399bdc7d19ad6e9ae0892b30922b2c/modules/slick-carousel.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3be003e3a9d5884a0933a54466a0a02e5276781c/modules/messenger.min.js")
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4bf7dbcaff661cb88ce79641323d3e84dcec3534/modules/messenger.min.js")
             ]);
             const failedC = resultsC.filter((r) => r.status === "rejected");
             if (failedC.length > 0) {
@@ -234,7 +234,7 @@ whenBodyReady(() => {
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@42ede56b1ed0953a7e0073e866a54fdb556db932/modules/posts.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6ea9e7e212f2b33fbf823333669fc2c1fcac8e59/modules/modals.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4b6c36ab3cde44f79c3ddb4f7dfbeed8b98a83b6/modules/quote-queue.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@32ce62306651e6091a4f9cdbae72cf0f4cb62123/modules/profile.js")
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@32ce62306651e6091a4f9cdbae72cf0f4cb62123/modules/profile.min.js")
             ]);
             const failedD = resultsD.filter((r) => r.status === "rejected");
             if (failedD.length > 0) {
