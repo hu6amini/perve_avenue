@@ -5246,6 +5246,7 @@ video.forum-video {
   aspect-ratio: 16 / 9;
   object-fit: contain;
   margin: var(--space-md) var(--space-sm);
+  background: #000;
   border: 1px solid var(--border-color);
   border-radius: var(--radius);
   box-sizing: border-box;
@@ -9709,37 +9710,61 @@ button.mfn-dd-link {
 
 
 /* ------------------------------------------------------------
-   34. MOBILE EDITOR: ONE-ROW TOOLBAR, KEYBOARD AWARENESS, FOCUS RINGS
+   34. MOBILE EDITOR: PRIMARY ROW + MORE PANEL, KEYBOARD AWARENESS, FOCUS RINGS
    ------------------------------------------------------------ */
 
-/* Phones: one scrolling toolbar row instead of three wrapped rows, which
-   leaves more of the screen for writing. At this width the menus open as
-   position: fixed bottom sheets (isMobile() in the editor and messenger
-   scripts uses the same 680px breakpoint), so the scroll container does not
-   clip them. Edge shadows show where more tools are. No mask-image here:
-   a mask would also mask the fixed sheets inside the toolbar. */
+/* Phones: a short primary row (bold, italic, underline, link, image/video,
+   emoji) plus a "More" button that expands a labelled panel with the other
+   tools. The editor and messenger scripts move those tools into
+   .ff-toolbar-more at this width and put them back above it (same 680px
+   breakpoint as the bottom-sheet menus, so the menus keep working). */
+.ff-more-btn,
+.ff-toolbar-more,
+.ff-btn-label { display: none; }
+
 @media (max-width: 680px) {
-  .modern-editor-toolbar {
-    flex-wrap: nowrap;
-    justify-content: flex-start;
-    overflow-x: auto;
-    overflow-y: hidden;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    background:
-      linear-gradient(to right, var(--bg-color) 30%, rgba(0, 0, 0, 0)) left center / 28px 100% no-repeat local,
-      linear-gradient(to left, var(--bg-color) 30%, rgba(0, 0, 0, 0)) right center / 28px 100% no-repeat local,
-      radial-gradient(farthest-side at 0 50%, rgba(0, 0, 0, 0.35), rgba(0, 0, 0, 0)) left center / 12px 100% no-repeat scroll,
-      radial-gradient(farthest-side at 100% 50%, rgba(0, 0, 0, 0.35), rgba(0, 0, 0, 0)) right center / 12px 100% no-repeat scroll,
-      var(--bg-color);
+  .modern-editor-toolbar { justify-content: center; }
+  .modern-editor-toolbar .toolbar-separator { display: none !important; }
+  .modern-editor-toolbar > .modern-editor-btn {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 2.25rem;
+    max-width: 3.25rem;
+    height: 2.5rem;
   }
-  .modern-editor-toolbar::-webkit-scrollbar { display: none; }
-  .modern-editor-toolbar > * { flex: 0 0 auto; }
-  .modern-editor-btn { width: 2.5rem; height: 2.5rem; }
+  .modern-editor-toolbar > .ff-more-btn { display: inline-flex; }
+  .ff-toolbar-more {
+    display: grid;
+    flex: 1 0 100%;
+    grid-template-columns: repeat(auto-fill, minmax(4.25rem, 1fr));
+    gap: var(--space-xs);
+    margin-top: var(--space-xs);
+    padding-top: var(--space-sm);
+    border-top: 1px solid var(--border-color);
+  }
+  .ff-toolbar-more[hidden] { display: none; }
+  .ff-toolbar-more .modern-dropdown { display: block !important; }
+  .ff-toolbar-more .modern-editor-btn {
+    width: 100%;
+    height: auto;
+    min-height: 3.25rem;
+    flex-direction: column;
+    gap: 0.2rem;
+    padding: 0.35rem 0.25rem;
+  }
+  .ff-toolbar-more .ff-btn-label {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.7rem;
+    line-height: 1.15;
+  }
 }
 @media (max-width: 680px) and (pointer: coarse) {
-  .modern-editor-btn { width: 2.75rem; height: 2.75rem; }   /* 44px touch target */
+  .modern-editor-toolbar > .modern-editor-btn { height: 2.75rem; }
+  .ff-toolbar-more .modern-editor-btn { min-height: 3.5rem; }
 }
 
 /* On-screen keyboard: the editor script publishes --ff-kb-inset (px of the
