@@ -482,6 +482,98 @@ var MessengerModule = (function(Utils, EventBus) {
         });
     }
 
+    // Phone layout: the toolbar keeps a short primary row (bold, italic,
+    // underline, link, image/video, emoji) plus a "More" button that expands a
+    // labelled panel holding the other tools. At <= 680px the tools are moved
+    // into the panel and at wider widths they are put back where they were, so
+    // desktop is unchanged and the DOM order always matches what is on screen.
+    var _ffMoreUid = 0;
+    function initMobileToolbarMore(toolbar, primary, secondary) {
+        if (!toolbar || toolbar.__ffMore || !window.matchMedia) return;
+        var anchor = primary && primary[primary.length - 1];   // last primary control
+        if (!anchor || anchor.parentNode !== toolbar) return;
+        toolbar.__ffMore = true;
+
+        var SHORT = { 'Text color': 'Color', 'Insert list': 'List', 'Strikethrough': 'Strike',
+                      'Clear formatting': 'Clear', 'Blockquote': 'Quote' };
+
+        var panel = document.createElement('div');
+        panel.className = 'ff-toolbar-more';
+        panel.id = 'ff-toolbar-more-' + (++_ffMoreUid);
+        panel.hidden = true;
+
+        var more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'modern-editor-btn ff-more-btn';
+        more.title = 'More tools';
+        more.setAttribute('aria-label', 'More tools');
+        more.setAttribute('aria-expanded', 'false');
+        more.setAttribute('aria-controls', panel.id);
+        more.innerHTML = '<i class="fa-regular fa-ellipsis" aria-hidden="true"></i>';
+        toolbar.insertBefore(more, anchor.nextSibling);
+        toolbar.insertBefore(panel, more.nextSibling);
+
+        // remember where every secondary tool lives and give it a text label
+        var items = secondary.filter(Boolean).map(function (el) {
+            var btn = el.matches('button') ? el : el.querySelector('button.modern-editor-btn');
+            if (btn && !btn.querySelector('.ff-btn-label')) {
+                var raw = (btn.getAttribute('aria-label') || btn.title || '').replace(/\s*\(.*$/, '').trim();
+                var span = document.createElement('span');
+                span.className = 'ff-btn-label';
+                span.setAttribute('aria-hidden', 'true');
+                span.textContent = SHORT[raw] || raw;
+                btn.appendChild(span);
+            }
+            var ph = document.createComment('ff-more');
+            el.parentNode.insertBefore(ph, el);
+            return { el: el, ph: ph };
+        });
+
+        function setOpen(open) {
+            panel.hidden = !open;
+            more.setAttribute('aria-expanded', open ? 'true' : 'false');
+            more.classList.toggle('active', open);
+        }
+
+        var mq = window.matchMedia('(max-width: 680px)');
+        function apply() {
+            if (mq.matches) {
+                items.forEach(function (it) { if (it.el.parentNode !== panel) panel.appendChild(it.el); });
+            } else {
+                setOpen(false);
+                items.forEach(function (it) {
+                    if (it.el.parentNode === panel && it.ph.parentNode) it.ph.parentNode.insertBefore(it.el, it.ph);
+                });
+            }
+        }
+        if (mq.addEventListener) mq.addEventListener('change', apply);
+        else if (mq.addListener) mq.addListener(apply);
+        apply();
+
+        // keep the editor focused (and the on-screen keyboard up) when tapping "More"
+        more.addEventListener('mousedown', function (e) { e.preventDefault(); });
+        more.addEventListener('click', function () { setOpen(panel.hidden); });
+
+        // Escape closes the panel (but lets an open menu handle its own Escape first)
+        panel.addEventListener('keydown', function (e) {
+            if (e.key !== 'Escape' || panel.hidden) return;
+            if (panel.querySelector('.modern-dropdown-menu.is-open, .modern-emoji-picker.is-open')) return;
+            e.stopPropagation();
+            setOpen(false);
+            more.focus();
+        });
+
+        // tapping back into the text collapses the panel to give the space back
+        function onPointerDown(e) {
+            if (!toolbar.isConnected) { document.removeEventListener('pointerdown', onPointerDown, true); return; }
+            if (panel.hidden || !mq.matches) return;
+            var t = e.target;
+            if (t && t.closest && t.closest('.ProseMirror') &&
+                !panel.querySelector('.modern-dropdown-menu.is-open, .modern-emoji-picker.is-open')) setOpen(false);
+        }
+        document.addEventListener('pointerdown', onPointerDown, true);
+    }
+
     // Direct links to a video file (http/https only). Page links such as
     // YouTube/Vimeo are handled separately by the lite embeds.
     function isVideoUrl(url) {
@@ -3897,6 +3989,9 @@ var MessengerModule = (function(Utils, EventBus) {
         emojiPickerPanel.style.cssText = 'position:absolute;bottom:100%;left:0;background:var(--surface-color);border:1px solid var(--border-color);border-radius:var(--radius);padding:var(--space-sm);z-index:1000;display:none;grid-template-columns:repeat(8,1fr);gap:var(--space-xs);width:min(340px, calc(100vw - 2rem));max-height:280px;overflow-y:auto;';
         toolbar.style.position = 'relative';
         toolbar.appendChild(emojiPickerPanel);
+        initMobileToolbarMore(toolbar,
+            [boldBtn, italicBtn, underlineBtn, linkBtn, imageBtn, emojiBtn],
+            [undoBtn, redoBtn, strikeBtn, colorDropdownContainer, clearFormatBtn, headingDropdownContainer, listDropdownContainer, blockquoteBtn, codeDropdownContainer, spoilerBtn, nsfwBtn]);
 
         function renderEmojiPicker() {
             emojiPickerPanel.innerHTML = '';
