@@ -221,7 +221,7 @@ whenBodyReady(() => {
             const phaseAStart = performance.now();
             const prereqs = await Promise.allSettled([
                 loadScript("https://cdn.jsdelivr.net/npm/@popperjs/core@2.11.8/dist/umd/popper.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@5b946c6a86148ff47588e7254a6059a0a386a837/modules/api-cache.js")
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@5b946c6a86148ff47588e7254a6059a0a386a837/modules/api-cache.min.js")
             ]);
             if (prereqs[0].status === "rejected") {
                 throw new Error("[Boot] Popper failed to load — critical");
@@ -323,7 +323,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.editor)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6b65e3296b8ea406ae9e296039efaedd4884021f/modules/editor-module.min.js")
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@44ff1fd3ad3b17779f3168bbbb4a7f9c281cf437/modules/editor-module.min.js")
                     );
                 }
 
@@ -336,7 +336,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.profileOnly)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@32ce62306651e6091a4f9cdbae72cf0f4cb62123/modules/profile.js")
+                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@32ce62306651e6091a4f9cdbae72cf0f4cb62123/modules/profile.min.js")
                     );
                 }
 
