@@ -9939,8 +9939,8 @@ body#user .cp .list > li > .Sub.Item {
 }
 body#user .cp .list > li.is-field > .Sub.Item:first-child { flex: 0 1 15rem; }
 body#user .cp .list > li.is-field > .Sub.Item:last-child:not(:first-child) { flex: 1 1 18rem; }
-body#user .cp .list > li.is-field.is-wide-label > .Sub.Item:first-child { flex: 1 1 22rem; }
-body#user .cp .list > li.is-field.is-wide-label > .Sub.Item:last-child:not(:first-child) { flex: 0 1 14rem; }
+body#user .cp .list > li.is-field.is-wide-label > .Sub.Item:first-child { flex: 2 1 22rem; }
+body#user .cp .list > li.is-field.is-wide-label > .Sub.Item:last-child:not(:first-child) { flex: 1 1 14rem; max-width: 24rem; }
 body#user .cp .list > li.is-field.is-tall { align-items: flex-start; }
 body#user .cp .list > li.is-field.is-tall > .Sub.Item:first-child { padding-top: 0.6rem !important; }
 body#user .cp .list > li.is-note,
@@ -10041,6 +10041,8 @@ body#user .cp .list > li.ucp-choice input[type=radio] { accent-color: var(--prim
 
 /* --- segmented control (avatar source tabs) --- */
 body#user .cp ul.tabs2 {
+  height: auto !important;
+  align-items: stretch;
   display: flex;
   gap: var(--space-xs);
   margin: var(--space-md) var(--pad-5);
@@ -10052,20 +10054,22 @@ body#user .cp ul.tabs2 {
 body#user .cp ul.tabs2 > li {
   flex: 1 1 0;
   width: auto !important;
-  margin: 0;
-  padding: 0;
+  height: auto !important;
+  min-height: 0;
+  margin: 0 !important;
+  padding: 0 !important;
   float: none;
-  border: 0;
+  border: 0 !important;
   border-radius: var(--radius-sm);
-  background: none;
+  background: none !important;
   text-align: center;
   cursor: pointer;
 }
 body#user .cp ul.tabs2 > li > div { position: relative; }
 body#user .cp ul.tabs2 input[type=radio] { position: absolute; opacity: 0; pointer-events: none; }
 body#user .cp ul.tabs2 label { display: block; padding: 0.6rem 0.4rem; font-size: var(--text-sm); cursor: pointer; color: var(--text-secondary); }
-body#user .cp ul.tabs2 > li.current { background: var(--surface-color); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); }
-body#user .cp ul.tabs2 > li.current label { color: var(--primary-color); }
+body#user .cp ul.tabs2 > li.current { background: var(--surface-color) !important; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); }
+body#user .cp ul.tabs2 > li.current label { color: var(--primary-color) !important; }
 body#user .cp ul.tabs2 > li:focus-within { outline: 2px solid var(--primary-color); outline-offset: 1px; }
 
 /* --- avatar --- */
@@ -10227,7 +10231,7 @@ body#user .cp .ucp-field-with-action > :is(input[type=text]) { flex: 1 1 10rem; 
 body#user .cp .ucp-field-with-action > input.codebuttons { flex: 0 0 auto; min-width: 2.75rem; }
 
 /* secondary buttons inside forms (Random, etc.) */
-body#user .cp input[type=button].forminput:not(.codebuttons),
+body#user .cp .list input[type=button].forminput:not(.codebuttons),
 body#user .cp .ucp-btn-secondary {
   min-height: 2.5rem;
   padding: 0.4rem 1rem;
@@ -10239,9 +10243,9 @@ body#user .cp .ucp-btn-secondary {
   border-radius: var(--radius);
   cursor: pointer;
 }
-body#user .cp input[type=button].forminput:not(.codebuttons):hover,
+body#user .cp .list input[type=button].forminput:not(.codebuttons):hover,
 body#user .cp .ucp-btn-secondary:hover { background: var(--hover-color); border-color: var(--primary-color); }
-body#user .cp input[type=button].forminput:not(.codebuttons):focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+body#user .cp .list input[type=button].forminput:not(.codebuttons):focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
 .ucp-pw-row { display: flex; align-items: stretch; gap: var(--space-sm); flex-wrap: wrap; }
 .ucp-pw-row > .ucp-pw { flex: 1 1 14rem; min-width: 0; }
 
@@ -10251,3 +10255,56 @@ body#user .cp input[type=button].forminput:not(.codebuttons):focus-visible { out
   body#user .cp .darkbar input[type=submit],
   body#user .cp .darkbar input[type=button] { min-height: 2.5rem; padding: 0.4rem 1rem; }
 }
+
+/* 35c. refinements after the phone pass (Avatar, Signature, Settings, Email, Password) */
+
+/* the legacy skin pads the input cells inline (e.g. 1.5em above and below the avatar URL) */
+body#user .cp .list > li > .Sub.Item > div[style*="padding"] { padding: 0 !important; }
+
+/* hint rows (size limits, link rows): small and muted, full width */
+body#user .cp .list > li.is-note > .Sub.Item { flex: 1 1 100%; width: auto !important; color: var(--text-secondary); font-size: var(--text-sm); line-height: 1.55; }
+body#user .cp .list > li.is-note > .Sub.Item + .Sub.Item { margin-top: var(--space-xs) !important; }
+
+/* a select with an icon label in front (privacy, language): one line */
+body#user .cp .ucp-icon-field { display: flex !important; align-items: center; gap: var(--space-sm); }
+body#user .cp .ucp-icon-field > label { flex: none; line-height: 0; }
+body#user .cp .ucp-icon-field > select { flex: 1 1 auto; min-width: 0; }
+
+/* the legacy skin's blue "info" box (current time) */
+body#user .cp b.info {
+  display: inline-block;
+  padding: 0.25rem 0.6rem;
+  color: var(--text-primary);
+  background: var(--surface-light);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+}
+
+/* the legacy skin draws its own tick inside checked checkboxes */
+body#user .cp input.ucp-switch::before { content: none !important; }
+
+/* signature page: the old toolbar until the editor replaces it */
+body#user .cp select.codebuttons { width: auto !important; min-width: 7rem; }
+body#user .cp input[type=file] {
+  padding: var(--space-sm);
+  background: var(--bg-color);
+  border: 1px dashed var(--border-color);
+  border-radius: var(--radius);
+  box-sizing: border-box;
+}
+body#user .cp input[type=file]::file-selector-button {
+  margin-right: var(--space-md);
+  padding: 0.4rem 0.9rem;
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  background: var(--surface-light);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+/* password strength: no reserved empty line under the meter */
+.ucp-meter-text { min-height: 0; line-height: 1.2; }
+.ucp-meter-text:empty { display: none; }
