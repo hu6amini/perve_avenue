@@ -195,6 +195,8 @@ var UserCPModule = (function (Utils) {
                 return;
             }
             if (controls.length >= 1) li.classList.add('is-field');
+            if (controls.length === 1 && controls[0].tagName === 'TEXTAREA') li.classList.add('is-tall');
+            if (first.textContent.trim().length > 40) li.classList.add('is-wide-label');
             // a lone checkbox in the last cell: label on the left, switch on the right
             if (controls.length === 1 && controls[0].type === 'checkbox') li.classList.add('is-toggle-end');
             // name the control after the text next to it, without touching the markup
@@ -362,7 +364,7 @@ var UserCPModule = (function (Utils) {
     var METER_TEXT = ['', 'Weak', 'Fair', 'Good', 'Strong'];
 
     function addMeter(input) {
-        var wrap = input.closest('.ucp-pw') || input;
+        var wrap = input.closest('.ucp-pw-row') || input.closest('.ucp-pw') || input;
         var meter = el('div', 'ucp-meter');
         meter.setAttribute('data-level', '0');
         for (var i = 0; i < 4; i++) meter.appendChild(el('span'));
@@ -385,8 +387,20 @@ var UserCPModule = (function (Utils) {
         Object.keys(spec).forEach(function (name) {
             var input = qs('input[name="' + name + '"]', root);
             if (!input) return;
-            wrapPassword(input, spec[name]);
-            if (name === 'new_pass_1') updates.meter = addMeter(input);
+            var pw = wrapPassword(input, spec[name]);
+            if (name === 'new_pass_1') {
+                // keep the page's "Random" button on the same row as the field
+                var cell = pw && pw.parentNode;
+                var rnd = cell && qs('input[type=button]', cell);
+                if (rnd) {
+                    var row = el('div', 'ucp-pw-row');
+                    cell.insertBefore(row, pw);
+                    row.appendChild(pw);
+                    row.appendChild(rnd);
+                    rnd.classList.add('ucp-btn-secondary');
+                }
+                updates.meter = addMeter(input);
+            }
         });
         // the page's "Random" button fills new_pass_1: show it so it can be copied
         if (typeof window.generate === 'function' && !window.generate.__ucp) {
@@ -432,7 +446,10 @@ var UserCPModule = (function (Utils) {
         if (f.UserName) { f.UserName.setAttribute('autocomplete', 'nickname'); f.UserName.setAttribute('autocapitalize', 'off'); }
         if (f.WebSite) { f.WebSite.setAttribute('inputmode', 'url'); f.WebSite.setAttribute('autocomplete', 'url'); }
         var omega = qs('input.codebuttons[value*="Ω"]', form);
-        if (omega) omega.setAttribute('aria-label', 'Character map');
+        if (omega) {
+            omega.setAttribute('aria-label', 'Character map');
+            if (omega.parentNode && omega.parentNode.classList.contains('Sub')) omega.parentNode.classList.add('ucp-field-with-action');
+        }
         addPreview(f.member_title, 'Preview');
         addPreview(f.Interests, 'Preview');
         replaceAjaxOutput();
