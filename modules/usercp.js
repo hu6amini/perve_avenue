@@ -189,12 +189,14 @@ var UserCPModule = (function (Utils) {
             var first = cells[0], last = cells[cells.length - 1];
             var controls = qsa('input, select, textarea', last).filter(isControl);
             var firstControls = qsa('input', first).filter(isControl);
+            if (!controls.length && !firstControls.length) { li.classList.add('is-note'); return; }
 
             if (firstControls.length === 1 && /^(checkbox|radio)$/i.test(firstControls[0].type)) {
                 li.classList.add(firstControls[0].type === 'radio' ? 'is-choice' : 'is-toggle');
                 return;
             }
             if (controls.length >= 1) li.classList.add('is-field');
+            if (controls.length === 1 && controls[0].tagName === 'SELECT' && qs('label img, label i', last)) last.classList.add('ucp-icon-field');
             if (controls.length === 1 && controls[0].tagName === 'TEXTAREA') li.classList.add('is-tall');
             if (first.textContent.trim().length > 40) li.classList.add('is-wide-label');
             // a lone checkbox in the last cell: label on the left, switch on the right
@@ -216,8 +218,13 @@ var UserCPModule = (function (Utils) {
     function enhanceControls(root) {
         qsa('input[type=checkbox]', root).forEach(function (c) { c.classList.add('ucp-switch'); });
         qsa('.main_list .list > li', root).forEach(function (li) {
-            var radio = qs('input[type=radio]', li);
-            if (!radio || li.closest('.tabs2')) return;
+            if (li.closest('.tabs2') || qs('.tabs2', li)) return;   // the avatar source tabs are a segmented control
+            var radio = null;
+            Array.prototype.some.call(li.children, function (c) {
+                if (c.classList && c.classList.contains('Sub')) { radio = qs('input[type=radio]', c); }
+                return !!radio;
+            });
+            if (!radio) return;
             li.classList.add('ucp-choice');
             var sync = function () { li.classList.toggle('is-checked', radio.checked); };
             radio.form && radio.form.addEventListener('change', function () {
