@@ -9862,7 +9862,8 @@ body#user .cp > ul.tabs a {
 }
 body#user .cp > ul.tabs a:hover { background: var(--hover-color); color: var(--text-primary); }
 body#user .cp > ul.tabs li.current a {
-  background: var(--primary-light);
+  background: rgba(5, 150, 105, 0.14);
+  background: color-mix(in srgb, var(--primary-color) 16%, transparent);
   color: var(--primary-color);
   font-weight: 600;
 }
@@ -9936,8 +9937,12 @@ body#user .cp .list > li > .Sub.Item {
   text-align: left !important;
   color: var(--text-primary);
 }
-body#user .cp .list > li.is-field > .Sub.Item:first-child { flex: 2 1 16rem; }
-body#user .cp .list > li.is-field > .Sub.Item:last-child:not(:first-child) { flex: 1 1 12rem; }
+body#user .cp .list > li.is-field > .Sub.Item:first-child { flex: 0 1 15rem; }
+body#user .cp .list > li.is-field > .Sub.Item:last-child:not(:first-child) { flex: 1 1 18rem; }
+body#user .cp .list > li.is-field.is-wide-label > .Sub.Item:first-child { flex: 1 1 22rem; }
+body#user .cp .list > li.is-field.is-wide-label > .Sub.Item:last-child:not(:first-child) { flex: 0 1 14rem; }
+body#user .cp .list > li.is-field.is-tall { align-items: flex-start; }
+body#user .cp .list > li.is-field.is-tall > .Sub.Item:first-child { padding-top: 0.6rem !important; }
 body#user .cp .list > li.is-note,
 body#user .cp .list > li.Item {
   display: block;
@@ -10026,7 +10031,11 @@ body#user .cp .list > li.ucp-choice {
 }
 body#user .cp .list > li.ucp-choice > .Sub.Item:first-child { flex: 0 0 auto; }
 body#user .cp .list > li.ucp-choice > .Sub.Item:last-child { flex: 1 1 auto; cursor: pointer; }
-body#user .cp .list > li.ucp-choice.is-checked { border-color: var(--primary-color); background: var(--primary-light); }
+body#user .cp .list > li.ucp-choice.is-checked {
+  border-color: var(--primary-color);
+  background: rgba(5, 150, 105, 0.14);
+  background: color-mix(in srgb, var(--primary-color) 16%, transparent);
+}
 body#user .cp .list > li.ucp-choice input[type=radio] { accent-color: var(--primary-color); width: 1.15rem; height: 1.15rem; margin: 0.15rem 0 0; }
 .ucp-brand { margin: 0 0.15em; font-size: 1.05em; vertical-align: -0.05em; }
 
@@ -10080,7 +10089,11 @@ body#user .cp .ucp-dropzone {
   text-align: center;
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
-body#user .cp .ucp-dropzone.is-drag { border-color: var(--primary-color); background: var(--primary-light); }
+body#user .cp .ucp-dropzone.is-drag {
+  border-color: var(--primary-color);
+  background: rgba(5, 150, 105, 0.14);
+  background: color-mix(in srgb, var(--primary-color) 16%, transparent);
+}
 
 /* --- previews, counters, status icons --- */
 .ucp-counter { margin-top: var(--space-xs); text-align: right; font-size: var(--text-xs); color: var(--text-tertiary); }
@@ -10204,4 +10217,37 @@ body#user .cp .ucp-savebar-row .darkbar {
   body#user .cp h3.sunbar { padding-left: var(--pad-4); padding-right: var(--pad-4); }
   body#user .cp ul.tabs2 { margin-left: var(--pad-4); margin-right: var(--pad-4); }
   body#user .cp ul.tabs2 label { font-size: var(--text-xs); }
+}
+
+/* 35b. refinements after the first test pass */
+
+/* a text field with a small action button next to it (nickname + character map) */
+body#user .cp .ucp-field-with-action { display: flex !important; align-items: stretch; gap: var(--space-sm); flex-wrap: wrap; }
+body#user .cp .ucp-field-with-action > :is(input[type=text]) { flex: 1 1 10rem; width: auto !important; min-width: 0; }
+body#user .cp .ucp-field-with-action > input.codebuttons { flex: 0 0 auto; min-width: 2.75rem; }
+
+/* secondary buttons inside forms (Random, etc.) */
+body#user .cp input[type=button].forminput:not(.codebuttons),
+body#user .cp .ucp-btn-secondary {
+  min-height: 2.5rem;
+  padding: 0.4rem 1rem;
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  background: var(--surface-light);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+body#user .cp input[type=button].forminput:not(.codebuttons):hover,
+body#user .cp .ucp-btn-secondary:hover { background: var(--hover-color); border-color: var(--primary-color); }
+body#user .cp input[type=button].forminput:not(.codebuttons):focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+.ucp-pw-row { display: flex; align-items: stretch; gap: var(--space-sm); flex-wrap: wrap; }
+.ucp-pw-row > .ucp-pw { flex: 1 1 14rem; min-width: 0; }
+
+@media (max-width: 560px) {
+  body#user .cp .darkbar { padding: var(--space-sm) var(--pad-4); gap: var(--space-sm); }
+  body#user .cp .ucp-savebar-row .darkbar { padding-bottom: calc(var(--space-sm) + env(safe-area-inset-bottom, 0px)); }
+  body#user .cp .darkbar input[type=submit],
+  body#user .cp .darkbar input[type=button] { min-height: 2.5rem; padding: 0.4rem 1rem; }
 }
