@@ -195,6 +195,8 @@ var UserCPModule = (function (Utils) {
                 return;
             }
             if (controls.length >= 1) li.classList.add('is-field');
+            // a lone checkbox in the last cell: label on the left, switch on the right
+            if (controls.length === 1 && controls[0].type === 'checkbox') li.classList.add('is-toggle-end');
             // name the control after the text next to it, without touching the markup
             if (controls.length === 1 && !controls[0].getAttribute('aria-labelledby')) {
                 var hasTextLabel = Array.prototype.some.call(controls[0].labels || [], function (l) {
