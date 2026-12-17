@@ -10289,11 +10289,11 @@ body#user .cp input[type=file]::file-selector-button {
 
 /* ===== MIDNIGHT LOUNGE: lighting ===== */
 /* 2. Signature: rim light, like the edge on the figure */
-:is(.post-card, .modern-card, .latest-post-card, .stats-section, .mp-card, .mp-stat, .mp-hero, .modern-poll) {
+:is(.post-card, .modern-card, .latest-post-card, .stats-section, .mp-card, .mp-stat, .mp-hero, .modern-poll, .modern-editor-fastreply) {
   border-color: var(--border-color);
   border-top-color: var(--rim);
 }
-:is(.post-card, .modern-card, .latest-post-card, .modern-poll):hover {
+:is(.post-card, .modern-card, .latest-post-card, .modern-poll, .modern-editor-fastreply):hover {
   border-color: color-mix(in srgb, var(--primary-color) 30%, transparent);
   border-top-color: var(--lamp);
   box-shadow: var(--glow);
