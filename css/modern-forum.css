@@ -59,7 +59,6 @@
 }
 .post-card:hover {
   box-shadow: var(--shadow-md);
-  transform: translateY(-2px);
   border-color: color-mix(in srgb, var(--primary-color) 40%, transparent);
 }
 
@@ -10297,6 +10296,7 @@ body#user .cp input[type=file]::file-selector-button {
   border-color: color-mix(in srgb, var(--primary-color) 30%, transparent);
   border-top-color: var(--lamp);
   box-shadow: var(--glow);
+  transform: translateY(-2px);
 }
 
 /* 3. Section rules fade like lamplight instead of a solid bar */
