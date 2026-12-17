@@ -7667,7 +7667,8 @@ body.has-docked-editor {
     align-items: center !important;
     justify-content: space-between !important;
     padding-bottom: var(--space-sm) !important;
-    border-bottom: 2px solid var(--primary-color) !important;
+    border-bottom: 1px solid;
+    border-image: linear-gradient(90deg, var(--lamp), var(--rose) 30%, var(--plum) 60%, transparent) 1;
     margin: 0 0 var(--space-md) 0 !important;
 }
 .FFA-head span {
