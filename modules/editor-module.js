@@ -338,7 +338,7 @@ var EditorModule = (function (Utils, EventBus) {
         toolbar.insertBefore(panel, more.nextSibling);
 
         // remember where every secondary tool lives and give it a text label
-        var items = secondary.filter(Boolean).map(function (el) {
+        var items = secondary.filter(function (e) { return e && e.parentNode; }).map(function (el) {
             var btn = el.matches('button') ? el : el.querySelector('button.modern-editor-btn');
             if (btn && !btn.querySelector('.ff-btn-label')) {
                 var raw = (btn.getAttribute('aria-label') || btn.title || '').replace(/\s*\(.*$/, '').trim();
@@ -396,6 +396,100 @@ var EditorModule = (function (Utils, EventBus) {
                 !panel.querySelector('.modern-dropdown-menu.is-open, .modern-emoji-picker.is-open')) setOpen(false);
         }
         document.addEventListener('pointerdown', onPointerDown, true);
+    }
+
+    // ── Signature editor (body#user, CODE=22) ────────────────────────────
+    // The signature textarea holds a hybrid: plain text with newlines, a few
+    // BBCode tags ([IMG], [URL=], [QUOTE], [CODE] ...) and simple HTML (<b>, <i>,
+    // <u>, <del>, lists, links, emoji spans). The server turns every <img> into
+    // [IMG]url[/IMG]. These two functions decide whether the editor can carry a
+    // given signature without losing anything, and write the editor's content
+    // back in that same dialect.
+    var SIG_BBCODE_OK = { img: 1, b: 1, i: 1, u: 1, s: 1, url: 1, email: 1, list: 1, '*': 1, quote: 1, code: 1 };
+    var SIG_HTML_OK = { b: 1, strong: 1, i: 1, em: 1, u: 1, s: 1, del: 1, strike: 1, br: 1, p: 1, a: 1, img: 1,
+                        ul: 1, ol: 1, li: 1, blockquote: 1, code: 1, pre: 1, span: 1, h1: 1, h2: 1, h3: 1 };
+
+    function signatureIsEditable(raw) {
+        raw = raw || '';
+        var m;
+        var bb = /\[(\/?)([a-z*]+)(?:=[^\]\n]*)?\]/gi;
+        while ((m = bb.exec(raw))) {
+            var name = m[2].toLowerCase();
+            if (!SIG_BBCODE_OK[name]) return { ok: false, reason: 'it uses [' + name + '] formatting' };
+            // [url] without "=" is not converted by the editor
+            if (name === 'url' && !m[1] && m[0].indexOf('=') === -1) return { ok: false, reason: 'it uses a plain [url] tag' };
+        }
+        var tags = /<\/?([a-z][a-z0-9]*)\b([^>]*)>/gi;
+        while ((m = tags.exec(raw))) {
+            var tag = m[1].toLowerCase(), attrs = m[2];
+            if (!SIG_HTML_OK[tag]) return { ok: false, reason: 'it uses <' + tag + '> markup' };
+            if (m[0].charAt(1) === '/') continue;   // closing tags carry no attributes
+            if (/\sstyle\s*=/i.test(attrs)) return { ok: false, reason: 'it uses custom styles' };
+            if (tag === 'span' && !/\bclass\s*=\s*["'][^"']*\b(?:e1a-[\w-]+|twemoji|ff-inline-code|ff-code-lang)\b/i.test(attrs)) {
+                return { ok: false, reason: 'it uses custom styling' };
+            }
+        }
+        return { ok: true, reason: '' };
+    }
+
+    // htmlToLegacy output (editor HTML with quotes/code already turned into BBCode) -> signature text
+    function signatureFromLegacy(html) {
+        if (!html) return '';
+        var doc = new DOMParser().parseFromString('<body>' + html + '</body>', 'text/html');
+        var esc = function (t) { return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); };
+        var escAttr = function (t) { return esc(t).replace(/"/g, '&quot;'); };
+        var MARKS = { strong: 'b', b: 'b', em: 'i', i: 'i', u: 'u', s: 'del', del: 'del', strike: 'del' };
+
+        function inline(node) {
+            var out = '';
+            Array.prototype.forEach.call(node.childNodes, function (c) {
+                if (c.nodeType === 3) { out += esc(c.nodeValue); return; }
+                if (c.nodeType !== 1) return;
+                var t = c.tagName.toLowerCase();
+                var cls = c.getAttribute('class') || '';
+                if (t === 'br') { out += '\n'; return; }
+                if (t === 'img') {
+                    var alt = c.getAttribute('alt') || '';
+                    if (/\btwemoji\b/.test(cls) && alt) { out += esc(alt); return; }   // an emoji stays a character
+                    var src = c.getAttribute('src') || '';
+                    if (src) out += '[IMG]' + src + '[/IMG]';
+                    return;
+                }
+                if (t === 'a') {
+                    out += '<a href="' + escAttr(c.getAttribute('href') || '') + '" target="_blank">' + inline(c) + '</a>';
+                    return;
+                }
+                if (MARKS[t]) { out += '<' + MARKS[t] + '>' + inline(c) + '</' + MARKS[t] + '>'; return; }
+                if (t === 'ul' || t === 'ol' || t === 'li') { out += '<' + t + '>' + inline(c) + '</' + t + '>'; return; }
+                if (t === 'span' && /\b(?:ff-inline-code|ff-code-lang)\b/.test(cls)) {
+                    out += '<span class="' + escAttr(cls) + '">' + inline(c) + '</span>';
+                    return;
+                }
+                out += inline(c);
+            });
+            return out;
+        }
+
+        var BLOCKS = { p: 1, div: 1, h1: 1, h2: 1, h3: 1, ul: 1, ol: 1, pre: 1 };
+        var lines = [];
+        var cur = null;   // a run of inline nodes at the top level (e.g. a [QUOTE] block's text)
+        function flush() { if (cur !== null) { lines.push(cur); cur = null; } }
+        Array.prototype.forEach.call(doc.body.childNodes, function (n) {
+            if (n.nodeType === 1 && BLOCKS[n.tagName.toLowerCase()]) {
+                flush();
+                var t = n.tagName.toLowerCase();
+                lines.push(t === 'ul' || t === 'ol' ? '<' + t + '>' + inline(n) + '</' + t + '>' : inline(n));
+            } else {
+                var holder = doc.createElement('div');
+                holder.appendChild(n.cloneNode(true));
+                cur = (cur === null ? '' : cur) + inline(holder);
+            }
+        });
+        flush();
+        // The loader reads a blank line as the boundary between paragraphs and a single newline as a
+        // hard break, and it drops empty paragraphs, so write exactly that.
+        lines = lines.map(function (l) { return l.replace(/\n+$/, ''); }).filter(function (l) { return l.trim() !== ''; });
+        return lines.join('\n\n');
     }
 
     // Direct links to a video file (http/https only). Page links such as
@@ -3096,6 +3190,7 @@ function buildPollBuilder(legacyForm) {
 
         async function buildEditorInto(host, opts) {
         var editorRef = { current: null };
+        var isSignature = opts.mode === 'signature';
 
         // ── Legacy-textarea sync ─────────────────────────────────────────
         // Converting the whole document to legacy markup (and writing it to the
@@ -3106,6 +3201,7 @@ function buildPollBuilder(legacyForm) {
         // text.
         var _syncTimer = null;
         var _baselineHtml = null;   // doc at creation time, for the unsaved-changes check
+        var _sigEdited = false;     // signature mode: the textarea is only rewritten after a real edit
 function syncToLegacyNow() {
     if (_syncTimer) {
         clearTimeout(_syncTimer);
@@ -3114,15 +3210,20 @@ function syncToLegacyNow() {
 
     var ed = editorRef.current;
     if (!ed || ed.isDestroyed) return '';
+    if (isSignature && !_sigEdited) return '';
 
     var html = ed.getHTML();
     var legacy = '';
 
     if (!editorContentIsEmpty(html)) {
         legacy = htmlToLegacy(html);
-        legacy = wrapHashtagsInLegacyHtml(legacy, 1);
-        if (document.body && document.body.id === 'send') {
-            legacy = wrapHashtagsInSendMarkup(legacy);
+        if (isSignature) {
+            legacy = signatureFromLegacy(legacy);
+        } else {
+            legacy = wrapHashtagsInLegacyHtml(legacy, 1);
+            if (document.body && document.body.id === 'send') {
+                legacy = wrapHashtagsInSendMarkup(legacy);
+            }
         }
     }
 
@@ -3133,8 +3234,9 @@ function syncToLegacyNow() {
     return legacy;
 }
         function scheduleSync() {
+            if (isSignature) _sigEdited = true;
             if (_syncTimer) clearTimeout(_syncTimer);
-            _syncTimer = setTimeout(syncToLegacyNow, 300);
+            _syncTimer = setTimeout(syncToLegacyNow, isSignature ? 0 : 300);
         }
         function isDirty() {
             var ed = editorRef.current;
@@ -3469,6 +3571,7 @@ function syncToLegacyNow() {
             '<button type="button" class="modern-btn modern-btn-secondary modern-editor-preview-btn"><i class="fa-regular fa-eye"></i> Preview</button>' +
             '<button type="button" class="modern-btn modern-btn-primary modern-editor-submit-btn" aria-keyshortcuts="Control+Enter"><i class="fa-regular fa-floppy-disk"></i> ' + escapeHtml(opts.submitLabel || 'Submit') + '</button>';
         host.appendChild(actions);
+        if (opts.hideActions) actions.style.display = 'none';
 
         var submitBtn = actions.querySelector('.modern-editor-submit-btn');
         var previewBtn = actions.querySelector('.modern-editor-preview-btn');
@@ -3824,10 +3927,11 @@ function syncToLegacyNow() {
 
         addSep();
         var linkBtn = mkBtn('fa-regular fa-link', 'Insert link', 'Control+K');
-        var imageBtn = mkBtn('fa-regular fa-image', 'Insert image or video');
+        var imageBtn = mkBtn('fa-regular fa-image', isSignature ? 'Insert image' : 'Insert image or video');
         addSep();
         var spoilerBtn = mkBtn('fa-regular fa-square-caret-down', 'Spoiler', 'Control+Shift+S');
         var nsfwBtn = mkBtn('fa-regular fa-eye-slash', 'NSFW (hidden content)', 'Control+Shift+N');
+        if (isSignature) { spoilerBtn.remove(); nsfwBtn.remove(); }   // not available in signatures
 
         var emojiBtn = mkBtn('fa-regular fa-face-smile', 'Insert emoji');
         var emojiPanel = document.createElement('div');
@@ -4028,7 +4132,7 @@ function syncToLegacyNow() {
                         '<div class="ff-upload-dropzone-text">' +
                             '<div class="ff-upload-dropzone-primary"><em>Click to upload</em> or drag and drop</div>' +
                             '<div class="ff-upload-dropzone-secondary">or <button type="button" class="ff-upload-by-url">insert by URL</button></div>' +
-                            '<div class="ff-upload-dropzone-hint">Max 32 MB per image. Videos: insert a direct .mp4 / .webm link.</div>' +
+                            '<div class="ff-upload-dropzone-hint">Max 32 MB per image.' + (editor.schema.nodes.forumVideo ? ' Videos: insert a direct .mp4 / .webm link.' : '') + '</div>' +
                         '</div>' +
                         '<button type="button" class="ff-upload-btn is-danger ff-upload-dismiss-btn" aria-label="Remove"><i class="fa-regular fa-xmark" aria-hidden="true"></i></button>';
 
@@ -4183,8 +4287,8 @@ function syncToLegacyNow() {
                     });
                     urlBtn.addEventListener('click', function (e) {
                         e.preventDefault(); e.stopPropagation();
-                        showInputModal('Insert image or video URL', 'https://example.com/image.jpg or video.mp4', 'fa-image', function (url) {
-                            if (isVideoUrl(url)) { replaceWithVideo(url); return; }
+                        showInputModal(editor.schema.nodes.forumVideo ? 'Insert image or video URL' : 'Insert image URL', editor.schema.nodes.forumVideo ? 'https://example.com/image.jpg or video.mp4' : 'https://example.com/image.jpg', 'fa-image', function (url) {
+                            if (isVideoUrl(url) && editor.schema.nodes.forumVideo) { replaceWithVideo(url); return; }
                             const img = new Image();
                             img.onload = function () { replaceWithImage({ src: url, alt: 'image', loading: 'lazy', decoding: 'async', width: this.naturalWidth, height: this.naturalHeight }); };
                             img.onerror = function () { replaceWithImage({ src: url, alt: 'image', loading: 'lazy', decoding: 'async' }); };
@@ -5275,9 +5379,15 @@ function syncToLegacyNow() {
 
         var initialHtml = ensureTrailingParagraphInHtml(opts.initialHtml || '');
 
+        // A signature has no embeds, videos, link previews, spoilers, NSFW marks or mentions.
+        var SIGNATURE_EXCLUDED = { liteYouTube: 1, liteVimeo: 1, forumVideo: 1, spoiler: 1, nsfw: 1, linkPreview: 1, mention: 1 };
+        function composeExtensions(list) {
+            return isSignature ? list.filter(function (e) { return !SIGNATURE_EXCLUDED[e.name]; }) : list;
+        }
+
         var editor = new Editor({
             element: editorEl,
-            extensions: [
+            extensions: composeExtensions([
                 StarterKit.configure({ codeBlock: false, blockquote: false }),
                 CustomBlockquote,
                 CustomCodeBlock,
@@ -5295,13 +5405,13 @@ function syncToLegacyNow() {
                 TrailingEmbedParagraph, DeleteAdjacentAtom, 
                 InlineAtomSelectionHighlight, 
                 ForceImageSelection,
-                CharacterCount.configure({ limit: MAX_MESSAGE_LENGTH > 0 ? MAX_MESSAGE_LENGTH : null }),
+                CharacterCount.configure({ limit: (!isSignature && MAX_MESSAGE_LENGTH > 0) ? MAX_MESSAGE_LENGTH : null }),
                 Typography
-            ],
+            ]),
             content: initialHtml,
             editorProps: {
-                attributes: { class: 'modern-wysiwyg-content', 'aria-label': 'Message body' },
-                plugins: [linkPreviewPlugin],
+                attributes: { class: 'modern-wysiwyg-content', 'aria-label': opts.ariaLabel || 'Message body' },
+                plugins: isSignature ? [] : [linkPreviewPlugin],
                 transformPastedHTML: function (html) {
                     if (!html || typeof html !== 'string') return html;
                     if (html.indexOf('&nbsp') === -1 &&
@@ -5345,7 +5455,7 @@ function syncToLegacyNow() {
                         var txt = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
                         if (txt) {
                             var url = txt.trim();
-                            if (/^https?:\/\/\S+$/.test(url) && isVideoUrl(url)) {
+                            if (!isSignature && /^https?:\/\/\S+$/.test(url) && isVideoUrl(url)) {
                                 event.preventDefault();
                                 insertForumVideo(url);
                                 return true;
@@ -5372,7 +5482,7 @@ function syncToLegacyNow() {
                     var clipboard = event.clipboardData;
                     if (clipboard) {
                         var htmlData = clipboard.getData('text/html');
-                        if (htmlData && htmlData.indexOf('<iframe') !== -1) {
+                        if (!isSignature && htmlData && htmlData.indexOf('<iframe') !== -1) {
                             var srcMatch = htmlData.match(/<iframe[^>]+src=["']([^"']+)["']/i);
                             var iframeSrc = srcMatch ? srcMatch[1].replace(/&amp;/g, '&') : '';
                             if (iframeSrc) {
@@ -5392,7 +5502,7 @@ function syncToLegacyNow() {
                         }
 
                         var textData = clipboard.getData('text/plain');
-                        if (textData) {
+                        if (!isSignature && textData) {
                             var candidate = textData.trim();
                             if (/^https?:\/\/\S+$/.test(candidate)) {
                                 var yt = parseYouTubeUrl(candidate);
@@ -5417,14 +5527,15 @@ function syncToLegacyNow() {
                     keydown: function (view, event) {
                         var mod = event.ctrlKey || event.metaKey;
                         if (mod && event.key === 'Enter') {
+                            if (isSignature) return false;
                             event.preventDefault();
                             if (submitBtn && !submitBtn.disabled) submitBtn.click();
                             return true;
                         }
                         if (mod && !event.shiftKey && (event.key === 'k' || event.key === 'K')) { event.preventDefault(); linkBtn.click(); return true; }
                         if (mod && !event.shiftKey && (event.key === 'e' || event.key === 'E')) { event.preventDefault(); editor.chain().focus().toggleCode().run(); return true; }
-                        if (event.ctrlKey && event.shiftKey && (event.key === 's' || event.key === 'S')) { event.preventDefault(); spoilerBtn.click(); return true; }
-                        if (event.ctrlKey && event.shiftKey && (event.key === 'n' || event.key === 'N')) { event.preventDefault(); nsfwBtn.click(); return true; }
+                        if (!isSignature && event.ctrlKey && event.shiftKey && (event.key === 's' || event.key === 'S')) { event.preventDefault(); spoilerBtn.click(); return true; }
+                        if (!isSignature && event.ctrlKey && event.shiftKey && (event.key === 'n' || event.key === 'N')) { event.preventDefault(); nsfwBtn.click(); return true; }
                         return false;
                     }
                 }
@@ -5442,7 +5553,7 @@ function syncToLegacyNow() {
                     editor.view.dispatch(tr);
                 })();
 
-                if (opts.mode === 'reply') return;
+                if (opts.mode === 'reply' || isSignature) return;
 
                 if (opts.mode === 'fastedit') {
                     setTimeout(function () {
@@ -5470,6 +5581,7 @@ function syncToLegacyNow() {
 
         editorRef.current = editor;
         _baselineHtml = editor.getHTML();
+        _sigEdited = false;   // anything the editor did while building itself is not an edit
 
         if (opts.metaSection) {
             if (typeof opts.metaSection.attachEditor === 'function') {
@@ -5480,7 +5592,7 @@ function syncToLegacyNow() {
             }
         }
 
-        if (opts.onSync && opts.mode !== 'reply') {
+        if (opts.onSync && opts.mode !== 'reply' && !isSignature) {
             var _initHtml = editor.getHTML();
             if (!editorContentIsEmpty(_initHtml)) {
                 try {
@@ -6011,6 +6123,7 @@ host.__editorSync = function () {
     if (editorContentIsEmpty(html)) return '';
 
     var synced = htmlToLegacy(html);
+    if (isSignature) return signatureFromLegacy(synced);
     if (document.body && document.body.id === 'send') {
         synced = wrapHashtagsInSendMarkup(synced);
     }
@@ -6167,6 +6280,90 @@ host.__editorSync = function () {
             container.innerHTML = '<div style="color:red;padding:1rem;">Editor failed to load. <button onclick="location.reload()">Reload</button></div>';
         }
     }
+
+function isSignaturePage() {
+    if (!document.body || document.body.id !== 'user') return false;
+    var post = document.getElementById('Post');
+    var form = post && post.form;
+    var code = form && form.querySelector('input[name="CODE"]');
+    return !!(code && code.value === '23');
+}
+
+async function buildSignatureEditor() {
+    if (document.getElementById('modern-editor-signature')) return;
+    var legacyPost = document.getElementById('Post');
+    var legacyForm = legacyPost && legacyPost.form;
+    if (!legacyPost || !legacyForm || !isSignaturePage()) return;
+
+    var legacyRow = legacyForm.closest('li');
+    var list = legacyRow && legacyRow.parentNode;
+    if (!list) return;
+    var toolbarRow = null;   // the row with the old BBCode buttons
+    Array.prototype.some.call(list.children, function (li) {
+        if (li.querySelector && li.querySelector('.codebuttons')) { toolbarRow = li; return true; }
+        return false;
+    });
+
+    // Fidelity first: a signature the editor cannot carry unchanged keeps the plain textarea.
+    var raw = legacyPost.value;
+    var check = signatureIsEditable(raw);
+    if (!check.ok) {
+        if (!list.querySelector('.ucp-sig-notice')) {
+            var note = document.createElement('li');
+            note.className = 'ucp-sig-notice';
+            note.innerHTML = '<i class="fa-regular fa-circle-info" aria-hidden="true"></i> ' +
+                '<span>This signature is shown as text because ' + escapeHtml(check.reason) +
+                ', which the visual editor would not keep. Edit it with the toolbar below.</span>';
+            list.insertBefore(note, toolbarRow || legacyRow);
+        }
+        return;
+    }
+
+    var MAX = parseInt(legacyPost.getAttribute('maxlength'), 10) || 5000;
+    var row = document.createElement('li');
+    row.className = 'ucp-sig-editor';
+    var container = document.createElement('div');
+    container.id = 'modern-editor-signature';
+    container.className = 'modern-editor-container modern-editor-container--signature';
+    row.appendChild(container);
+    list.insertBefore(row, toolbarRow || legacyRow);
+
+    var counter = document.createElement('div');
+    counter.className = 'ucp-counter';
+    counter.setAttribute('aria-live', 'polite');
+    function updateCounter(n) {
+        counter.textContent = n + ' / ' + MAX + (n > MAX ? ' - too long, please shorten it' : '');
+        counter.classList.toggle('is-near', n > MAX * 0.9 && n <= MAX);
+        counter.classList.toggle('is-over', n > MAX);
+    }
+
+    try {
+        await buildEditorInto(container, {
+            mode: 'signature',
+            initialHtml: await legacyToHtmlAsync(raw),
+            placeholder: 'Write your signature…',
+            ariaLabel: 'Signature',
+            hideHeader: true,
+            hideActions: true,
+            // written on every change, so the page's own Save button (which submits the
+            // form without firing any event) always sends the current content
+            onSync: function (legacy) {
+                legacyPost.value = legacy;
+                legacyPost.dispatchEvent(new Event('input', { bubbles: true }));
+                updateCounter(legacy.length);
+            }
+        });
+    } catch (err) {
+        console.error('[EditorModule] signature editor failed, keeping the plain textarea:', err);
+        row.remove();
+        return;
+    }
+    container.appendChild(counter);
+    updateCounter(raw.length);
+    // only now hide the old controls (the textarea stays in the form, hidden)
+    if (toolbarRow) toolbarRow.classList.add('ucp-sig-legacy');
+    legacyRow.classList.add('ucp-sig-legacy');
+}
 
 async function buildFullEditor() {
     var legacySend = document.querySelector('.send');
@@ -6832,6 +7029,9 @@ body.set('Post', newBbcode);
         }
         if (document.body.id === 'send' && document.querySelector('.send')) {
             promises.push(buildFullEditor());
+        }
+        if (document.body.id === 'user' && isSignaturePage()) {
+            promises.push(buildSignatureEditor());
         }
 
         registerObservers();
