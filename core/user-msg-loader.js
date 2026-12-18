@@ -28,13 +28,24 @@ whenBodyReady(() => {
         url.indexOf("CODE=01") === -1 &&
         url.indexOf("CODE=02") === -1;
 
+    const MESSENGER_URL = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4bf7dbcaff661cb88ce79641323d3e84dcec3534/modules/messenger.min.js";
+    const EDITOR_MODULE_URL = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@f7c71008bcb53baa6753256d3ca2653c9d52070e/modules/editor-module.min.js";
+    const FORUM_ENHANCER_URL = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6f0f2d2953d406c83205a4466c8f3b48e72ab235/core/forum-enhancer.min.js";
+
     if (IS_COMPOSE_SECTION) {
         const messengerLink = document.createElement("link");
         messengerLink.rel = "preload";
         messengerLink.as = "script";
         messengerLink.crossOrigin = "anonymous";
-        messengerLink.href = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4bf7dbcaff661cb88ce79641323d3e84dcec3534/modules/messenger.min.js";
+        messengerLink.href = MESSENGER_URL;
         document.head.appendChild(messengerLink);
+
+        const editorLink = document.createElement("link");
+        editorLink.rel = "preload";
+        editorLink.as = "script";
+        editorLink.crossOrigin = "anonymous";
+        editorLink.href = EDITOR_MODULE_URL;
+        document.head.appendChild(editorLink);
 
         [
             "https://esm.sh/@tiptap/core@2.5.2",
@@ -146,7 +157,7 @@ whenBodyReady(() => {
     }
 
     // ============================================================================
-    // 4. PHASED EXECUTION (NO TIPTAP – messenger loads it via import)
+    // 4. PHASED EXECUTION
     // ============================================================================
     async function bootSystem() {
         try {
@@ -156,11 +167,6 @@ whenBodyReady(() => {
             document.documentElement.lang = "en";
 
             // PHASE A: Foundation (Popper + API cache before tippy, media optimizer & event bus)
-            //
-            // - popper: required by tippy and top-menu. Critical — throw on failure.
-            // - api-cache: required by media-optimizer (this phase) and
-            //   media-dimensions (Phase D below). Non-critical — both
-            //   modules fall back if ForumApiCache is absent.
             const phaseAStart = performance.now();
             const prereqs = await Promise.allSettled([
                 loadScript("https://cdn.jsdelivr.net/npm/@popperjs/core@2.11.8/dist/umd/popper.min.js"),
@@ -205,14 +211,20 @@ whenBodyReady(() => {
             }
             console.debug(`[Boot] Phase B completed in ${(performance.now() - phaseBStart).toFixed(2)}ms`);
 
-            // PHASE C: Third-party libs + carousel + messenger.
-            const phaseCStart = performance.now();
-            const resultsC = await Promise.allSettled([
+            // PHASE C: Third-party libs + carousel (+ messenger & editor on compose views)
+            const phaseCTasks = [
                 loadScript("https://cdn.jsdelivr.net/npm/twemoji@14.0.2/dist/twemoji.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@9cdcc6c87d99bfce1f64f07fb1523b8b28f5a516/modules/lite-embed.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@aa4b053757399bdc7d19ad6e9ae0892b30922b2c/modules/slick-carousel.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4bf7dbcaff661cb88ce79641323d3e84dcec3534/modules/messenger.min.js")
-            ]);
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@aa4b053757399bdc7d19ad6e9ae0892b30922b2c/modules/slick-carousel.min.js")
+            ];
+            if (IS_COMPOSE_SECTION) {
+                phaseCTasks.push(
+                    loadScript(MESSENGER_URL),
+                    loadScript(EDITOR_MODULE_URL)
+                );
+            }
+            const phaseCStart = performance.now();
+            const resultsC = await Promise.allSettled(phaseCTasks);
             const failedC = resultsC.filter((r) => r.status === "rejected");
             if (failedC.length > 0) {
                 console.warn("[Boot] Phase C had failures:", failedC);
@@ -245,7 +257,7 @@ whenBodyReady(() => {
             // PHASE E: Orchestrator.
             const phaseEStart = performance.now();
             try {
-                await loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6f0f2d2953d406c83205a4466c8f3b48e72ab235/core/forum-enhancer.min.js");
+                await loadScript(FORUM_ENHANCER_URL);
                 console.debug(`[Boot] Phase E completed in ${(performance.now() - phaseEStart).toFixed(2)}ms`);
                 console.log("[Boot] System Fully Enhanced");
             } catch (err) {
