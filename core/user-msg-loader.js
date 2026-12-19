@@ -19,6 +19,7 @@ whenBodyReady(() => {
     }
 
     const IS_MSG_PAGE = document.body.id === "msg";
+    const IS_SIGNATURE_PAGE = document.body.id === "user" && /[?&]CODE=22(?:&|$)/.test(window.location.search);
 
     // ============================================================================
     // CONDITIONAL PRELOADS (Bypasses ForumCommunity attribute mangling)
@@ -39,7 +40,9 @@ whenBodyReady(() => {
         messengerLink.crossOrigin = "anonymous";
         messengerLink.href = MESSENGER_URL;
         document.head.appendChild(messengerLink);
+    }
 
+    if (IS_COMPOSE_SECTION || IS_SIGNATURE_PAGE) {
         const editorLink = document.createElement("link");
         editorLink.rel = "preload";
         editorLink.as = "script";
@@ -246,7 +249,8 @@ whenBodyReady(() => {
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@42ede56b1ed0953a7e0073e866a54fdb556db932/modules/posts.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6ea9e7e212f2b33fbf823333669fc2c1fcac8e59/modules/modals.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4b6c36ab3cde44f79c3ddb4f7dfbeed8b98a83b6/modules/quote-queue.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@32ce62306651e6091a4f9cdbae72cf0f4cb62123/modules/profile.min.js")
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@32ce62306651e6091a4f9cdbae72cf0f4cb62123/modules/profile.min.js"),
+                ...(IS_SIGNATURE_PAGE ? [loadScript(EDITOR_MODULE_URL)] : [])
             ]);
             const failedD = resultsD.filter((r) => r.status === "rejected");
             if (failedD.length > 0) {
