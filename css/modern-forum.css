@@ -10336,3 +10336,23 @@ body#user .cp input[type=file]::file-selector-button {
 .post-card.is-quote-queued { box-shadow: 0 0 0 1px var(--primary-color), var(--glow); }
 .avatar-circle:hover { box-shadow: var(--glow); }
 .role-member { background: var(--btn-primary-bg); }
+
+/* 35d. signature editor (Signature tab) */
+/* The old BBCode toolbar row and the textarea row are hidden once the editor is up.
+   The textarea stays inside its form, so Save still submits it. */
+body#user .cp .ucp-sig-legacy { display: none !important; }
+body#user .cp .list > li.ucp-sig-editor { display: block; }
+body#user .cp .ucp-sig-editor .modern-editor-container { margin: 0; width: 100%; max-width: none; }
+.ucp-counter.is-over { color: var(--danger-color); font-weight: 600; }
+
+/* shown instead of the editor when a signature uses formatting the editor could not keep */
+body#user .cp .list > li.ucp-sig-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-sm);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  background: var(--surface-light);
+}
+body#user .cp .ucp-sig-notice > i { flex: none; margin-top: 0.2em; color: var(--primary-color); }
