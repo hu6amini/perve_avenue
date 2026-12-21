@@ -1888,10 +1888,6 @@ const ForumTopMenuModule = (function () {
 
         if (data.loggedIn && searchForm) actions.appendChild(buildMobileSearchToggle(searchForm));
 
-        const themeToggle = h('button', { type: 'button', className: 'mfn-action mfn-theme-toggle', 'data-theme-toggle': '', 'aria-label': 'Toggle theme', 'data-tippy-content': 'Toggle theme' });
-        themeToggle.innerHTML = '<i class="fa-regular fa-sun-bright" aria-hidden="true"></i>';
-        actions.appendChild(themeToggle);
-
         if (data.loggedIn) {
             data.actions.forEach(item => actions.appendChild(buildTopAction(item)));
             actions.appendChild(buildUserDropdown(data.user, data.userDropdown, data.apiUser));
