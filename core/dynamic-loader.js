@@ -242,19 +242,18 @@ whenBodyReady(() => {
             console.debug(`[Boot] Phase A completed in ${(performance.now() - phaseAStart).toFixed(2)}ms`);
 
             // Fire-and-forget nav once Popper & Tippy are available
-            loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3372ec465766d38c3d5983ec1d9290250e3b11c5/modules/top-menu.min.js")
+            loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@d212dd49202e237d987a64d5b7b7e152576e69bf/modules/top-menu.min.js")
                 .catch((err) => console.warn("[Boot] Top menu failed:", err));
 
             injectCriticalCSS();
             preloadLCPImage();
 
-            // PHASE B: Visual core (Slick, DOM utils, Forum Observer, theme)
+            // PHASE B: Visual core (Slick, DOM utils, Forum Observer)
             const phaseBStart = performance.now();
             const resultsB = await Promise.allSettled([
                 loadScript("https://cdnjs.cloudflare.com/ajax/libs/slick-carousel/1.9.0/slick.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@fea2f6f5ec7630783ad7a634f86e023cfe4bfe43/core/dom-utils.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@856c37ee6931e1277065cf4a01b1afe8c830dffa/forum_core_observer.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@f026ad7f7daaf1eeb12eb4b6bcb46fe9f2d6d2cd/modules/theme.min.js")
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@856c37ee6931e1277065cf4a01b1afe8c830dffa/forum_core_observer.min.js")
             ]);
             const failedB = resultsB.filter((r) => r.status === "rejected");
             if (failedB.length > 0) {
