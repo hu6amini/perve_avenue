@@ -8238,15 +8238,6 @@ a.mfn-ac-item.mfn-ac-topic-item,
     color: var(--mfn-fg-muted);
 }
 
-.mfn-login-inline input:-webkit-autofill,
-.mfn-login-inline input:-webkit-autofill:hover,
-.mfn-login-inline input:-webkit-autofill:focus,
-.mfn-login-inline input:autofill {
-    font-family: 'Quicksand', sans-serif !important;
-    -webkit-text-fill-color: currentColor;
-    transition: background-color 99999s ease-out 0s;
-}
-
 .mfn-login-inline .mfn-btn--primary {
     height: 38px;
     padding: 0 16px;
