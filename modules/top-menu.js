@@ -1344,12 +1344,16 @@ const ForumTopMenuModule = (function () {
         scopeTrigger.innerHTML = '<span class="mfn-scope-label"><i class="fa-regular fa-folder" aria-hidden="true"></i> Forum</span><i class="fa-regular fa-angle-down mfn-chev" aria-hidden="true"></i>';
 
         const scopePanel = h('div', { className: 'mfn-dropdown-panel mfn-scope-panel' });
+        const hideSectionAndHashtag = Boolean(
+            document.body && document.body.matches('#msg, #user')
+        );
+
         const scopeOptions = [
             { value: 'forum',   label: 'Forum',    icon: 'fa-regular fa-folder' },
             { value: 'user',    label: 'Users',    icon: 'fa-regular fa-user' },
             { value: 'section', label: 'Sections', icon: 'fa-regular fa-layer-group' },
             { value: 'hashtag', label: 'Hashtags', icon: 'fa-regular fa-hashtag' }
-        ];
+        ].filter(opt => !hideSectionAndHashtag || (opt.value !== 'section' && opt.value !== 'hashtag'));
 
         scopeOptions.forEach(opt => {
             const btn = h('button', { type: 'button', className: 'mfn-dd-link mfn-scope-option', 'data-value': opt.value });
