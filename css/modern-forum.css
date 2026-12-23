@@ -6766,7 +6766,7 @@ body.has-docked-editor {
   pointer-events: none;
 }
 
-#blog .nav ~ div[style*="overflow"][style*="hidden"], #forum .navsub.bottom.Justify  {
+#blog .nav ~ div[style*="overflow"][style*="hidden"], #forum .navsub.bottom.Justify, .note {
  display: none
 }
 
