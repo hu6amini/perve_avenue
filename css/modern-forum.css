@@ -10315,7 +10315,7 @@ body#user .cp input[type=file]::file-selector-button {
   color: var(--ink) !important;
 }
 :is(.modern-btn-primary, .poll-btn:not(.secondary, .delete), .btn-primary-filled,
-    .save-groups-btn, .mc-fab, .mc-btn-send, .mp-btn--primary):hover {
+    .save-groups-btn, .mc-fab, .mc-btn-send, .mp-btn--primary, .stats-section, .FFA-element):hover {
   filter: brightness(1.08);
   box-shadow: var(--glow);
 }
