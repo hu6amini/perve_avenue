@@ -316,7 +316,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.mediaContent)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@42ede56b1ed0953a7e0073e866a54fdb556db932/modules/posts.min.js")
+                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@42ede56b1ed0953a7e0073e866a54fdb556db932/modules/posts.min.js")
                     );
                 }
 
@@ -328,8 +328,9 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.topicOnly)) {
                     enhTasks.push(
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4b6c36ab3cde44f79c3ddb4f7dfbeed8b98a83b6/modules/quote-queue.min.js"),
-                        loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@f9795272564a920b5d282749729e6a03ab727603/modules/report.min.js")
+                  loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4b6c36ab3cde44f79c3ddb4f7dfbeed8b98a83b6/modules/quote-queue.min.js"),
+                  loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@f9795272564a920b5d282749729e6a03ab727603/modules/report.min.js"),
+                  loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@a3f09e357cb4da8a4d70c78a6b1039d2a01225fd/modules/topic-jsonld.js")
                     );
                 }
 
