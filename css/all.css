@@ -5,7 +5,9 @@
 
 .fa,
 .far,
-.fa-regular {
+.fa-regular,
+.fab,
+.fa-brands{
   -moz-osx-font-smoothing: grayscale;
   -webkit-font-smoothing: antialiased;
   display: var(--fa-display, inline-block);
@@ -285,9 +287,31 @@
 .fa-rectangle-ad::before {content: "\f641"; }
 .fa-right-to-bracket::before {content: "\f2f6"; }
 .fa-fingerprint::before {content: "\f577"; }
+.fa-discord::before     {content: "\f392"; }
+.fa-youtube::before     {content: "\f167"; }
+.fa-twitch::before      {content: "\f1e8"; }
+.fa-twitter::before     {content: "\f099"; }
+.fa-instagram::before   {content: "\f16d"; }
+.fa-facebook::before    {content: "\f09a"; }
+.fa-tiktok::before      {content: "\e07b"; }
+.fa-reddit::before      {content: "\f1a1"; }
+.fa-telegram::before    {content: "\f2c6"; }
+.fa-whatsapp::before    {content: "\f232"; }
+.fa-mastodon::before    {content: "\f4f6"; }
+.fa-steam::before       {content: "\f1b6"; }
+.fa-playstation::before {content: "\f3df"; }
+.fa-xbox::before        {content: "\f412"; }
+.fa-spotify::before     {content: "\f1bc"; }
+.fa-github::before      {content: "\f09b"; }
+.fa-google::before      {content: "\f1a0"; }
+.fa-apple::before       {content: "\f179"; }
+.fa-android::before     {content: "\f17b"; }
+.fa-patreon::before     {content: "\f3d9"; }
+.fa-paypal::before      {content: "\f1ed"; }
 
 :root, :host {
   --fa-font-regular: normal 400 1em/1 "Font Awesome 6 Pro";
+  --fa-font-brands: normal 400 1em/1 "Font Awesome 6 Brands";
 }
 
 @font-face {
@@ -298,8 +322,22 @@
   src: url("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@ac9af0044768bc2266b216d3c19ad7ca6d72187b/fonts/fa-regular-400-subset.woff2") format("woff2");
 }
 
+@font-face {
+  font-family: 'Font Awesome 6 Brands';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@39ea3a43bdd1c62c849182ac7958433cd0c6b1e6/fonts/fa-brands-400-subset.woff2") format("woff2");
+}
+
 .far,
 .fa-regular {
   font-family: 'Font Awesome 6 Pro';
+  font-weight: 400;
+}
+
+.fab,
+.fa-brands {
+  font-family: 'Font Awesome 6 Brands';
   font-weight: 400;
 }
