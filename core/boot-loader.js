@@ -1,15 +1,25 @@
-/* Optimised Boot Loader – v8.2 (ordered release, attributes preserved, hardened)
+/* Optimised Boot Loader – v8.3 (ordered release, bfcache-safe, resilient scheduling)
  *
- * Changes vs. v8.1:
- *   - Added a `released` guard in `state` so `releaseAssets()` cannot run twice.
- *   - Added `getPathname()` / query-safe swap matching for `media-optimizer.js`
- *     and `event-bus.js` so query strings don't bypass minification swaps.
- *   - Guarded `loadTurnstile` / `loadRecaptcha` focusin checks against non-element
- *     targets and added a `pagehide` / `beforeunload` teardown helper for
- *     listeners and observer cleanup.
+ * Changes vs. v8.2:
+ *   - Dropped `beforeunload` in favor of `pagehide` cleanup + `pageshow` (`persisted`)
+ *     re-arming for bfcache eligibility.
+ *   - Added a `window.__paBootLoaderV83` singleton guard to prevent duplicate
+ *     loader execution/redeclaration on double-injection.
+ *   - Added chunked / deadline-aware release scheduling (`requestIdleCallback`
+ *     with `timeRemaining()` yield + `setTimeout` fallback) so script release
+ *     does not starve main-thread input (INP).
+ *   - Kept `releaseAssets()` idempotent and query-safe for `media-optimizer.js`
+ *     and `event-bus.js` swaps.
  */
 "use strict";
 (function () {
+  const GUARD_KEY = "__paBootLoaderV83";
+  if (window[GUARD_KEY]) {
+    console.warn("[Bypass]: boot-loader already initialized; skipping duplicate.");
+    return;
+  }
+  window[GUARD_KEY] = true;
+
   let logBuffer = "[Bypass Active]:";
 
   const config = {
@@ -42,7 +52,10 @@
       csFramework: "cs-framework",
       notifications: "notifications",
       uiDatepicker: "ui-datepicker"
-    }
+    },
+    releaseTimeoutMs: 2000,
+    fallbackDelayMs: 1000,
+    idleBudgetMs: 8
   };
 
   const state = {
@@ -53,8 +66,10 @@
     emojiCSSLoaded: false,
     capturedCSS: {},
     injected: {},
+    releaseScheduled: false,
     released: false,
-    observerDisconnected: false
+    observerDisconnected: false,
+    listenersAttached: false
   };
 
   const STYLE_CAPTURE_RULES = [
@@ -301,6 +316,12 @@
     }
   });
 
+  const startObserver = () => {
+    if (!state.observerDisconnected) return;
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+    state.observerDisconnected = false;
+  };
+
   observer.observe(document.documentElement, { childList: true, subtree: true });
 
   // ---------------------------------------------------------------
@@ -369,8 +390,14 @@
     }
   };
 
-  document.addEventListener("click", onDocClick, { capture: true, passive: true });
-  document.addEventListener("focusin", onDocFocusIn, { passive: true });
+  const attachListeners = () => {
+    if (state.listenersAttached) return;
+    document.addEventListener("click", onDocClick, { capture: true, passive: true });
+    document.addEventListener("focusin", onDocFocusIn, { passive: true });
+    state.listenersAttached = true;
+  };
+
+  attachListeners();
 
   function loadTurnstile() {
     if (state.turnstileLoaded) return;
@@ -391,84 +418,116 @@
   }
 
   // ---------------------------------------------------------------
-  // Release trapped assets at idle — ORDERED & IDEMPOTENT
+  // Release trapped assets — ORDERED, IDEMPOTENT & YIELDING
   // ---------------------------------------------------------------
   const releaseAssets = () => {
     if (state.released) return;
     state.released = true;
 
+    const queue = Array.from(document.querySelectorAll('script[type="text/plain"][data-original]'));
     const released = [];
     const skipped = [];
+    let index = 0;
 
-    document.querySelectorAll('script[type="text/plain"][data-original]').forEach((oldScript) => {
-      const src = oldScript.dataset.original;
-      if (!src) return;
-
-      if (shouldSkipRelease(src)) {
-        skipped.push(getFileName(src));
-        return;
-      }
-
-      const path = getPathname(src);
-
-      if (path.endsWith("/media-optimizer.js") && !path.endsWith(".min.js")) {
-        const minSrc = src.replace(/media-optimizer\.js(?=\?|#|$)/, "media-optimizer.min.js");
-        const newScript = document.createElement("script");
-        cloneScriptAttributes(oldScript, newScript);
-        newScript.src = minSrc;
-        newScript.type = "module";
-        oldScript.parentNode.replaceChild(newScript, oldScript);
-        released.push("media-optimizer.min.js (module)");
-        return;
-      }
-
-      if (path.endsWith("/event-bus.js") && !path.endsWith(".min.js")) {
-        const minSrc = src.replace(/event-bus\.js(?=\?|#|$)/, "event-bus.min.js");
-        const newScript = document.createElement("script");
-        cloneScriptAttributes(oldScript, newScript);
-        newScript.src = minSrc;
-        newScript.async = false;
-        oldScript.parentNode.replaceChild(newScript, oldScript);
-        released.push("event-bus.min.js");
-        return;
-      }
-
-      const newScript = document.createElement("script");
-      cloneScriptAttributes(oldScript, newScript);
-      newScript.src = src;
-      newScript.async = false;
-      oldScript.parentNode.replaceChild(newScript, oldScript);
-      released.push(getFileName(src));
-    });
-
-    document.querySelectorAll('link[media="print"]').forEach((link) => {
-      if (!link.dataset.activated) {
-        link.media = "all";
-        link.dataset.activated = "true";
-      }
-    });
-
-    if (released.length) {
-      logBuffer += "\n\n\u25B8 Released in DOM order: " + released.length;
-      released.forEach((name) => {
-        logBuffer += "\n  \u00B7 " + name;
+    const activateStyles = () => {
+      document.querySelectorAll('link[media="print"]').forEach((link) => {
+        if (!link.dataset.activated) {
+          link.media = "all";
+          link.dataset.activated = "true";
+        }
       });
-    }
-    if (skipped.length) {
-      logBuffer += "\n\n\u25B8 Lazy-loaded on interaction: " + skipped.length;
-      skipped.forEach((name) => {
-        logBuffer += "\n  \u00B7 " + name;
-      });
-    }
+    };
 
-    console.log(logBuffer);
+    const finishLog = () => {
+      if (released.length) {
+        logBuffer += "\n\n\u25B8 Released in DOM order: " + released.length;
+        released.forEach((name) => {
+          logBuffer += "\n  \u00B7 " + name;
+        });
+      }
+      if (skipped.length) {
+        logBuffer += "\n\n\u25B8 Lazy-loaded on interaction: " + skipped.length;
+        skipped.forEach((name) => {
+          logBuffer += "\n  \u00B7 " + name;
+        });
+      }
+      console.log(logBuffer);
+    };
+
+    const drainChunk = (deadline) => {
+      const hasDeadline = deadline && typeof deadline.timeRemaining === "function";
+      const chunkStart = performance.now();
+
+      while (index < queue.length) {
+        const oldScript = queue[index++];
+        const src = oldScript.dataset.original;
+        if (src && oldScript.parentNode) {
+          if (shouldSkipRelease(src)) {
+            skipped.push(getFileName(src));
+          } else {
+            const path = getPathname(src);
+
+            if (path.endsWith("/media-optimizer.js") && !path.endsWith(".min.js")) {
+              const minSrc = src.replace(/media-optimizer\.js(?=\?|#|$)/, "media-optimizer.min.js");
+              const newScript = document.createElement("script");
+              cloneScriptAttributes(oldScript, newScript);
+              newScript.src = minSrc;
+              newScript.type = "module";
+              oldScript.parentNode.replaceChild(newScript, oldScript);
+              released.push("media-optimizer.min.js (module)");
+            } else if (path.endsWith("/event-bus.js") && !path.endsWith(".min.js")) {
+              const minSrc = src.replace(/event-bus\.js(?=\?|#|$)/, "event-bus.min.js");
+              const newScript = document.createElement("script");
+              cloneScriptAttributes(oldScript, newScript);
+              newScript.src = minSrc;
+              newScript.async = false;
+              oldScript.parentNode.replaceChild(newScript, oldScript);
+              released.push("event-bus.min.js");
+            } else {
+              const newScript = document.createElement("script");
+              cloneScriptAttributes(oldScript, newScript);
+              newScript.src = src;
+              newScript.async = false;
+              oldScript.parentNode.replaceChild(newScript, oldScript);
+              released.push(getFileName(src));
+            }
+          }
+        }
+
+        if (index < queue.length) {
+          const outOfTime = hasDeadline
+            ? deadline.timeRemaining() <= 1
+            : (performance.now() - chunkStart) >= config.idleBudgetMs;
+          if (outOfTime) {
+            scheduleChunk(drainChunk);
+            return;
+          }
+        }
+      }
+
+      activateStyles();
+      finishLog();
+    };
+
+    const scheduleChunk = (cb) => {
+      if ("requestIdleCallback" in window) {
+        requestIdleCallback(cb, { timeout: config.releaseTimeoutMs });
+      } else {
+        setTimeout(() => cb(null), config.fallbackDelayMs);
+      }
+    };
+
+    scheduleChunk(drainChunk);
   };
 
   const scheduleRelease = () => {
+    if (state.releaseScheduled || state.released) return;
+    state.releaseScheduled = true;
+
     if ("requestIdleCallback" in window) {
-      requestIdleCallback(releaseAssets, { timeout: 2000 });
+      requestIdleCallback(releaseAssets, { timeout: config.releaseTimeoutMs });
     } else {
-      setTimeout(releaseAssets, 1000);
+      setTimeout(releaseAssets, config.fallbackDelayMs);
     }
   };
 
@@ -479,17 +538,29 @@
   }
 
   // ---------------------------------------------------------------
-  // Cleanup on page unload / hide
+  // bfcache-safe lifecycle: cleanup on pagehide, re-arm on pageshow
   // ---------------------------------------------------------------
-  const cleanup = () => {
-    if (observer && !state.observerDisconnected) {
+  const cleanupForBfcache = () => {
+    if (!state.observerDisconnected) {
       observer.disconnect();
       state.observerDisconnected = true;
     }
-    document.removeEventListener("click", onDocClick, { capture: true });
-    document.removeEventListener("focusin", onDocFocusIn);
+    if (state.listenersAttached) {
+      document.removeEventListener("click", onDocClick, { capture: true });
+      document.removeEventListener("focusin", onDocFocusIn);
+      state.listenersAttached = false;
+    }
   };
 
-  window.addEventListener("pagehide", cleanup, { once: true });
-  window.addEventListener("beforeunload", cleanup, { once: true });
+  window.addEventListener("pagehide", cleanupForBfcache, { passive: true });
+
+  window.addEventListener("pageshow", (event) => {
+    if (!event.persisted) return;
+    startObserver();
+    attachListeners();
+    if (!state.released) {
+      state.releaseScheduled = false;
+      scheduleRelease();
+    }
+  }, { passive: true });
 })();
