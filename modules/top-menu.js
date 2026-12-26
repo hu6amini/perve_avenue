@@ -1291,7 +1291,7 @@ const ForumTopMenuModule = (function () {
             guest.socials.forEach(s => {
                 const btn = h('button', { type: 'button', className: 'mfn-social-btn', 'data-service': s.service, 'data-url': s.url });
                 let brandIcon = s.service === 'google' ? '<i class="fa-brands fa-google"></i>' :
-                                s.service === 'facebook' ? '<i class="fa-brands fa-facebook-f"></i>' :
+                                s.service === 'facebook' ? '<i class="fa-brands fa-facebook"></i>' :
                                 s.service === 'telegram' ? '<i class="fa-brands fa-telegram"></i>' : '<i class="fa-regular fa-globe"></i>';
                 btn.innerHTML = brandIcon + '<span>' + escapeHtml(s.service) + '</span>';
                 socialRow.appendChild(btn);
