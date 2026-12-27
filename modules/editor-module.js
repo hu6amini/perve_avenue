@@ -6289,12 +6289,93 @@ function isSignaturePage() {
     return !!(code && code.value === '23');
 }
 
+// The modern settings page (usercp.js) provides #ucp-signature-host and reads data-state
+// ('ready' | 'unsupported' | 'failed') to decide whether to show its plain-text fallback.
+function waitForSignatureHost(ms) {
+    return new Promise(function (resolve) {
+        var host = document.getElementById('ucp-signature-host');
+        if (host) { resolve(host); return; }
+        var waited = 0;
+        var t = setInterval(function () {
+            host = document.getElementById('ucp-signature-host');
+            waited += 100;
+            if (host || waited >= ms) { clearInterval(t); resolve(host || null); }
+        }, 100);
+    });
+}
+
+function setSignatureState(host, state, reason) {
+    host.setAttribute('data-state', state);
+    if (reason) host.setAttribute('data-reason', reason); else host.removeAttribute('data-reason');
+    host.dispatchEvent(new CustomEvent('ucp-signature-state', { bubbles: true, detail: { state: state, reason: reason || '' } }));
+}
+
+function createSignatureContainer() {
+    var container = document.createElement('div');
+    container.id = 'modern-editor-signature';
+    container.className = 'modern-editor-container modern-editor-container--signature';
+    return container;
+}
+
+// builds the editor into `container` and wires it to the legacy textarea; throws if the editor cannot be built
+async function mountSignatureEditor(container, legacyPost, raw) {
+    var MAX = parseInt(legacyPost.getAttribute('maxlength'), 10) || 5000;
+    var counter = document.createElement('div');
+    counter.className = 'ucp-counter';
+    counter.setAttribute('aria-live', 'polite');
+    function updateCounter(n) {
+        counter.textContent = n + ' / ' + MAX + (n > MAX ? ' - too long, please shorten it' : '');
+        counter.classList.toggle('is-near', n > MAX * 0.9 && n <= MAX);
+        counter.classList.toggle('is-over', n > MAX);
+    }
+    await buildEditorInto(container, {
+        mode: 'signature',
+        initialHtml: await legacyToHtmlAsync(raw),
+        placeholder: 'Write your signature…',
+        ariaLabel: 'Signature',
+        hideHeader: true,
+        hideActions: true,
+        // written on every change, so the page's own Save button (which submits the
+        // form without firing any event) always sends the current content
+        onSync: function (legacy) {
+            legacyPost.value = legacy;
+            legacyPost.dispatchEvent(new Event('input', { bubbles: true }));
+            updateCounter(legacy.length);
+        }
+    });
+    container.appendChild(counter);
+    updateCounter(raw.length);
+}
+
 async function buildSignatureEditor() {
     if (document.getElementById('modern-editor-signature')) return;
     var legacyPost = document.getElementById('Post');
     var legacyForm = legacyPost && legacyPost.form;
     if (!legacyPost || !legacyForm || !isSignaturePage()) return;
 
+    // Fidelity first: a signature the editor cannot carry unchanged keeps the plain textarea.
+    var raw = legacyPost.value;
+    var check = signatureIsEditable(raw);
+
+    // ---- modern settings page: mount into its host
+    var host = await waitForSignatureHost(2500);
+    if (host) {
+        if (!check.ok) { setSignatureState(host, 'unsupported', check.reason); return; }
+        var box = createSignatureContainer();
+        host.appendChild(box);
+        try {
+            await mountSignatureEditor(box, legacyPost, raw);
+        } catch (err) {
+            console.error('[EditorModule] signature editor failed, keeping the plain textarea:', err);
+            box.remove();
+            setSignatureState(host, 'failed');
+            return;
+        }
+        setSignatureState(host, 'ready');
+        return;
+    }
+
+    // ---- no modern settings page (usercp.js not loaded): work inside the legacy rows
     var legacyRow = legacyForm.closest('li');
     var list = legacyRow && legacyRow.parentNode;
     if (!list) return;
@@ -6303,10 +6384,6 @@ async function buildSignatureEditor() {
         if (li.querySelector && li.querySelector('.codebuttons')) { toolbarRow = li; return true; }
         return false;
     });
-
-    // Fidelity first: a signature the editor cannot carry unchanged keeps the plain textarea.
-    var raw = legacyPost.value;
-    var check = signatureIsEditable(raw);
     if (!check.ok) {
         if (!list.querySelector('.ucp-sig-notice')) {
             var note = document.createElement('li');
@@ -6318,51 +6395,21 @@ async function buildSignatureEditor() {
         }
         return;
     }
-
-    var MAX = parseInt(legacyPost.getAttribute('maxlength'), 10) || 5000;
     var row = document.createElement('li');
     row.className = 'ucp-sig-editor';
-    var container = document.createElement('div');
-    container.id = 'modern-editor-signature';
-    container.className = 'modern-editor-container modern-editor-container--signature';
+    var container = createSignatureContainer();
     row.appendChild(container);
     list.insertBefore(row, toolbarRow || legacyRow);
-
-    var counter = document.createElement('div');
-    counter.className = 'ucp-counter';
-    counter.setAttribute('aria-live', 'polite');
-    function updateCounter(n) {
-        counter.textContent = n + ' / ' + MAX + (n > MAX ? ' - too long, please shorten it' : '');
-        counter.classList.toggle('is-near', n > MAX * 0.9 && n <= MAX);
-        counter.classList.toggle('is-over', n > MAX);
-    }
-
     try {
-        await buildEditorInto(container, {
-            mode: 'signature',
-            initialHtml: await legacyToHtmlAsync(raw),
-            placeholder: 'Write your signature…',
-            ariaLabel: 'Signature',
-            hideHeader: true,
-            hideActions: true,
-            // written on every change, so the page's own Save button (which submits the
-            // form without firing any event) always sends the current content
-            onSync: function (legacy) {
-                legacyPost.value = legacy;
-                legacyPost.dispatchEvent(new Event('input', { bubbles: true }));
-                updateCounter(legacy.length);
-            }
-        });
+        await mountSignatureEditor(container, legacyPost, raw);
     } catch (err) {
         console.error('[EditorModule] signature editor failed, keeping the plain textarea:', err);
         row.remove();
         return;
     }
-    container.appendChild(counter);
-    updateCounter(raw.length);
     // only now hide the old controls (the textarea stays in the form, hidden)
-    if (toolbarRow) toolbarRow.classList.add('ucp-sig-legacy');
-    legacyRow.classList.add('ucp-sig-legacy');
+    if (toolbarRow) toolbarRow.style.display = 'none';
+    legacyRow.style.display = 'none';
 }
 
 async function buildFullEditor() {
