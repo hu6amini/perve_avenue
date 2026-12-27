@@ -174,7 +174,7 @@ whenBodyReady(() => {
     // ========================================================================
     async function loadLightGallery() {
         const LIGHTGALLERY_CSS = [
-            "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@b1f4e12ce14b0a52bcaef8d222bd2700a8f45f80/lightgallery@2.7.1/lightgallery.min.css",
+            "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@abdb725095835bf03cc5a3a7821cc210ab260c5e/lightgallery@2.7.1/lightgallery.min.css",
             "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@e44a482dc929aec9979f410815e3bf7bdc233da7/lightgallery@2.7.1/lg-zoom.min.css",
             "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@c5a5f520f3985fb7ef4d90892360aba8bf55a2c0/lightgallery@2.7.1/lg-thumbnail.min.css",
             "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@b6a816af149a4736f9ee02135f35997b7c03eb4d/lightgallery@2.7.1/lg-fullscreen.min.css",
