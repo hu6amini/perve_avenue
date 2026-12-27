@@ -345,7 +345,7 @@ var UserCPModule = (function (Utils) {
         var valueEl = el('span', 'ucp-select-value');
         valueEl.id = id + '-value';
         trigger.appendChild(valueEl);
-        trigger.appendChild(icon('fa-chevron-down', 'ucp-select-caret'));
+        trigger.appendChild(icon('fa-angle-down', 'ucp-select-caret'));
         var labelledBy = [];
         if (o.srLabel) {
             var sr = el('span', 'ucp-sr', o.srLabel);
@@ -974,7 +974,7 @@ var UserCPModule = (function (Utils) {
     function forumPicker(sel) {
         var wrap = el('div', 'ucp-forums');
         var count = function () { return Array.prototype.filter.call(sel.options, function (o) { return o.selected; }).length; };
-        var toggle = button('', 'fa-chevron-down', { kind: 'ghost' });
+        var toggle = button('', 'fa-angle-down', { kind: 'ghost' });
         toggle.classList.add('ucp-forums-toggle');
         var labelEl = el('span', 'ucp-btn-label');
         toggle.insertBefore(labelEl, toggle.firstChild);
@@ -1011,7 +1011,7 @@ var UserCPModule = (function (Utils) {
             var open = panel.hidden;
             panel.hidden = !open;
             toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-            toggle.lastChild.className = 'fa-regular ' + (open ? 'fa-chevron-up' : 'fa-chevron-down');
+            toggle.lastChild.className = 'fa-regular ' + (open ? 'fa-angle-up' : 'fa-angle-down');
         });
         updateLabel();
         wrap.appendChild(toggle);
