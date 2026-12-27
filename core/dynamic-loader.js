@@ -311,7 +311,7 @@ whenBodyReady(() => {
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@cb736c0d49a1c256e4b782b48f19888ce5f6ae29/modules/breadcrumbs.min.js"),
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4844fe70387899b750d6d6e93caa74214a856d8d/modules/boards.min.js"),
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6ea9e7e212f2b33fbf823333669fc2c1fcac8e59/modules/modals.min.js"),
-                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@06e9937218c00ef1900b7f1d63d04901bd1aad83/modules/modern-chat.min.js")
+                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@5f93a66a1f7466c9e5bca084f4b1c85c897235e8/modules/modern-chat.min.js")
                 ];
 
                 if (onPage(PAGE_GATES.mediaContent)) {
