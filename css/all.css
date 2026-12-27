@@ -127,8 +127,10 @@
 .fa-trophy::before { content: "\f091"; }
 .fa-crown::before { content: "\f521"; }
 .fa-shield::before { content: "\f132"; }
-.fa-sign-in::before { content: "\f090"; }
-.fa-sign-out::before { content: "\f08b"; }
+.fa-sign-in::before,
+.fa-arrow-right-to-bracket::before { content: "\f090"; }
+.fa-sign-out::before,
+.fa-arrow-right-from-bracket::before { content: "\f08b"; }
 .fa-download::before { content: "\f019"; }
 .fa-cloud-download-alt::before { content: "\f0ed"; }
 .fa-arrow-to-bottom::before { content: "\f33d"; }
