@@ -195,8 +195,10 @@
 .fa-palette::before { content: "\f53f"; }
 .fa-brush::before { content: "\f55d"; }
 .fa-align-left::before { content: "\f036"; }
-.fa-arrow-rotate-left::before { content: "\f0e2"; }
-.fa-arrow-rotate-right::before { content: "\f01e"; }
+.fa-arrow-rotate-left::before,
+.fa-undo::before { content: "\f0e2"; }
+.fa-arrow-rotate-right::before,
+.fa-redo::before { content: "\f01e"; }
 .fa-grip-dots-vertical::before { content: "\e411"; }
 .fa-subscript::before { content: "\f12c"; }
 .fa-superscript::before { content: "\f12b"; }
