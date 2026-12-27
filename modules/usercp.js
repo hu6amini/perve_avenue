@@ -893,7 +893,7 @@ var UserCPModule = (function (Utils) {
         if (f.VIEW_SIGS) display.push(switchRow('Show signatures', 'Display member signatures under posts.', yesNoBinding(f.VIEW_SIGS)));
         var script = qsa('a[href]', root).filter(function (a) { return /script/i.test(a.getAttribute('href')) && /manager/i.test(a.textContent); })[0];
         if (script && safeUrl(script.getAttribute('href'))) {
-            display.push(row('EasyScript', function () { return button('Script manager', 'fa-arrow-up-right-from-square', { href: safeUrl(script.getAttribute('href')) }); }));
+            display.push(row('EasyScript', function () { return button('Script manager', 'fa-file-code', { href: safeUrl(script.getAttribute('href')) }); }));
         }
         if (display.length) cards.push(card('Display', display, { icon: 'fa-sliders' }));
 
