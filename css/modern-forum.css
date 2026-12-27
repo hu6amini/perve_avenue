@@ -9822,7 +9822,7 @@ html.ucp-fallback body#user .ucp-app { display: none; }
   display: flex; align-items: center; gap: var(--space-sm);
   min-height: 2.75rem; padding: 0.5rem 0.9rem;
   border-radius: var(--radius); color: var(--text-secondary);
-  font-size: var(--text-sm); line-height: 1.2; text-decoration: none; white-space: nowrap;
+  font-size: var(--text-sm); line-height: 1.2; text-decoration: none; white-space: nowrap; text-align: left;
 }
 .ucp-nav-link:hover { background: var(--hover-color); color: var(--text-primary); text-decoration: none; }
 .ucp-nav-link.is-current { background: var(--tint); color: var(--primary-light); font-weight: 600; }
