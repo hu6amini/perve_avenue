@@ -9791,15 +9791,9 @@ button.mfn-dd-link {
 
 /* legacy panel: hidden (not display:none, so the failsafe animation can reveal it) */
 body#user .cp {
-  max-height: 0;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  visibility: hidden;
-  animation: ucp-legacy-failsafe 0s linear 8s forwards;
+  display: none; 
 }
 @keyframes ucp-legacy-failsafe { to { max-height: none; overflow: visible; visibility: visible; } }
-html.ucp-ready body#user .cp { display: none !important; animation: none; }
 html.ucp-fallback body#user .cp { max-height: none; overflow: visible; visibility: visible; animation: none; display: block !important; }
 html.ucp-fallback body#user .ucp-app { display: none; }
 
