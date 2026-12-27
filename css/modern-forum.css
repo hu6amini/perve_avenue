@@ -9898,8 +9898,8 @@ html.ucp-fallback body#user .ucp-app { display: none; }
 .ucp-select-caret { flex: none; color: var(--text-tertiary); font-size: 0.8em; transition: transform 0.15s ease; }
 .ucp-select-trigger[aria-expanded="true"] .ucp-select-caret { transform: rotate(180deg); }
 .ucp-select-menu {
-  position: absolute; z-index: var(--z-sticky); top: calc(100% + 4px); left: 0; right: 0;
-  max-height: 16rem; overflow-y: auto; margin: 0; padding: var(--space-xs); list-style: none;
+  position: absolute; z-index: var(--z-sticky); top: calc(100% + 4px); left: 0; right: auto;
+  max-height: 16rem; min-width: 100%; width: max-content; max-width: min(32rem, calc(100vw - 2rem)); overflow-y: auto; margin: 0; padding: var(--space-xs); list-style: none;
   background: var(--surface-light); border: 1px solid var(--border-color); border-radius: var(--radius); box-shadow: var(--shadow-lg);
 }
 .ucp-select-menu:focus { outline: none; }
