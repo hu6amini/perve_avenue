@@ -9853,7 +9853,7 @@ html.ucp-fallback body#user .ucp-app { display: none; }
 .ucp-row-switch { display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); }
 .ucp-row-switch .ucp-row-label { padding-top: 0; }
 .ucp-row-actions { display: flex; justify-content: flex-end; padding: var(--space-md) 0; }
-.ucp-note { margin: 0; padding: var(--space-md) 0; color: var(--text-secondary); font-size: var(--text-sm); line-height: 1.55; text-align: left: }
+.ucp-note { margin: 0; padding: var(--space-md) 0; color: var(--text-secondary); font-size: var(--text-sm); line-height: 1.55; text-align: left; }
 .ucp-note-block { padding-bottom: var(--space-md); }
 .ucp-link { color: var(--primary-light); font-size: var(--text-sm); }
 @media (max-width: 700px) {
