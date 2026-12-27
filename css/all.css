@@ -290,6 +290,8 @@
 .fa-arrows-left-right::before {content: "\f07e"; }
 .fa-rectangle-ad::before {content: "\f641"; }
 .fa-right-to-bracket::before {content: "\f2f6"; }
+.fa-sliders::before {content: "\f1de"; }
+.fa-dice::before {content: "\f522"; }
 .fa-fingerprint::before {content: "\f577"; }
 .fa-discord::before     {content: "\f392"; }
 .fa-youtube::before     {content: "\f167"; }
@@ -323,7 +325,7 @@
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@ac9af0044768bc2266b216d3c19ad7ca6d72187b/fonts/fa-regular-400-subset.woff2") format("woff2");
+  src: url("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@e9c43176ecc53d1fc0401ad562ed64a77a322f28/fonts/fa-regular-400-subset.woff2") format("woff2");
 }
 
 @font-face {
