@@ -67,15 +67,10 @@ const BreadcrumbsModule = (function () {
     // Avatar background colours for first-letter avatars. Keep in sync with
     // AVATAR_COLORS / getColorFromNickname in top-menu.js and boards.js so
     // the same user gets the same colour everywhere.
-    const AVATAR_COLORS = [
-        '059669', '10B981', '34D399', '6EE7B7', 'A7F3D0',
-        '0D9488', '14B8A6', '2DD4BF', '5EEAD4', '99F6E4',
-        '3B82F6', '60A5FA', '93C5FD', '2563EB', '1D4ED8',
-        '6366F1', '818CF8', 'A5B4FC', '4F46E5', '4338CA',
-        '8B5CF6', 'A78BFA', 'C4B5FD', '7C3AED', '6D28D9',
-        'D97706', 'F59E0B', 'FBBF24', 'FCD34D', 'B45309',
-        '64748B', '94A3B8', 'CBD5E1', '475569', '334155'
-    ];
+const AVATAR_COLORS = [
+  'B4532A','A8505A','8C3B4E','8E4A8B','7A4B8F','6B4E9B','6D5BB5','5B5F9A','4B63B8','3F6B8F',
+  '2F6F9F','1F7A7A','2E7D5B','7A6A2B','87571F','9A4F2F','A0522D','B5483D','5B6B82','4A6A60'
+];
 
     function getColorFromNickname(nickname, userId) {
         let hash = 0;
