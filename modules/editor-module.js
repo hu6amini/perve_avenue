@@ -986,7 +986,7 @@ function transformLegacyEmbedLinks(html) {
         });
     }
 
-const AVATAR_COLORS = [
+var AVATAR_COLORS = [
   'B4532A','A8505A','8C3B4E','8E4A8B','7A4B8F','6B4E9B','6D5BB5','5B5F9A','4B63B8','3F6B8F',
   '2F6F9F','1F7A7A','2E7D5B','7A6A2B','87571F','9A4F2F','A0522D','B5483D','5B6B82','4A6A60'
 ];
