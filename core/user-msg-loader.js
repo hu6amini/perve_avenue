@@ -30,7 +30,7 @@ whenBodyReady(() => {
         url.indexOf("CODE=02") === -1;
 
     const MESSENGER_URL = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4bf7dbcaff661cb88ce79641323d3e84dcec3534/modules/messenger.min.js";
-    const EDITOR_MODULE_URL = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@f7c71008bcb53baa6753256d3ca2653c9d52070e/modules/editor-module.min.js";
+    const EDITOR_MODULE_URL = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@3ff271620e6e8c16789376c9bc0c852f91f07c05/modules/editor-module.min.js";
     const FORUM_ENHANCER_URL = "https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6f0f2d2953d406c83205a4466c8f3b48e72ab235/core/forum-enhancer.min.js";
 
     if (IS_COMPOSE_SECTION) {
