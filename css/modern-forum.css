@@ -3896,6 +3896,7 @@ section.modern-stats {
   border: 1px solid var(--border-color);
   border-radius: var(--radius);
   padding: var(--pad-5);
+  transition: transform .2s, box-shadow .2s;
 }
 .stats-section-title {
   font-family: var(--font-heading);
@@ -7703,6 +7704,7 @@ body.has-docked-editor {
     width: 100% !important;
     padding: 0 !important;
     margin: 0 !important;
+    transition: transform .2s, box-shadow .2s;
 }
 .FFA-element:hover {
     transform: translateY(-2px) !important;
@@ -10038,11 +10040,11 @@ html.ucp-fallback body#user .ucp-app { display: none; }
 
 /* ===== MIDNIGHT LOUNGE: lighting ===== */
 /* 2. Signature: rim light, like the edge on the figure */
-:is(.post-card, .modern-card, .latest-post-card, .stats-section, .mp-card, .mp-stat, .mp-hero, .modern-poll, #modern-editor-fastreply) {
+:is(.post-card, .modern-card, .latest-post-card, .stats-section, .mp-card, .mp-stat, .mp-hero, .modern-poll, #modern-editor-fastreply, .FFA-element) {
   border-color: var(--border-color);
   border-top-color: var(--rim);
 }
-:is(.post-card, .modern-card, .latest-post-card, .modern-poll, #modern-editor-fastreply):hover {
+:is(.post-card, .modern-card, .latest-post-card, .modern-poll, #modern-editor-fastreply, .stats-section, .FFA-element):hover {
   border-color: color-mix(in srgb, var(--primary-color) 30%, transparent);
   border-top-color: var(--lamp);
   box-shadow: var(--glow);
