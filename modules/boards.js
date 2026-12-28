@@ -137,22 +137,16 @@ const AVATAR_COLORS = [
     // =========================================================================
     // TOPIC PLACEHOLDER COLORS
     // =========================================================================
-    const TOPIC_PLACEHOLDER_COLORS = [
-    '#8C3B4E', // wine
-    '#1F7A7A', // deep teal
-    '#B4532A', // terracotta
-    '#5B5F9A', // dusk indigo
-    '#87571F', // bronze
-    '#2E7D5B', // forest
-    '#7A4B8F', // plum
-    '#2F6F9F'  // night blue
+const TOPIC_PLACEHOLDER_COLORS = [
+    '#8C3B4E', '#1F7A7A', '#B4532A', '#5B5F9A',
+    '#87571F', '#2E7D5B', '#7A4B8F', '#2F6F9F'
 ];
-       // Stable colour per key (forum name, topic id...), so a card keeps its colour on every visit
-    function placeholderColorFor(key) {
-        let h = 0;
-        for (const c of String(key)) h = (h * 31 + c.charCodeAt(0)) | 0;
-        return TOPIC_PLACEHOLDER_COLORS[Math.abs(h) % TOPIC_PLACEHOLDER_COLORS.length];
-    }
+
+function placeholderColorFor(key) {
+    let h = 0;
+    for (const c of String(key)) h = (h * 31 + c.charCodeAt(0)) | 0;
+    return TOPIC_PLACEHOLDER_COLORS[Math.abs(h) % TOPIC_PLACEHOLDER_COLORS.length];
+}
 
     // =========================================================================
     // UTILITIES
@@ -665,7 +659,7 @@ const AVATAR_COLORS = [
     function buildThumbnailDiv(linkUrl, label, bgUrl, placeholderColor) {
     const bgColor = placeholderColor || 'var(--surface-light)';
     let className = 'modern-thumbnail';
-    let style = `background-color: ${bgColor};`;          // always applied
+    let style = `background-color: ${bgColor};`;
 
     if (bgUrl) {
         className += ' modern-thumbnail--bg';
@@ -678,9 +672,14 @@ const AVATAR_COLORS = [
     return `<div class="${className}" style="${style}">` +
                `<a href="${escapeHtml(linkUrl)}" aria-label="${escapeHtml(label)}" class="modern-thumbnail-cover-link"></a>` +
            `</div>`;
-   }
+}
     function generateForumCard(data) {
-        var imageHtml = buildThumbnailDiv(data.forumUrl, 'Go to ' + data.forumName, data.thumbnailUrl);
+        var imageHtml = buildThumbnailDiv(
+    data.forumUrl,
+    'Go to ' + data.forumName,
+    data.thumbnailUrl,
+    placeholderColorFor(data.forumName)
+);
 
         var statusIconTitle = data.isUnread ? 'New posts' : 'No new posts';
         var statusIconHtml =
