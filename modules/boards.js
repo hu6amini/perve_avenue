@@ -138,16 +138,16 @@ const AVATAR_COLORS = [
     // TOPIC PLACEHOLDER COLORS
     // =========================================================================
 const TOPIC_PLACEHOLDER_COLORS = [
-    '#C2410C', // burnt orange  (warm)
-    '#2F6F9F', // night blue
-    '#8A6A00', // mustard       (warm)
-    '#1F7A7A', // deep teal
-    '#8C3B4E', // wine          (warm)
-    '#5B5F9A', // dusk indigo
-    '#B45309', // amber         (warm)
-    '#2E7D5B', // forest
-    '#A12F5E', // raspberry     (warm)
-    '#7A4B8F'  // plum
+    '#F2C14E',
+    '#F4727C',
+    '#3FCFC0',
+    '#A78BFA',
+    '#8CC4FF',
+    '#8FD694',
+    '#E879C6',
+    '#D9B8A6',
+    '#8C9BB1',
+    '#7A4B8F'
 ];
 
 function placeholderColorFor(key) {
