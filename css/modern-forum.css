@@ -7706,17 +7706,17 @@ body.has-docked-editor {
     margin: 0 !important;
     transition: transform .2s, box-shadow .2s;
 }
+.FFA-element:hover {
+  border-color: color-mix(in srgb, var(--primary-color) 30%, transparent) !important;
+  border-top-color: var(--lamp) !important;
+  box-shadow: var(--glow) !important;
+  transform: translateY(-2px);
+}
 .FFA-row-elements {
     display: grid !important;
     grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)) !important;
     gap: var(--space-md) !important;
     justify-content: start !important;
-}
-.FFA-row-elements:hover {
-  border-color: color-mix(in srgb, var(--primary-color) 30%, transparent) !important;
-  border-top-color: var(--lamp) !important;
-  box-shadow: var(--glow) !important;
-  transform: translateY(-2px);
 }
 .FFA-text .FFA-title a {
     color: var(--text-primary) !important;
