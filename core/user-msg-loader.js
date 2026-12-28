@@ -184,7 +184,7 @@ whenBodyReady(() => {
 
             const resultsA = await Promise.allSettled([
                 loadScript("https://cdn.jsdelivr.net/npm/tippy.js@6.3.7/dist/tippy-bundle.umd.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@dae54c55f1687137b36aee7f1aefdd25cc28dbe3/media-optimizer.min.js"),
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@a7c683b9be754cf44932932b12a68cfd3446afba/media-optimizer.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@7ea426bc5bb6e9522458b0825d23ae9f5138b77a/core/event-bus.min.js")
             ]);
             const failedA = resultsA.filter((r) => r.status === "rejected");
