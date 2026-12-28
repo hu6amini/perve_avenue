@@ -138,15 +138,21 @@ const AVATAR_COLORS = [
     // TOPIC PLACEHOLDER COLORS
     // =========================================================================
     const TOPIC_PLACEHOLDER_COLORS = [
-        'var(--warning-color)',    // 1. Orange
-        'var(--accent-color)',     // 2. Blue (questionmark)
-        'var(--secondary-color)',  // 3. Purple
-        'var(--danger-color)',     // 4. Red
-        'var(--success-color)',    // 5. Green (gaming)
-        'var(--game-dev-color)',   // 6. Blue (code icon)
-        'var(--primary-color)',    // 7. Green (comments)
-        'var(--fan-color)'         // 8. Pink
-    ];
+    '#8C3B4E', // wine
+    '#1F7A7A', // deep teal
+    '#B4532A', // terracotta
+    '#5B5F9A', // dusk indigo
+    '#87571F', // bronze
+    '#2E7D5B', // forest
+    '#7A4B8F', // plum
+    '#2F6F9F'  // night blue
+];
+       // Stable colour per key (forum name, topic id...), so a card keeps its colour on every visit
+    function placeholderColorFor(key) {
+        let h = 0;
+        for (const c of String(key)) h = (h * 31 + c.charCodeAt(0)) | 0;
+        return TOPIC_PLACEHOLDER_COLORS[Math.abs(h) % TOPIC_PLACEHOLDER_COLORS.length];
+    }
 
     // =========================================================================
     // UTILITIES
@@ -657,23 +663,22 @@ const AVATAR_COLORS = [
     }
 
     function buildThumbnailDiv(linkUrl, label, bgUrl, placeholderColor) {
-        let className = 'modern-thumbnail';
-        let style = '';
+    const bgColor = placeholderColor || 'var(--surface-light)';
+    let className = 'modern-thumbnail';
+    let style = `background-color: ${bgColor};`;          // always applied
 
-        if (bgUrl) {
-            className += ' modern-thumbnail--bg';
-            style = `background-image: url('${escapeHtml(bgUrl)}');`;
-        } else {
-            className += ' modern-thumbnail--placeholder-bg';
-            const bgColor = placeholderColor || 'var(--surface-light)';
-            style = `background-color: ${bgColor}; background-image: url('https://res.cloudinary.com/dbdf6gwgo/image/upload/v1794071914/forum/Thumbnails/discuss_wm2uek.svg');`;
-        }
-
-        return `<div class="${className}" style="${style}">` +
-                   `<a href="${escapeHtml(linkUrl)}" aria-label="${escapeHtml(label)}" class="modern-thumbnail-cover-link"></a>` +
-               `</div>`;
+    if (bgUrl) {
+        className += ' modern-thumbnail--bg';
+        style += ` background-image: url('${escapeHtml(bgUrl)}');`;
+    } else {
+        className += ' modern-thumbnail--placeholder-bg';
+        style += ` background-image: url('https://res.cloudinary.com/dbdf6gwgo/image/upload/v1794071914/forum/Thumbnails/discuss_wm2uek.svg');`;
     }
 
+    return `<div class="${className}" style="${style}">` +
+               `<a href="${escapeHtml(linkUrl)}" aria-label="${escapeHtml(label)}" class="modern-thumbnail-cover-link"></a>` +
+           `</div>`;
+   }
     function generateForumCard(data) {
         var imageHtml = buildThumbnailDiv(data.forumUrl, 'Go to ' + data.forumName, data.thumbnailUrl);
 
