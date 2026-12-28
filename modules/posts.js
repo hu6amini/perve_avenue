@@ -2203,21 +2203,6 @@ function attemptWrapImage(img) {
     img.style.objectFit = 'contain';
     img.parentNode.insertBefore(wrapper, img);
     wrapper.appendChild(img);
-
-    // Fallback for images that fail later. Only needed when the src
-    // was swapped to weserv.
-    if (isWeserv && originalSrc && originalSrc !== currentSrc) {
-        const fallbackHandler = function() {
-            if (this.src !== originalSrc) {
-                this.src = originalSrc;
-                this.setAttribute('data-optimized', 'failed');
-                this.onerror = null;
-                this.removeEventListener('error', fallbackHandler);
-            }
-        };
-        img.onerror = fallbackHandler;
-        img.addEventListener('error', fallbackHandler);
-    }
 }
 
     // ============================================================================
