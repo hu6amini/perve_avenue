@@ -4098,7 +4098,6 @@ section.modern-stats {
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: var(--space-md);
   justify-content: start;
-  overflow: hidden;
   max-height: none;
   margin-top: 0;
   padding-top: 0;
@@ -4137,7 +4136,6 @@ section.modern-stats {
   border: 1px solid var(--border-color);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
-  overflow: hidden;
   transition: transform 0.2s, box-shadow 0.2s;
   display: flex;
   flex-direction: column;
@@ -4170,6 +4168,8 @@ section.modern-stats {
   background-position: center;
   background-repeat: no-repeat;
   position: relative;
+  border-top-left-radius: var(--radius);
+  border-top-right-radius: var(--radius);
 }
 .modern-thumbnail a { display: block; width: 100%; height: 100%; }
 .modern-thumbnail img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.3s ease; }
