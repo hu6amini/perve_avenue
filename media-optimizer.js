@@ -6,6 +6,7 @@
 
     var CONFIG = {
         cdn: 'https://images.weserv.nl/',
+        fallbackCdn: 'https://imagecdn.app/v2/image/',
         lazy: 'lazy',
         async: 'async',
         cache: '1y',
@@ -35,6 +36,7 @@
             'dicebear.com', 'api.dicebear.com',
             'forum-user-avatar', 'forum-likes-avatar',
             'avatar-size-', 'images.weserv.nl', 'wsrv.nl',
+            'imagecdn.app',
             'res.cloudinary.com',
             'img.forumfree.net/html/emoticons',
             '/emojis/',
@@ -379,6 +381,15 @@
         return buildWeservUrlFromSrc(img.src);
     }
 
+    function buildImageCdnUrlFromSrc(originalSrc) {
+        var outputFormat = 'webp';
+        var url = CONFIG.fallbackCdn + encodeURIComponent(originalSrc) + '?format=' + outputFormat;
+        return {
+            url: url,
+            format: outputFormat
+        };
+    }
+
     function optimizeImage(img) {
         if (!img || !img.src || img.src.indexOf('data:') === 0) return;
 
@@ -411,15 +422,27 @@
         state.stats.byQuality[optimization.quality] = (state.stats.byQuality[optimization.quality] || 0) + 1;
 
         img.onerror = function () {
-            state.stats.failed++;
-            img.setAttribute('data-optimized', 'failed');
-            img.src = originalSrc;
-            img.onerror = null;
-            warn('Optimization failed, reverted:', originalSrc.substring(0, 60));
+            var fallback = buildImageCdnUrlFromSrc(originalSrc);
+            warn('Weserv failed, trying ImageCDN:', originalSrc.substring(0, 60));
+
+            img.onerror = function () {
+                state.stats.failed++;
+                img.setAttribute('data-optimized', 'failed');
+                img.setAttribute('data-proxy', 'none');
+                img.src = originalSrc;
+                img.onerror = null;
+                warn('ImageCDN failed, reverted to original:', originalSrc.substring(0, 60));
+            };
+
+            img.setAttribute('data-optimized', 'fallback');
+            img.setAttribute('data-proxy', 'imagecdn');
+            img.setAttribute('data-format', fallback.format);
+            img.src = fallback.url;
         };
 
         img.src = optimization.url;
         img.setAttribute('data-optimized', 'true');
+        img.setAttribute('data-proxy', 'weserv');
         img.setAttribute('data-format', optimization.format);
         img.setAttribute('data-quality', optimization.quality);
         log('Optimized:', originalSrc.substring(0, 60));
@@ -429,9 +452,6 @@
     // Shared cache contract with media-dimensions: key = 'mfs_api:<endpoint>',
     // value = JSON { ts, data }. TTL 3 minutes.
     function fetchCachedApi(endpoint) {
-        // Prefer the shared ForumApiCache (in-flight dedupe, one storage
-        // contract for every module). The private copy below is a fallback
-        // for pages where api-cache.js didn't load.
         if (globalThis.ForumApiCache) return globalThis.ForumApiCache.get(endpoint);
         var now = Date.now();
         var mem = state.apiMemoryCache[endpoint];
@@ -499,22 +519,8 @@
         document.head.appendChild(pc);
     }
 
-    // Page-lifetime prefetch handoff. Topic / section JSON must stay fresh
-    // (a reply or new topic must show up immediately), so it is NOT written to
-    // the 3-minute sessionStorage cache. Instead the in-flight request is
-    // parked in memory and shared (<10 s) with posts.js / boards.js /
-    // breadcrumbs.js via ForumApiPrefetch.start(). Endpoint strings must match.
     var prefetchStore = {};
 
-    // "Dirty" = this session just posted or edited something (submitted a
-    // act=Post form, or arrived from one). api.php responses can be served
-    // stale for a while by the server / edge cache, and `cache: 'no-store'`
-    // only bypasses the *browser* cache — so right after a post or an edit
-    // (e.g. the full-page edit of a topic's first post) the redirect back to
-    // the topic showed the old text even after a refresh. While dirty, every
-    // shared API request gets a throw-away `_t` param, which forces a fresh
-    // copy. The registry is still keyed by the plain endpoint, so
-    // posts.js / breadcrumbs.js / boards.js keep joining the same request.
     var DIRTY_KEY = 'ff_api_dirty';
     var DIRTY_TTL_MS = 10 * 60 * 1000;
     function markApiDirty() {
@@ -538,12 +544,7 @@
     }
     try {
         if (/[?&]act=Post(&|$)/.test(document.referrer || '')) markApiDirty();
-        // Normal submits (button click / Enter) fire a "submit" event...
         document.addEventListener('submit', function (e) { markIfPostForm(e.target); }, true);
-        // ...but form.submit() does NOT. editor-module.js posts the fast reply
-        // with HTMLFormElement.prototype.submit.call(legacyForm), so the event
-        // listener above never saw it, the flag stayed off, and the redirect back
-        // to the topic was served the stale cached JSON for minutes.
         var nativeFormSubmit = HTMLFormElement.prototype.submit;
         HTMLFormElement.prototype.submit = function () {
             markIfPostForm(this);
@@ -562,9 +563,7 @@
         prefetchStore[endpoint] = { ts: Date.now(), promise: p };
         return p;
     }
-    // start(endpoint): join the in-flight / recent (<10 s) request for this
-    // exact endpoint, or begin one. Every consumer (posts.js, boards.js,
-    // breadcrumbs.js) calls this, so the page issues the request once.
+
     globalThis.ForumApiPrefetch = {
         isDirty: isApiDirty,
         markDirty: markApiDirty,
@@ -584,11 +583,7 @@
         var stNum = hasStParam && /^\d+$/.test(stRaw) ? parseInt(stRaw, 10) : 0;
 
         if (topicMatch && topicMatch[1]) {
-            // st=lastpost / firstpost etc. need posts.js to resolve the real
-            // offset first, so there is nothing safe to prefetch for them.
             if (hasStParam && !/^\d+$/.test(stRaw)) return;
-            // Same endpoint string posts.js builds (t first, st only if > 0) —
-            // and the current page, not page 1.
             var topicEndpoint = '/api.php?t=' + encodeURIComponent(topicMatch[1]) +
                 (stNum > 0 ? '&st=' + stNum : '');
             startApiPrefetch(topicEndpoint)
@@ -603,14 +598,8 @@
                 })
                 .catch(function () {});
         } else if (search.length <= 1) {
-            // Home page: boards.js (board list + stats) and media-dimensions.js
-            // (section badges) both need the bare index. Start it once here.
             startApiPrefetch('/api.php');
         } else if (sectionMatch && sectionMatch[1]) {
-            // Section pages: thumbnails have no width/height in desc, so
-            // per-thumbnail preloading would only race the browser. Warm the
-            // connection and start the section request that boards.js will
-            // take over (same endpoint string as its fetchSectionFromApi).
             addWeservPreconnect();
             if (!hasStParam || /^\d+$/.test(stRaw)) {
                 startApiPrefetch('/api.php?f=' + encodeURIComponent(sectionMatch[1]) +
