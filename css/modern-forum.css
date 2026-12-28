@@ -7661,6 +7661,10 @@ body.has-docked-editor {
     .mc-editor-wrap  { max-height: 30dvh; }
 }
 
+.container.skin_tbl_width {
+    width: calc(100% - var(--pad-4) * 2);
+}
+
 #FFA-box {
    margin-bottom: var(--space-xl);
 }
