@@ -112,6 +112,7 @@ const ForumPostsModule = (function () {
         REACTION_DELAY: 500,
         AVATAR_SIZE: 60,
         WESERV_CDN: 'https://images.weserv.nl/',
+        FALLBACK_CDN: 'https://imagecdn.app/v2/image/',
         CACHE: '1y',
         QUALITY: 80
     });
@@ -553,10 +554,58 @@ function parseDateFromTitle(title) {
         return AVATAR_COLORS[colorIndex];
     }
 
+    function isProxyUrl(src) {
+    return !!src && /^https?:\/\/([^\/]+\.)?(weserv\.nl|wsrv\.nl|imagecdn\.app)\//i.test(src);
+}
+
+function getOriginalImageUrl(img) {
+    const saved = img.getAttribute('data-original');
+    if (saved) return saved;
+    try {
+        const url = new URL(img.src);
+        if (url.hostname === 'imagecdn.app') {
+            return decodeURIComponent(url.pathname.replace('/v2/image/', ''));
+        }
+        return url.searchParams.get('url');
+    } catch (e) {
+        return null;
+    }
+}
+
+function buildImageCdnUrl(originalSrc, weservSrc) {
+    let out = CONFIG.FALLBACK_CDN + encodeURIComponent(originalSrc) + '?format=webp';
+    try {
+        // keep avatar sizing
+        const params = new URL(weservSrc).searchParams;
+        if (params.get('w') && params.get('h')) {
+            out += '&width=' + params.get('w') + '&height=' + params.get('h') + '&fit=cover';
+        }
+    } catch (e) {}
+    return out;
+}
+
+// Moves one step: weserv -> ImageCDN -> original
+function advanceImageFallback(img) {
+    const src = img.src;
+    if (!isProxyUrl(src)) return false;
+    const original = getOriginalImageUrl(img);
+    if (!original) return false;
+    img.setAttribute('data-original', original);
+
+    if (src.indexOf('imagecdn.app') === -1) {
+        img.setAttribute('data-optimized', 'fallback');
+        img.src = buildImageCdnUrl(original, src);
+    } else {
+        img.setAttribute('data-optimized', 'failed');
+        img.src = original;
+    }
+    return true;
+}
+
     function optimizeImageUrl(url, width, height) {
         if (!isValidAvatarUrl(url)) return null;
         const lowerUrl = url.toLowerCase();
-        if (lowerUrl.indexOf('weserv.nl') !== -1 || lowerUrl.indexOf('data:') === 0) return url;
+        if (isProxyUrl(url) || lowerUrl.indexOf('data:') === 0) return url;
         const targetWidth = width || CONFIG.AVATAR_SIZE;
         const targetHeight = height || CONFIG.AVATAR_SIZE;
         const isGif = (lowerUrl.indexOf('.gif') !== -1 || /\.gif($|\?|#)/i.test(lowerUrl));
@@ -2126,32 +2175,11 @@ function attemptWrapImage(img) {
 
     // --- Dimensions present. Proceed with the wrap. ---
 
-    const currentSrc = img.src;
-    const isWeserv = currentSrc.indexOf('weserv.nl') !== -1 || currentSrc.indexOf('wsrv.nl') !== -1;
-
-    let originalSrc = img.getAttribute('data-original');
-    if (!originalSrc && isWeserv) {
-        try {
-            const url = new URL(currentSrc);
-            const param = url.searchParams.get('url');
-            if (param) originalSrc = decodeURIComponent(param);
-        } catch (e) {}
-    }
-    if (!originalSrc) originalSrc = currentSrc;
-
-    // Broken weserv image that hasn't reverted yet — revert and stop.
-    // Wrapping a broken image would give the wrapper a bogus
-    // aspect-ratio. The revert changes img.src, which will trigger a
-    // fresh load event; on that pass the source is the original and
-    // the wrap proceeds normally.
-    if (isWeserv && img.complete && img.naturalWidth === 0) {
-        if (originalSrc && originalSrc !== currentSrc) {
-            img.src = originalSrc;
-            img.setAttribute('data-optimized', 'failed');
-            img.onerror = null;
-        }
-        return;
-    }
+    if (isProxyUrl(img.src) && img.complete && img.naturalWidth === 0) {
+    img.addEventListener('load', () => attemptWrapImage(img), { once: true });
+    if (typeof img.onerror !== 'function') advanceImageFallback(img);
+    return;
+}
 
     // --- Wrap in a div for CLS prevention ---
     const wrapper = document.createElement('div');
@@ -2196,60 +2224,19 @@ function attemptWrapImage(img) {
     // GLOBAL BROKEN IMAGE FIXER (runs after page load)
     // ============================================================================
     function fixBrokenWeservImages() {
-        const images = document.querySelectorAll('img');
-        let fixed = 0;
-        images.forEach(img => {
-            const src = img.src;
-            if (!src || (src.indexOf('weserv.nl') === -1 && src.indexOf('wsrv.nl') === -1)) return;
-            if (img.complete && img.naturalWidth === 0) {
-                // Extract original
-                let originalSrc = img.getAttribute('data-original');
-                if (!originalSrc) {
-                    try {
-                        const url = new URL(src);
-                        const param = url.searchParams.get('url');
-                        if (param) originalSrc = decodeURIComponent(param);
-                    } catch (e) {}
-                }
-                if (originalSrc && originalSrc !== src) {
-                    img.src = originalSrc;
-                    img.setAttribute('data-optimized', 'failed');
-                    img.onerror = null;
-                    fixed++;
-                }
-            }
-        });
-        if (fixed > 0) console.log('[PostsModule] Fixed ' + fixed + ' broken weserv images on page load.');
-    }
+    document.querySelectorAll('img').forEach(img => {
+        if (typeof img.onerror === 'function') return; // media-optimizer owns it
+        if (img.complete && img.naturalWidth === 0) advanceImageFallback(img);
+    });
+}
 
-    // ============================================================================
-    // GLOBAL ERROR LISTENER FOR LAZY‑LOADED IMAGES
-    // ============================================================================
-    function setupGlobalImageErrorHandler() {
-        document.addEventListener('error', function(e) {
-            const target = e.target;
-            if (target.tagName !== 'IMG') return;
-            const src = target.src;
-            if (!src || (src.indexOf('weserv.nl') === -1 && src.indexOf('wsrv.nl') === -1)) return;
-            // Check if already failed
-            if (target.complete && target.naturalWidth === 0) {
-                let originalSrc = target.getAttribute('data-original');
-                if (!originalSrc) {
-                    try {
-                        const url = new URL(src);
-                        const param = url.searchParams.get('url');
-                        if (param) originalSrc = decodeURIComponent(param);
-                    } catch (e) {}
-                }
-                if (originalSrc && originalSrc !== src) {
-                    target.src = originalSrc;
-                    target.setAttribute('data-optimized', 'failed');
-                    target.onerror = null;
-                    console.log('[PostsModule] Global error handler fixed lazy image:', originalSrc);
-                }
-            }
-        }, true); // Use capture phase to catch errors early
-    }
+function setupGlobalImageErrorHandler() {
+    document.addEventListener('error', function (e) {
+        const img = e.target;
+        if (img.tagName !== 'IMG' || typeof img.onerror === 'function') return;
+        advanceImageFallback(img);
+    }, true);
+}
 
     // ============================================================================
     // TOOLTIPS (data-tippy-content + polling + mutation observer + auto title conversion)
@@ -2680,17 +2667,7 @@ function setupTooltipObserver() {
                     if (href && href !== img.src) return;
                 }
 
-                let fullSizeSrc = img.getAttribute('data-original');
-                if (!fullSizeSrc) {
-                    const src = img.src;
-                    if (src.indexOf('weserv.nl') !== -1 || src.indexOf('wsrv.nl') !== -1) {
-                        try {
-                            const url = new URL(src);
-                            const param = url.searchParams.get('url');
-                            if (param) fullSizeSrc = decodeURIComponent(param);
-                        } catch (e) {}
-                    }
-                }
+                let fullSizeSrc = isProxyUrl(img.src) ? getOriginalImageUrl(img) : img.getAttribute('data-original');
                 if (!fullSizeSrc) fullSizeSrc = img.src;
 
                 img.dataset.src = fullSizeSrc;
@@ -2916,10 +2893,11 @@ emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
             img.width = 32;
             img.height = 32;
             img.onerror = function () {
-                if (!this.src.includes('twemoji')) {
-                    this.src = 'https://twemoji.maxcdn.com/v/latest/svg/1f606.svg';
-                }
-            };
+    if (advanceImageFallback(this)) return;
+    if (!this.src.includes('twemoji')) {
+        this.src = 'https://twemoji.maxcdn.com/v/latest/svg/1f606.svg';
+    }
+};
             emojiItem.appendChild(img);
 
             const activate = function (e) {
