@@ -138,14 +138,29 @@ const AVATAR_COLORS = [
     // TOPIC PLACEHOLDER COLORS
     // =========================================================================
 const TOPIC_PLACEHOLDER_COLORS = [
-    '#8C3B4E', '#1F7A7A', '#B4532A', '#5B5F9A',
-    '#87571F', '#2E7D5B', '#7A4B8F', '#2F6F9F'
+    '#C2410C', // burnt orange  (warm)
+    '#2F6F9F', // night blue
+    '#8A6A00', // mustard       (warm)
+    '#1F7A7A', // deep teal
+    '#8C3B4E', // wine          (warm)
+    '#5B5F9A', // dusk indigo
+    '#B45309', // amber         (warm)
+    '#2E7D5B', // forest
+    '#A12F5E', // raspberry     (warm)
+    '#7A4B8F'  // plum
 ];
 
 function placeholderColorFor(key) {
-    let h = 0;
-    for (const c of String(key)) h = (h * 31 + c.charCodeAt(0)) | 0;
-    return TOPIC_PLACEHOLDER_COLORS[Math.abs(h) % TOPIC_PLACEHOLDER_COLORS.length];
+    const n = Number(key);
+    let i;
+    if (Number.isFinite(n)) {
+        i = Math.abs(Math.trunc(n));
+    } else {
+        i = 0;
+        for (const c of String(key)) i = (i * 31 + c.charCodeAt(0)) | 0;
+        i = Math.abs(i);
+    }
+    return TOPIC_PLACEHOLDER_COLORS[i % TOPIC_PLACEHOLDER_COLORS.length];
 }
 
     // =========================================================================
@@ -678,7 +693,7 @@ function placeholderColorFor(key) {
     data.forumUrl,
     'Go to ' + data.forumName,
     data.thumbnailUrl,
-    placeholderColorFor(data.forumName)
+    placeholderColorFor(data.forumId)
 );
 
         var statusIconTitle = data.isUnread ? 'New posts' : 'No new posts';
