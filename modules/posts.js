@@ -5446,7 +5446,7 @@ function normalizeApiSignatureHtml(rawSig, info, viewerContext) {
     return paragraphizeHtml(cleaned);
 }
 
-function buildPostDataFromApi({ message, topicData, apiUser, viewerContext, postNumber }) {
+function buildPostDataFromApi({ message, topicData, apiUser, viewerContext, postNumber, topicSignatureMap }) {
     const user = message.user || {};
     const info = message.info || {};
     const points = info.points || {};
