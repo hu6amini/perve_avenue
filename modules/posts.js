@@ -5437,6 +5437,15 @@ function hashtagScan(html, strip) {
     return result;
 }
 
+function normalizeApiSignatureHtml(rawSig, info, viewerContext) {
+    if (viewerContext && viewerContext.enableSign === '0') return '';
+    if (info && String(info.use_sig) === '0') return '';
+    if (!rawSig || typeof rawSig !== 'string') return '';
+    const cleaned = sanitizeHTML(rawSig).trim();
+    if (!cleaned) return '';
+    return paragraphizeHtml(cleaned);
+}
+
 function buildPostDataFromApi({ message, topicData, apiUser, viewerContext, postNumber }) {
     const user = message.user || {};
     const info = message.info || {};
@@ -5468,23 +5477,16 @@ function buildPostDataFromApi({ message, topicData, apiUser, viewerContext, post
         && topicData.messages[0]
         && message.id === topicData.messages[0].id;
 
-        // Signatures are not populated in ?t= responses — message.user.signature
-    // is always "" on ForumFree's current API, even though the forum does
-    // store and render them. ?f= returns them for the thread starter only;
-    // ?mid= and ?p= don't carry them at all. Fall back to the legacy DOM
-    // (still present until the modern container is rebuilt). If the API
-    // ever starts returning signatures, the first branch wins automatically
-    // and the DOM lookup becomes a no-op.
-    let signatureHtml = '';
-    const apiSignature = user.signature || apiUser?.signature || '';
-    if (apiSignature) {
-        signatureHtml = paragraphizeHtml(apiSignature);
-    } else {
-        const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + message.id);
-        if (legacyPost) {
-            signatureHtml = getSignatureHtml(legacyPost);
-        }
+const userId = user.id != null ? String(user.id) : null;
+    let rawSignature = typeof user.signature === 'string' ? user.signature : '';
+
+    if (rawSignature.trim() && userId && topicSignatureMap) {
+        topicSignatureMap.set(userId, rawSignature);
+    } else if (!rawSignature.trim() && userId && topicSignatureMap && String(info.use_sig) !== '0') {
+        rawSignature = topicSignatureMap.get(userId) || '';
     }
+
+    const signatureHtml = normalizeApiSignatureHtml(rawSignature, info, viewerContext);
 
     const data = {
         postId: String(message.id),
@@ -5715,13 +5717,15 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
 
     const postsData = [];
     const cardsByPostId = new Map();
+    const topicSignatureMap = new Map();
 
     for (let i = 0; i < topicData.messages.length; i++) {
         const message = topicData.messages[i];
         const apiUser = message.user?.id ? userDataCache.get(String(message.user.id)) : null;
         const data = buildPostDataFromApi({
             message, topicData, apiUser, viewerContext,
-            postNumber: postStartOffset + i + 1
+            postNumber: postStartOffset + i + 1,
+            topicSignatureMap
         });
         postsData.push(data);
         convertedPostIds.add(data.postId);
