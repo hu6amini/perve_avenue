@@ -1,76 +1,59 @@
 (function () {
     'use strict';
 
-    var doneDetails = new WeakSet();
-    var doneBodies = new WeakSet();
+    var wrappedCount = 0;
 
-    function wrapDetails(el) {
-        if (!el || !el.parentNode || doneDetails.has(el) || el.closest('template')) return;
-        doneDetails.add(el);
+    function isExactContainer(el) {
+        return !!(el && el.nodeType === 1 && el.classList &&
+            el.classList.length === 1 && el.classList.contains('container'));
+    }
+
+    function wrapContainer(el) {
+        if (!isExactContainer(el) || !el.parentNode) return;
+        if (el.parentNode.tagName === 'TEMPLATE') return;
+
         var tpl = document.createElement('template');
-        tpl.setAttribute('data-tpl', 'details');
-        el.parentNode.insertBefore(tpl, el);
+        tpl.setAttribute('data-container-template', '1');
+        el.parentNode.replaceChild(tpl, el);
         tpl.content.appendChild(el);
+        wrappedCount++;
     }
 
-    function getBodyCell(table) {
-        var cells = table.querySelectorAll('tbody > tr > td');
-        if (!cells.length) return null;
-        for (var i = cells.length - 1; i >= 0; i--) {
-            if (cells[i].querySelector('.signature') || cells[i].children.length || cells[i].textContent.trim() !== '') {
-                return cells[i];
-            }
+    function sweep(root) {
+        if (!root || !root.querySelectorAll) return;
+        var list = root.querySelectorAll('.container');
+        for (var i = 0; i < list.length; i++) {
+            wrapContainer(list[i]);
         }
-        return cells[cells.length - 1];
     }
 
-    function wrapBodyUntilSignature(table) {
-        if (!table || doneBodies.has(table) || table.closest('template')) return;
-        var cell = getBodyCell(table);
-        if (!cell) return;
-
-        var sig = cell.querySelector('.signature');
-        var nodes = [];
-        var meaningful = false;
-
-        for (var n = cell.firstChild; n; n = n.nextSibling) {
-            if (sig && (n === sig || n.contains(sig))) break;
-            if (n.nodeName === 'TEMPLATE' && n.getAttribute('data-tpl') === 'post-body') continue;
-            nodes.push(n);
-            if (n.nodeType === 1 || (n.nodeType === 3 && n.textContent.trim() !== '')) meaningful = true;
-        }
-
-        if (!nodes.length || !meaningful) {
-            doneBodies.add(table);
-            return;
-        }
-
-        var tpl = document.createElement('template');
-        tpl.setAttribute('data-tpl', 'post-body');
-        cell.insertBefore(tpl, sig || null);
-        for (var i = 0; i < nodes.length; i++) tpl.content.appendChild(nodes[i]);
-        doneBodies.add(table);
-    }
-
-    function run(root) {
-        if (!document.body || document.body.id !== 'topic' || !root || !root.querySelectorAll) return;
-        root.querySelectorAll('.details').forEach(wrapDetails);
-        root.querySelectorAll('table.color').forEach(wrapBodyUntilSignature);
-    }
-
-    function start() {
-        if (!document.body || document.body.id !== 'topic') return;
-        run(document.body);
-        new MutationObserver(function (muts) {
-            for (var i = 0; i < muts.length; i++) {
-                var added = muts[i].addedNodes;
-                for (var j = 0; j < added.length; j++) {
-                    if (added[j].nodeType === 1) run(added[j]);
+    var obs = new MutationObserver(function (mutations) {
+        for (var i = 0; i < mutations.length; i++) {
+            var added = mutations[i].addedNodes;
+            for (var j = 0; j < added.length; j++) {
+                var node = added[j];
+                if (node.nodeType !== 1) continue;
+                if (isExactContainer(node)) {
+                    wrapContainer(node);
+                } else {
+                    sweep(node);
                 }
             }
-        }).observe(document.body, { childList: true, subtree: true });
+        }
+    });
+
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', function () { sweep(document); });
+    } else {
+        sweep(document);
     }
 
-    if (document.body) start();
-    else document.addEventListener('DOMContentLoaded', start, { once: true });
+    window.__containerTemplateStats = function () {
+        return {
+            wrappedCount: wrappedCount,
+            templatesInDom: document.querySelectorAll('template[data-container-template="1"]').length
+        };
+    };
 })();
