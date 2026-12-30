@@ -5545,7 +5545,7 @@ const userId = user.id != null ? String(user.id) : null;
 }
 
 async function fetchTopicPage(topicId, st) {
-    const params = new URLSearchParams({ t: String(topicId) });
+    const params = new URLSearchParams({ t: String(topicId), cookie: '1' });
     if (st && st > 0) params.set('st', String(st));
     if (_forceBustOnNextFetch) {
         params.set('_t', String(Date.now()));
