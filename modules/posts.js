@@ -91,10 +91,23 @@
 //       .fastedit_button signal is no longer needed. The
 //       CODE=08→full-editor fallback survives only for the case
 //       where EditorModule failed to load.
+// v3.5: correctness, security, performance, and deduplication pass.
+//       - Single-pass inert <template> content transform pipeline + allowlist
+//         HTML/URL/style sanitizer (fixes live-div parsing and XSS gaps).
+//       - Event handler registration is now idempotent and cleanly torn down
+//         on reset() via AbortController.
+//       - Fixed reaction counts (honors r.count), dead poll Refresh button,
+//         nested quotes/spoilers preservation, PM trailing <br> removal,
+//         blog user batching + userTitle, dead Twemoji CDN fallback,
+//         applyTip() delay forwarding, and confirm-dialog Enter handling.
+//       - Capped LightGallery polling, removed eager full-res image probes,
+//         batched/deduped @mention user fetches, parallelized viewer context
+//         with topic fetch, tightened MutationObservers, and wired up
+//         resolveGroupBadge() + shared template/pipeline helpers.
 'use strict';
 
 const ForumPostsModule = (function () {
-    console.log('🔥 ForumPostsModule v2.8 loaded');
+    console.log('🔥 ForumPostsModule v3.5 loaded');
 
     // ===== USER TIMING: mark script start =====
     if (typeof performance !== 'undefined' && performance.mark) {
@@ -114,10 +127,15 @@ const ForumPostsModule = (function () {
         WESERV_CDN: 'https://images.weserv.nl/',
         FALLBACK_CDN: 'https://imagecdn.app/v2/image/',
         CACHE: '1y',
-        QUALITY: 80
+        QUALITY: 80,
+        OG_WORKER_URL: 'https://og-worker.nhristakiev.workers.dev/?url=',
+        EMOJI_FALLBACK_BASE: 'https://upload.forumfree.net/i/fc11517378/emojis/',
+        TWEMOJI_FALLBACK_SVG: 'https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/svg/1f606.svg',
+        LIGHTGALLERY_WAIT_TIMEOUT: 10000,
+        LIGHTGALLERY_POLL_INTERVAL: 100
     });
 
-    const OG_WORKER_URL = 'https://og-worker.nhristakiev.workers.dev/?url=';
+    const OG_WORKER_URL = CONFIG.OG_WORKER_URL;
 
 const AVATAR_COLORS = [
   'B4532A','A8505A','8C3B4E','8E4A8B','7A4B8F','6B4E9B','6D5BB5','5B5F9A','4B63B8','3F6B8F',
@@ -131,9 +149,18 @@ const AVATAR_COLORS = [
     let conversionInProgress = false;
     let conversionPending = false;
     const userDataCache = new Map();
+    const userDataInFlight = new Map();
     let currentAbortController = null;
-    let _relativeTimeTicker = null; 
+    let _relativeTimeTicker = null;
     let _forceBustOnNextFetch = false;
+    let eventsAttached = false;
+    let eventHandlersController = null;
+    let hashChangeController = null;
+    let _lgWaitTimer = null;
+    let _lgWaitStartedAt = 0;
+    let _lgInitTimer = null;
+    let _lgInitStartedAt = 0;
+    const _rtfCache = new Map();
 
     // ============================================================================
     // BASIC HTML ESCAPE
@@ -212,20 +239,21 @@ const highlightCode = (codeText) => {
         return key;
     };
 
-    // Block comments
-    html = html.replace(/\/\*[\s\S]*?\*\//g, m => keep('<span class="code-comment">' + m + '</span>'));
-
-    // // line comments (not part of URLs)
-    html = html.replace(/(^|[^:\w])(\/\/[^\n]*)/g, (m, pre, com) => pre + keep('<span class="code-comment">' + com + '</span>'));
-
-    // # line comments at line start (Python). Guard against hex colors.
-    html = html.replace(/^(\s*)(#[^\n]*)/gm, (m, ws, com) => {
-        if (/^#[0-9a-fA-F]{3,8}$/.test(com.trim())) return m;
-        return ws + keep('<span class="code-comment">' + com + '</span>');
-    });
-
-    // Strings
-    html = html.replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/g, m => keep('<span class="code-string">' + m + '</span>'));
+    // Single pass for comments and strings so "//" or "/*" inside strings
+    // and quotes inside comments do not clobber one another.
+    html = html.replace(
+        /(\/\*[\s\S]*?\*\/)|(^|[^:\w])(\/\/[^\n]*)|(^|\n)([ \t]*)(#[^\n]*)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)/g,
+        (m, blockCom, linePre, lineCom, hashNl, hashWs, hashCom, str) => {
+            if (blockCom) return keep('<span class="code-comment">' + blockCom + '</span>');
+            if (lineCom) return linePre + keep('<span class="code-comment">' + lineCom + '</span>');
+            if (hashCom) {
+                if (/^#[0-9a-fA-F]{3,8}$/.test(hashCom.trim())) return m;
+                return hashNl + hashWs + keep('<span class="code-comment">' + hashCom + '</span>');
+            }
+            if (str) return keep('<span class="code-string">' + str + '</span>');
+            return m;
+        }
+    );
 
     // Numbers
     html = html.replace(/\b\d+(?:\.\d+)?\b/g, '<span class="code-number">$&</span>');
@@ -253,87 +281,85 @@ const highlightCode = (codeText) => {
     // bodies are cloned from legacy HTML and may carry their own <br>
     // structure.
     // ============================================================================
+    // Parse HTML into an inert DocumentFragment (<template>) so untrusted
+    // markup never triggers image loads or inline handlers during transforms.
+    function parseInertHTML(html) {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = (html && typeof html === 'string') ? html : '';
+        return tpl;
+    }
+
+    const PARAGRAPH_BLOCK_TAGS = new Set([
+        'H1','H2','H3','H4','H5','H6',
+        'DIV','P','UL','OL','LI',
+        'BLOCKQUOTE','PRE','TABLE','HR',
+        'SECTION','ARTICLE','FIGURE',
+        'HEADER','FOOTER','ASIDE','NAV',
+        'DL','DT','DD','FORM'
+    ]);
+
+    function paragraphizeNode(container) {
+        if (!container) return;
+        const newChildren = [];
+        let inlineBuffer = [];
+
+        function hasVisibleContent(nodes) {
+            return nodes.some(n => {
+                if (n.nodeType === 3) return n.nodeValue.trim().length > 0;
+                if (n.nodeType === 1) return n.tagName !== 'BR';
+                return false;
+            });
+        }
+
+        function flushBuffer() {
+            if (!hasVisibleContent(inlineBuffer)) {
+                inlineBuffer = [];
+                return;
+            }
+            const p = document.createElement('p');
+            inlineBuffer.forEach(n => p.appendChild(n));
+            newChildren.push(p);
+            inlineBuffer = [];
+        }
+
+        Array.from(container.childNodes).forEach(child => {
+            if (child.nodeType === 1 && child.tagName === 'BR') {
+                flushBuffer();
+                return;
+            }
+            if (child.nodeType === 1 && PARAGRAPH_BLOCK_TAGS.has(child.tagName)) {
+                flushBuffer();
+                newChildren.push(child);
+                return;
+            }
+            if (child.nodeType === 1 &&
+                child.tagName === 'IMG' &&
+                !isTwemojiLike(child) &&
+                !hasVisibleContent(inlineBuffer)) {
+                inlineBuffer = [];
+                newChildren.push(child);
+                return;
+            }
+            inlineBuffer.push(child);
+        });
+
+        flushBuffer();
+
+        while (container.firstChild) container.removeChild(container.firstChild);
+        newChildren.forEach(n => container.appendChild(n));
+
+        // Recurse directly on nested quote/spoiler bodies (no innerHTML re-parse).
+        Array.from(container.querySelectorAll('.quote-content, .spoiler-content-inner')).forEach(el => {
+            paragraphizeNode(el);
+        });
+    }
+
     function paragraphizeHtml(html) {
         if (!html || typeof html !== 'string') return html;
         try {
-            const BLOCK_TAGS = new Set([
-                'H1','H2','H3','H4','H5','H6',
-                'DIV','P','UL','OL','LI',
-                'BLOCKQUOTE','PRE','TABLE','HR',
-                'SECTION','ARTICLE','FIGURE',
-                'HEADER','FOOTER','ASIDE','NAV',
-                'DL','DT','DD','FORM'
-            ]);
-
-            const container = document.createElement('div');
-            container.innerHTML = html;
-
-            const newChildren = [];
-            let inlineBuffer = [];
-
-            function hasVisibleContent(nodes) {
-                return nodes.some(n => {
-                    if (n.nodeType === 3) return n.nodeValue.trim().length > 0;
-                    if (n.nodeType === 1) return n.tagName !== 'BR';
-                    return false;
-                });
-            }
-
-            function flushBuffer() {
-                if (!hasVisibleContent(inlineBuffer)) {
-                    inlineBuffer = [];
-                    return;
-                }
-                const p = document.createElement('p');
-                inlineBuffer.forEach(n => p.appendChild(n));
-                newChildren.push(p);
-                inlineBuffer = [];
-            }
-
-            Array.from(container.childNodes).forEach(child => {
-                // <br> = paragraph separator
-                if (child.nodeType === 1 && child.tagName === 'BR') {
-                    flushBuffer();
-                    return;
-                }
-
-                // Block-level element — pass through
-                if (child.nodeType === 1 && BLOCK_TAGS.has(child.tagName)) {
-                    flushBuffer();
-                    newChildren.push(child);
-                    return;
-                }
-
-                // Standalone post image (non-twemoji) with no preceding
-                // visible content — treat as block so it isn't trapped
-                // inside a <p> that later gets a div wrapper inside it.
-                if (child.nodeType === 1 &&
-                    child.tagName === 'IMG' &&
-                    !isTwemojiLike(child) &&
-                    !hasVisibleContent(inlineBuffer)) {
-                    inlineBuffer = [];
-                    newChildren.push(child);
-                    return;
-                }
-
-                inlineBuffer.push(child);
-            });
-
-            flushBuffer();
-
-            container.innerHTML = '';
-            newChildren.forEach(n => container.appendChild(n));
-
-            // Recurse into quote / spoiler bodies. Their content is user
-            // content cloned from legacy markup and can carry its own
-            // <br> structure. :scope-agnostic — nested quotes recurse
-            // naturally, and re-paragraphizing already-<p>-wrapped
-            // content is a no-op.
-            Array.from(container.querySelectorAll('.quote-content, .spoiler-content-inner')).forEach(el => {
-                el.innerHTML = paragraphizeHtml(el.innerHTML);
-            });
-
-            return container.innerHTML;
+            const tpl = parseInertHTML(html);
+            paragraphizeNode(tpl.content);
+            return tpl.innerHTML;
         } catch (e) {
             console.warn('[PostsModule] paragraphizeHtml failed:', e);
             return html;
@@ -341,30 +367,158 @@ const highlightCode = (codeText) => {
     }
 
     // ============================================================================
-    // HTML SANITIZER
+    // URL & STYLE SAFETY + ALLOWLIST HTML SANITIZER
     // ============================================================================
-    const sanitizeHTML = (dirty) => {
-        if (!dirty || typeof dirty !== 'string') return '';
-        const template = document.createElement('template');
-        template.innerHTML = dirty;
-        const doc = template.content;
-        const walker = document.createTreeWalker(doc, NodeFilter.SHOW_ELEMENT, null);
-        const toRemove = [];
+    const URL_ATTRS = new Set([
+        'href', 'src', 'action', 'formaction', 'xlink:href',
+        'poster', 'cite', 'background', 'data'
+    ]);
+
+    const DROP_WITH_CONTENT_TAGS = new Set([
+        'SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'APPLET',
+        'SVG', 'MATH', 'BASE', 'LINK', 'META', 'FORM', 'NOSCRIPT',
+        'TEMPLATE', 'FRAME', 'FRAMESET', 'PORTAL', 'HEAD', 'TITLE', 'TEXTAREA'
+    ]);
+
+    const ALLOWED_TAGS = new Set([
+        'A', 'ABBR', 'ADDRESS', 'ARTICLE', 'ASIDE', 'AUDIO', 'B', 'BDI', 'BDO',
+        'BIG', 'BLOCKQUOTE', 'BR', 'BUTTON', 'CAPTION', 'CENTER', 'CITE', 'CODE',
+        'COL', 'COLGROUP', 'DD', 'DEL', 'DETAILS', 'DFN', 'DIV', 'DL', 'DT', 'EM',
+        'FIGCAPTION', 'FIGURE', 'FONT', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5',
+        'H6', 'HEADER', 'HR', 'I', 'IMG', 'INPUT', 'INS', 'KBD', 'LABEL', 'LI',
+        'LITE-VIMEO', 'LITE-YOUTUBE', 'MAIN', 'MARK', 'NAV', 'OL', 'P', 'PICTURE',
+        'PRE', 'Q', 'RP', 'RT', 'RUBY', 'S', 'SAMP', 'SECTION', 'SMALL', 'SOURCE',
+        'SPAN', 'STRIKE', 'STRONG', 'SUB', 'SUMMARY', 'SUP', 'TABLE', 'TBODY',
+        'TD', 'TFOOT', 'TH', 'THEAD', 'TIME', 'TR', 'TRACK', 'U', 'UL', 'VAR',
+        'VIDEO', 'WBR'
+    ]);
+
+    function isSafeUrl(url, options) {
+        if (url == null) return false;
+        const allowDataImage = Boolean(options && options.allowDataImage);
+        const allowMailTel = !options || options.allowMailTel !== false;
+        // Strip ASCII control chars and surrounding whitespace to defeat
+        // obfuscations like "java\nscript:" or "\x00javascript:".
+        const cleaned = String(url).replace(/[\u0000-\u0020\u007f]+/g, '');
+        if (!cleaned) return false;
+        // Relative URLs, fragments, and query strings.
+        if (/^(?:\/(?!\/)|\.{1,2}\/|#|\?)/.test(cleaned)) return true;
+        // Protocol-relative URLs (//cdn.example.com/...)
+        if (/^\/\/[a-z0-9]/i.test(cleaned)) return true;
+        // Explicit scheme check.
+        const schemeMatch = cleaned.match(/^([a-z][a-z0-9+.-]*):/i);
+        if (!schemeMatch) {
+            // No scheme present (e.g. "foo/bar.png")
+            return true;
+        }
+        const scheme = schemeMatch[1].toLowerCase();
+        if (scheme === 'http' || scheme === 'https') return true;
+        if (allowMailTel && (scheme === 'mailto' || scheme === 'tel')) return true;
+        if (allowDataImage && scheme === 'data') {
+            return /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=]+$/i.test(cleaned);
+        }
+        return false;
+    }
+
+    function escapeCssUrl(url) {
+        return String(url).replace(/["'\\\n\r()]/g, c => encodeURIComponent(c));
+    }
+
+    function sanitizeStyleValue(styleValue) {
+        if (!styleValue) return '';
+        const cleaned = String(styleValue).replace(/[\u0000-\u001f\u007f]+/g, ' ');
+        // Block legacy IE expressions, script schemes, bindings, and @import.
+        if (/(?:expression|behavior|-moz-binding|@import|javascript:|vbscript:)/i.test(cleaned)) {
+            return '';
+        }
+        // Validate every url(...) inside the style declaration.
+        let unsafe = false;
+        cleaned.replace(/url\(\s*(['"]?)([^)'"]*)\1\s*\)/gi, (m, q, inner) => {
+            if (!isSafeUrl(inner.trim(), { allowDataImage: true, allowMailTel: false })) {
+                unsafe = true;
+            }
+            return m;
+        });
+        return unsafe ? '' : cleaned;
+    }
+
+    function sanitizeSrcset(value) {
+        if (!value) return '';
+        const parts = String(value).split(',').map(s => s.trim()).filter(Boolean);
+        const safe = [];
+        for (const part of parts) {
+            const firstWs = part.search(/\s/);
+            const urlPart = firstWs === -1 ? part : part.slice(0, firstWs);
+            if (isSafeUrl(urlPart, { allowDataImage: false, allowMailTel: false })) {
+                safe.push(part);
+            }
+        }
+        return safe.join(', ');
+    }
+
+    function sanitizeNode(root) {
+        if (!root) return root;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, null);
+        const toDrop = [];
+        const toUnwrap = [];
         let node;
         while ((node = walker.nextNode())) {
-            if (node.tagName === 'SCRIPT' || node.tagName === 'IFRAME') {
-                toRemove.push(node);
+            const tag = node.tagName ? node.tagName.toUpperCase() : '';
+            if (DROP_WITH_CONTENT_TAGS.has(tag)) {
+                toDrop.push(node);
                 continue;
+            }
+            if (!ALLOWED_TAGS.has(tag)) {
+                toUnwrap.push(node);
+                continue;
+            }
+            if (tag === 'INPUT') {
+                const inputType = (node.getAttribute('type') || '').toLowerCase();
+                if (inputType !== 'radio') {
+                    toDrop.push(node);
+                    continue;
+                }
             }
             const attrs = node.attributes;
             for (let i = attrs.length - 1; i >= 0; i--) {
                 const attr = attrs[i];
-                if (attr.name.startsWith('on') || (attr.name === 'href' && /^\s*javascript\s*:/i.test(attr.value))) {
+                const name = attr.name.toLowerCase();
+                const val = attr.value;
+                if (name.startsWith('on')) {
                     node.removeAttribute(attr.name);
+                } else if (name === 'style') {
+                    const safeStyle = sanitizeStyleValue(val);
+                    if (safeStyle) node.setAttribute(attr.name, safeStyle);
+                    else node.removeAttribute(attr.name);
+                } else if (name === 'srcset') {
+                    const safeSet = sanitizeSrcset(val);
+                    if (safeSet) node.setAttribute(attr.name, safeSet);
+                    else node.removeAttribute(attr.name);
+                } else if (URL_ATTRS.has(name)) {
+                    const allowDataImage = (name === 'src' && tag === 'IMG');
+                    const allowMailTel = (name === 'href');
+                    if (!isSafeUrl(val, { allowDataImage, allowMailTel })) {
+                        node.removeAttribute(attr.name);
+                    }
                 }
             }
         }
-        toRemove.forEach(el => el.remove());
+        toDrop.forEach(el => { if (el.parentNode) el.remove(); });
+        // Unwrap bottom-up so nested unknown elements keep their safe text/children.
+        for (let i = toUnwrap.length - 1; i >= 0; i--) {
+            const el = toUnwrap[i];
+            const parent = el.parentNode;
+            if (!parent) continue;
+            while (el.firstChild) parent.insertBefore(el.firstChild, el);
+            parent.removeChild(el);
+        }
+        return root;
+    }
+
+    const sanitizeHTML = (dirty) => {
+        if (!dirty || typeof dirty !== 'string') return '';
+        const template = parseInertHTML(dirty);
+        sanitizeNode(template.content);
         return template.innerHTML;
     };
 
@@ -373,9 +527,9 @@ const highlightCode = (codeText) => {
     };
 
     const createElementFromHTML = (htmlString) => {
-        const div = document.createElement('div');
-        setSanitizedHTML(div, htmlString);
-        return div.firstElementChild;
+        const template = parseInertHTML(htmlString);
+        sanitizeNode(template.content);
+        return template.content.firstElementChild;
     };
 
     // ============================================================================
@@ -451,7 +605,12 @@ function parseDateFromTitle(title) {
         const now = new Date();
         const diff = date - now;
         const absDiff = Math.abs(diff) / 1000;
-        const rtf = new Intl.RelativeTimeFormat(document.documentElement.lang || 'en', { numeric: 'auto' });
+        const locale = document.documentElement.lang || 'en';
+        let rtf = _rtfCache.get(locale);
+        if (!rtf) {
+            rtf = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
+            _rtfCache.set(locale, rtf);
+        }
         // Math.trunc truncates toward zero: -1.185 → -1. Math.floor on
         // negative values rounds away from zero (-1.185 → -2), inflating
         // every "N hours/minutes ago" by 1 whenever the elapsed count
@@ -467,24 +626,33 @@ function parseDateFromTitle(title) {
     // ============================================================================
     // API USER DATA FETCHING
     // ============================================================================
-    async function fetchUserData(mid, signal) {
-    if (mid == null) return null;
+    function fetchUserData(mid, signal) {
+    if (mid == null) return Promise.resolve(null);
     const key = String(mid);                                  // ← normalize
-    if (userDataCache.has(key)) return userDataCache.get(key);
-    try {
-        const response = await fetch('/api.php?mid=' + key + '&_=' + Date.now(), { signal, credentials: 'same-origin', cache: 'no-store' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        const data = await response.json();
-        const user = data['m' + key] || data.info;
-        if (user && user.id) {
-            userDataCache.set(key, user);                     // ← normalized
-            return user;
+    if (userDataCache.has(key)) return Promise.resolve(userDataCache.get(key));
+    if (!signal && userDataInFlight.has(key)) return userDataInFlight.get(key);
+
+    const request = (async () => {
+        try {
+            const response = await fetch('/api.php?mid=' + encodeURIComponent(key) + '&_=' + Date.now(), { signal, credentials: 'same-origin', cache: 'no-store' });
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const data = await response.json();
+            const user = data['m' + key] || data.info;
+            if (user && user.id) {
+                userDataCache.set(key, user);                 // ← normalized
+                return user;
+            }
+            return null;
+        } catch (e) {
+            if (e && e.name !== 'AbortError') console.error('[PostsModule] API error for MID', mid, e);
+            return null;
+        } finally {
+            if (!signal) userDataInFlight.delete(key);
         }
-        return null;
-    } catch (e) {
-        if (e.name !== 'AbortError') console.error('[PostsModule] API error for MID', mid, e);
-        return null;
-    }
+    })();
+
+    if (!signal) userDataInFlight.set(key, request);
+    return request;
 }
 
     // Authors on a topic page are fetched fresh (cache-busted) but in ONE
@@ -494,7 +662,7 @@ function parseDateFromTitle(title) {
     async function fetchUserBatch(mids, signal) {
         let leftover = mids;
         try {
-            const response = await fetch('/api.php?mid=' + mids.join(',') + '&_=' + Date.now(),
+            const response = await fetch('/api.php?mid=' + mids.map(encodeURIComponent).join(',') + '&_=' + Date.now(),
                 { signal, credentials: 'same-origin', cache: 'no-store' });
             if (response.ok) {
                 const data = await response.json();
@@ -511,13 +679,24 @@ function parseDateFromTitle(title) {
         if (leftover.length) await Promise.all(leftover.map(mid => fetchUserData(mid, signal)));
     }
 
-    async function fetchMultipleUsers(midList) {
+    async function fetchMultipleUsers(midList, options) {
+        const abortPrevious = !options || options.abortPrevious !== false;
         const uniqueMids = [...new Set(midList.filter(Boolean).map(String))]
-            .filter(mid => !userDataCache.has(mid));
-        if (uniqueMids.length === 0) return;
-        currentAbortController?.abort();
-        currentAbortController = new AbortController();
-        const signal = currentAbortController.signal;
+            .filter(mid => !userDataCache.has(mid) && !userDataInFlight.has(mid));
+        if (uniqueMids.length === 0) {
+            // Wait for any already-in-flight requests for the requested ids.
+            const pending = [...new Set(midList.filter(Boolean).map(String))]
+                .map(mid => userDataInFlight.get(mid))
+                .filter(Boolean);
+            if (pending.length) await Promise.all(pending);
+            return;
+        }
+        let signal;
+        if (abortPrevious) {
+            currentAbortController?.abort();
+            currentAbortController = new AbortController();
+            signal = currentAbortController.signal;
+        }
         try {
             if (uniqueMids.length === 1) {
                 await fetchUserData(uniqueMids[0], signal);
@@ -780,120 +959,117 @@ function advanceImageFallback(img) {
         return { title: title || 'Member', iconClass: iconClass };
     }
 
+    function stripPrecedingBrs(el) {
+        if (!el) return;
+        let prev = el.previousSibling;
+        while (prev && prev.nodeType === Node.ELEMENT_NODE && prev.tagName === 'BR') {
+            const toRemove = prev;
+            prev = prev.previousSibling;
+            toRemove.remove();
+        }
+    }
+
+    function stripLegacyMetadataNodes(root, options) {
+        const opts = options || {};
+        if (opts.stripReactionWidget) {
+            root.querySelectorAll('.st-emoji-widget').forEach(w => {
+                stripPrecedingBrs(w);
+                w.remove();
+            });
+        }
+        if (opts.stripEdit !== false) {
+            root.querySelectorAll('.edit').forEach(edit => {
+                stripPrecedingBrs(edit);
+                edit.remove();
+            });
+        }
+        if (opts.stripSignature !== false) {
+            root.querySelectorAll('.signature').forEach(el => el.remove());
+        }
+        if (opts.stripBottomBorder !== false) {
+            // Strip <br>s adjacent to .bottomborder BEFORE removing it.
+            root.querySelectorAll('br').forEach(br => {
+                const prev = br.previousElementSibling;
+                const next = br.nextElementSibling;
+                if (next?.classList?.contains('bottomborder') ||
+                    prev?.classList?.contains('bottomborder')) {
+                    br.remove();
+                }
+            });
+            root.querySelectorAll('.bottomborder').forEach(el => el.remove());
+        }
+        if (opts.stripTrailingNoise !== false) {
+            let last = root.lastChild;
+            while (last) {
+                if (last.nodeType === Node.TEXT_NODE && !last.nodeValue.trim()) {
+                    root.removeChild(last);
+                } else if (last.nodeType === Node.ELEMENT_NODE && last.tagName === 'BR') {
+                    root.removeChild(last);
+                } else {
+                    break;
+                }
+                last = root.lastChild;
+            }
+        }
+    }
+
+    function removeEmptyParagraphsNode(root) {
+        root.querySelectorAll('p').forEach(p => {
+            if (!p.textContent.trim() && !p.querySelector('img, video, audio, iframe, lite-youtube, lite-vimeo, br, hr, input')) {
+                p.remove();
+            }
+        });
+    }
+
+    // Single-pass inert DOM transformation pipeline. Parses raw HTML once
+    // into a <template> DocumentFragment, runs every legacy transform directly
+    // on DOM nodes, paragraphizes, and sanitizes before serializing once.
+    function transformContentPipeline(source, options) {
+        const opts = options || {};
+        const tpl = document.createElement('template');
+        const root = tpl.content;
+
+        if (typeof source === 'string') {
+            if (!source) return '';
+            tpl.innerHTML = source;
+        } else if (source && source.nodeType) {
+            const clone = source.cloneNode(true);
+            while (clone.firstChild) root.appendChild(clone.firstChild);
+        } else {
+            return '';
+        }
+
+        if (opts.beforeStrip) opts.beforeStrip(root);
+        stripLegacyMetadataNodes(root, opts);
+        if (opts.removeEmptyParagraphs) removeEmptyParagraphsNode(root);
+
+        transformEmbeddedLinksNode(root);
+        transformLegacyVideosNode(root);
+        transformLegacyQuotesAndSpoilersNode(root);
+        transformLegacyAttachmentsNode(root);
+        transformLegacyCodeBlocksNode(root);
+        transformLegacyIframesNode(root);
+        transformLiteEmbedsNode(root);
+        transformLegacySocialEmbedsNode(root);
+        transformUserTagsNode(root);
+        transformNSFWTagsNode(root);
+        paragraphizeNode(root);
+        sanitizeNode(root);
+
+        return tpl.innerHTML.trim();
+    }
+
     function getCleanContent($post) {
         let contentTable = $post.querySelector('.right.Item table.color');
         if (!contentTable) contentTable = $post.querySelector('td.Item table.color');
         if (!contentTable) return '';
-        const contentClone = contentTable.cloneNode(true);
-
-        // Strip <br>s that sit immediately before the .edit marker. These
-        // separated the body from the edit note and have no purpose once
-        // the note is removed.
-        const editSpans = contentClone.querySelectorAll('.edit');
-        editSpans.forEach(edit => {
-            let prev = edit.previousSibling;
-            while (prev && prev.nodeType === Node.ELEMENT_NODE && prev.tagName === 'BR') {
-                const toRemove = prev;
-                prev = prev.previousSibling;
-                toRemove.remove();
-            }
-        });
-
-        contentClone.querySelectorAll('.signature, .edit').forEach(el => el.remove());
-
-        // Strip <br>s adjacent to .bottomborder. Runs BEFORE the
-        // .bottomborder elements themselves are removed — otherwise the
-        // adjacency check has nothing to match against and orphan <br>s
-        // survive at the end of the content.
-        contentClone.querySelectorAll('br').forEach(br => {
-            const prev = br.previousElementSibling;
-            const next = br.nextElementSibling;
-            if ((next?.classList?.contains('bottomborder')) ||
-                (prev?.classList?.contains('bottomborder'))) {
-                br.remove();
-            }
-        });
-
-        contentClone.querySelectorAll('.bottomborder').forEach(el => el.remove());
-
-        // Trailing net. Any <br> or whitespace-only text node left at the
-        // very end is orphaned metadata residue.
-        let last = contentClone.lastChild;
-        while (last) {
-            if (last.nodeType === Node.TEXT_NODE && !last.nodeValue.trim()) {
-                contentClone.removeChild(last);
-            } else if (last.nodeType === Node.ELEMENT_NODE && last.tagName === 'BR') {
-                contentClone.removeChild(last);
-            } else {
-                break;
-            }
-            last = contentClone.lastChild;
-        }
-
-        let html = contentClone.innerHTML || '';
-        html = html.replace(/<p>\s*<\/p>/g, '');
-        html = html.trim();
-        html = transformEmbeddedLinks(html);
-        html = transformLegacyVideos(html);
-        html = transformLegacyQuotesAndSpoilers(html);
-        html = transformLegacyAttachments(html);
-        html = transformLegacyCodeBlocks(html);
-        html = transformLegacyIframes(html);
-        html = transformLiteEmbeds(html);
-        html = transformLegacySocialEmbeds(html);
-        html = transformUserTags(html);
-        html = transformNSFWTags(html);
-        html = paragraphizeHtml(html);
-        return html;
+        return transformContentPipeline(contentTable, { removeEmptyParagraphs: true });
     }
 
-    // posts.js — inside the IIFE, near getCleanContent
-function transformContentHtmlString(html) {
-    if (!html || typeof html !== 'string') return '';
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = html;
-
-    // Strip the same metadata markers getCleanContent strips on the
-    // legacy DOM — this is why the "Edited by …" line leaks through
-    // today: nothing on the API-response side removes it.
-    tempDiv.querySelectorAll('.signature, .edit').forEach(el => el.remove());
-
-    tempDiv.querySelectorAll('br').forEach(br => {
-        const prev = br.previousElementSibling;
-        const next = br.nextElementSibling;
-        if (next?.classList?.contains('bottomborder') ||
-            prev?.classList?.contains('bottomborder')) {
-            br.remove();
-        }
-    });
-    tempDiv.querySelectorAll('.bottomborder').forEach(el => el.remove());
-
-    let last = tempDiv.lastChild;
-    while (last) {
-        if (last.nodeType === Node.TEXT_NODE && !last.nodeValue.trim()) {
-            tempDiv.removeChild(last);
-        } else if (last.nodeType === Node.ELEMENT_NODE && last.tagName === 'BR') {
-            tempDiv.removeChild(last);
-        } else {
-            break;
-        }
-        last = tempDiv.lastChild;
+    function transformContentHtmlString(html) {
+        if (!html || typeof html !== 'string') return '';
+        return transformContentPipeline(html);
     }
-
-    let out = tempDiv.innerHTML.trim();
-    out = transformEmbeddedLinks(out);
-    out = transformLegacyVideos(out);
-    out = transformLegacyQuotesAndSpoilers(out);
-    out = transformLegacyAttachments(out);
-    out = transformLegacyCodeBlocks(out);
-    out = transformLegacyIframes(out);
-    out = transformLiteEmbeds(out);
-    out = transformLegacySocialEmbeds(out);
-    out = transformUserTags(out);
-    out = transformNSFWTags(out);
-    out = paragraphizeHtml(out);
-    return out;
-}
 
 function postProcessPreviewContent(el) {
     if (!el) return Promise.resolve();
@@ -1062,14 +1238,10 @@ function postProcessPreviewContent(el) {
     function getAvailableActions($post, postId) {
         const actions = { quote: false, edit: false, delete: false, report: Boolean(window.ModernReport?.openReportDialog), share: true };
         if ($post.querySelector('a[href*="CODE=02"]')) actions.quote = true;
-        // Edit is available through EITHER the standard full-page
-        // editor (CODE=08) OR the in-place fast-edit button. Checking
-        // both keeps the modern edit button visible during forum
-        // maintenance windows where only one of the two paths
-        // survives. handleEdit() proxies through .fastedit_button
-        // first and falls back to CODE=08, so the click always
-        // resolves to a working editor.
-                if ($post.querySelector('a[href*="CODE=08"]')) {
+        // Fast edit is owned by EditorModule (v3.3+), which fetches and saves
+        // via CODE=08/CODE=09. Only the CODE=08 link is needed as proof that
+        // editing is permitted.
+        if ($post.querySelector('a[href*="CODE=08"]')) {
             actions.edit = true;
         }
         if ($post.querySelector('a[onclick*="delete_post"], a[href*="delete_post"], .deletepost, a[href*="CODE=09"]')) actions.delete = true;
@@ -1154,8 +1326,7 @@ function postProcessPreviewContent(el) {
         if (!html || typeof html !== 'string') {
             return { bodyMatch: null };
         }
-        var tempDiv = document.createElement('div');
-        tempDiv.innerHTML = html;
+        var tempDiv = parseInertHTML(html).content;
 
         var lastP = tempDiv.lastElementChild;
         if (!lastP || lastP.tagName !== 'P') {
@@ -1232,8 +1403,8 @@ function postProcessPreviewContent(el) {
 
         // Both matched — build the quote + notice structure.
         try {
-            var tempDiv = document.createElement('div');
-            tempDiv.innerHTML = html;
+            var tpl = parseInertHTML(html);
+            var tempDiv = tpl.content;
             var lastP = tempDiv.lastElementChild;
             if (!lastP || lastP.tagName !== 'P') {
                 return { html: html, isReadReceipt: false };
@@ -1282,11 +1453,11 @@ function postProcessPreviewContent(el) {
                 '<i class="fa-regular fa-circle-check" aria-hidden="true"></i>' +
                 '<span><strong>' + escapeHtml(bodyMatch.readerName) + '</strong> has read this message</span>';
 
-            tempDiv.innerHTML = '';
+            while (tempDiv.firstChild) tempDiv.removeChild(tempDiv.firstChild);
             if (hasContent) tempDiv.appendChild(quote);
             tempDiv.appendChild(notice);
 
-            return { html: tempDiv.innerHTML, isReadReceipt: true };
+            return { html: tpl.innerHTML, isReadReceipt: true };
         } catch (e) {
             console.warn('[PostsModule] Receipt transform failed:', e);
             return { html: html, isReadReceipt: false };
@@ -1296,29 +1467,24 @@ function postProcessPreviewContent(el) {
     function getMessageContent($post) {
         const contentTable = $post.querySelector('td.right.Item table.color');
         if (!contentTable) return { html: '', isReadReceipt: false };
-        const clone = contentTable.cloneNode(true);
-        const allBolds = clone.querySelectorAll('b');
-        for (const bold of allBolds) {
-            if (bold.textContent.includes('Original message sent on')) {
-                bold.remove();
-                const nextBr = bold.nextElementSibling;
-                if (nextBr && nextBr.tagName === 'BR') nextBr.remove();
-                break;
+        const html = transformContentPipeline(contentTable, {
+            stripEdit: false,
+            stripSignature: false,
+            stripBottomBorder: false,
+            stripTrailingNoise: false,
+            beforeStrip: (root) => {
+                const allBolds = root.querySelectorAll('b');
+                for (const bold of allBolds) {
+                    if (bold.textContent.includes('Original message sent on')) {
+                        // Read nextElementSibling BEFORE detaching bold.
+                        const nextBr = bold.nextElementSibling;
+                        bold.remove();
+                        if (nextBr && nextBr.tagName === 'BR') nextBr.remove();
+                        break;
+                    }
+                }
             }
-        }
-        let html = clone.innerHTML || '';
-        html = html.trim();
-        html = transformEmbeddedLinks(html);
-        html = transformLegacyVideos(html);
-        html = transformLegacyQuotesAndSpoilers(html);
-        html = transformLegacyAttachments(html);
-        html = transformLegacyCodeBlocks(html);
-        html = transformLegacyIframes(html);
-        html = transformLiteEmbeds(html);
-        html = transformLegacySocialEmbeds(html);
-        html = transformUserTags(html);
-        html = transformNSFWTags(html);
-        html = paragraphizeHtml(html);
+        });
         return extractReceipt(html, $post);
     }
     function getMessagePostDate($post) {
@@ -1350,43 +1516,13 @@ function postProcessPreviewContent(el) {
         const absoluteDate = postDate ? postDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'Unknown';
         const editInfo = getEditInfo(articleLi);
         const contentDiv = articleLi.querySelector('.center .color');
-        let contentHtml = '';
-        if (contentDiv) {
-            const clone = contentDiv.cloneNode(true);
-            const reactionWidget = clone.querySelector('.st-emoji-widget');
-            if (reactionWidget) {
-                let prev = reactionWidget.previousSibling;
-                while (prev && prev.nodeType === Node.ELEMENT_NODE && prev.tagName === 'BR') {
-                    const toRemove = prev;
-                    prev = prev.previousSibling;
-                    toRemove.remove();
-                }
-                reactionWidget.remove();
-            }
-            const editSpan = clone.querySelector('.edit');
-            if (editSpan) {
-                let prev = editSpan.previousSibling;
-                while (prev && prev.nodeType === Node.ELEMENT_NODE && prev.tagName === 'BR') {
-                    const toRemove = prev;
-                    prev = prev.previousSibling;
-                    toRemove.remove();
-                }
-                editSpan.remove();
-            }
-            while (clone.lastChild && clone.lastChild.nodeType === Node.ELEMENT_NODE && clone.lastChild.tagName === 'BR') clone.removeChild(clone.lastChild);
-            contentHtml = clone.innerHTML.trim();
-            contentHtml = transformEmbeddedLinks(contentHtml);
-            contentHtml = transformLegacyVideos(contentHtml);
-            contentHtml = transformLegacyQuotesAndSpoilers(contentHtml);
-            contentHtml = transformLegacyAttachments(contentHtml);
-            contentHtml = transformLegacyCodeBlocks(contentHtml);
-            contentHtml = transformLegacyIframes(contentHtml);
-            contentHtml = transformLiteEmbeds(contentHtml);
-            contentHtml = transformLegacySocialEmbeds(contentHtml);
-            contentHtml = transformUserTags(contentHtml);
-            contentHtml = transformNSFWTags(contentHtml);
-            contentHtml = paragraphizeHtml(contentHtml);
-        }
+        const contentHtml = contentDiv
+            ? transformContentPipeline(contentDiv, {
+                stripReactionWidget: true,
+                stripSignature: false,
+                stripBottomBorder: false
+            })
+            : '';
         const pointsPos = articleLi.querySelector('.points_pos');
         const likes = pointsPos ? parseInt(pointsPos.textContent.replace(/[^0-9]/g, '')) || 0 : 0;
         const reactionData = getReactionData(articleLi);
@@ -1394,9 +1530,12 @@ function postProcessPreviewContent(el) {
         const commentsCount = commentsEm ? parseInt(commentsEm.textContent) || 0 : 0;
         const viewsEm = articleLi.querySelector('.views em');
         const viewsCount = viewsEm ? parseInt(viewsEm.textContent) || 0 : 0;
+        const userTitleData = getUserTitleAndIcon(articleLi);
         const availableActions = getAvailableActions(articleLi, postId);
         return {
             postId, mid, username, title, permalink, postDate, absoluteDate,
+            userTitle: userTitleData.title,
+            rankIconClass: userTitleData.iconClass,
             contentHtml, editInfo, likes,
             hasReactions: reactionData.hasReactions,
             reactionCount: reactionData.reactionCount,
@@ -1409,34 +1548,44 @@ function postProcessPreviewContent(el) {
     // ============================================================================
     // GENERATE MODERN BLOG CARD
     // ============================================================================
+    function buildAvatarHtml(avatarData, profileUrl, username, statusClass, statusText) {
+        const safeProfile = escapeHtml(profileUrl);
+        const safeUser = escapeHtml(username);
+        const dot = '<span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span>';
+        if (avatarData.type === 'img') {
+            return '<div class="post-avatar-wrapper"><a href="' + safeProfile + '" class="avatar-link" aria-label="Profile of ' + safeUser + '"><img class="avatar-circle" src="' + escapeHtml(avatarData.url) + '" alt="Avatar of ' + safeUser + '" width="' + CONFIG.AVATAR_SIZE + '" height="' + CONFIG.AVATAR_SIZE + '" loading="lazy"></a>' + dot + '</div>';
+        }
+        return '<div class="post-avatar-wrapper"><a href="' + safeProfile + '" class="avatar-link" aria-label="Profile of ' + safeUser + '"><div class="initial-avatar" style="background-color: #' + escapeHtml(avatarData.bgColor) + ';" data-initial="' + escapeHtml(avatarData.initial) + '">' + escapeHtml(avatarData.initial) + '</div></a>' + dot + '</div>';
+    }
+
+    function buildEditHtml(editInfo) {
+        if (!editInfo?.relative) return '';
+        const editDate = editInfo.rawDate;
+        const isoEdit = editDate ? editDate.toISOString() : '';
+        const titleEdit = editDate ? editDate.toLocaleString() : '';
+        return '<div class="post-edit-info"><i class="fa-regular fa-pen-to-square" aria-hidden="true"></i> Edited <time datetime="' + escapeHtml(isoEdit) + '" title="' + escapeHtml(titleEdit) + '">' + escapeHtml(editInfo.relative) + '</time></div>';
+    }
+
+    function buildLikeButtonHtml(postId, likes) {
+        const safePid = escapeHtml(postId);
+        let html = '<button class="reaction-btn like-btn" aria-label="Like this post" data-pid="' + safePid + '"><i class="fa-regular fa-thumbs-up like-icon" aria-hidden="true"></i>';
+        if (likes > 0) html += '<span class="like-count like-count-display">' + escapeHtml(likes) + '</span>';
+        return html + '</button>';
+    }
+
     function generateBlogPost(data, apiUser) {
         const user = apiUser || {};
         const username = data.username;
         const userId = data.mid;
+        const safePid = escapeHtml(data.postId);
         const isOnline = (user.status === 'online');
         const statusClass = isOnline ? 'online' : 'offline';
         const statusText = isOnline ? 'Online' : 'Offline';
-        const profileUrl = userId ? '/?act=Profile&MID=' + userId : '#';
+        const profileUrl = userId ? '/?act=Profile&MID=' + encodeURIComponent(userId) : '#';
         const avatarData = getUserAvatarData(user, username, userId);
-        let avatarHtml = '';
-        if (avatarData.type === 'img') {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><img class="avatar-circle" src="' + escapeHtml(avatarData.url) + '" alt="Avatar of ' + escapeHtml(username) + '" width="' + CONFIG.AVATAR_SIZE + '" height="' + CONFIG.AVATAR_SIZE + '" loading="lazy"></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
-        } else {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><div class="initial-avatar" style="background-color: #' + avatarData.bgColor + ';" data-initial="' + escapeHtml(avatarData.initial) + '">' + escapeHtml(avatarData.initial) + '</div></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
-        }
+        const avatarHtml = buildAvatarHtml(avatarData, profileUrl, username, statusClass, statusText);
 
-        let groupName = user?.group?.name || 'Member';
-                let roleClass = 'role-badge';
-        const isFounder = user?.group && ((user.group.class?.includes('founder')) || (user.group.bodyclass?.includes('founder')));
-        const groupKey = groupName.toLowerCase();
-        if (isFounder) { roleClass += ' founder'; groupName = 'Founder'; }
-        else if (groupKey === 'administrator') roleClass += ' admin';
-        else if (groupKey === 'global moderator') roleClass += ' global-moderator';
-        else if (groupKey === 'moderator') roleClass += ' moderator';
-        else if (groupKey === 'developer') roleClass += ' developer';
-        else if (groupKey === 'game dev') roleClass += ' game-dev';
-        else if (groupKey === 'fan') roleClass += ' fan';
-        else roleClass += ' member';
+        const { roleClass, groupName } = resolveGroupBadge(user, null);
         const groupCssClass = 'group-' + sanitizeGroupName(groupName);
 
         const postCount = (user.messages !== undefined) ? user.messages : 0;
@@ -1447,35 +1596,27 @@ function postProcessPreviewContent(el) {
             joinDateFormatted = joinDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
         }
 
-        let editHtml = '';
-        if (data.editInfo?.relative) {
-            const editDate = data.editInfo.rawDate;
-            const isoEdit = editDate ? editDate.toISOString() : '';
-            const titleEdit = editDate ? editDate.toLocaleString() : '';
-            editHtml = '<div class="post-edit-info"><i class="fa-regular fa-pen-to-square" aria-hidden="true"></i> Edited <time datetime="' + isoEdit + '" title="' + escapeHtml(titleEdit) + '">' + escapeHtml(data.editInfo.relative) + '</time></div>';
-        }
-
-        let likeButton = '<button class="reaction-btn like-btn" aria-label="Like this post" data-pid="' + data.postId + '"><i class="fa-regular fa-thumbs-up like-icon" aria-hidden="true"></i>';
-        if (data.likes > 0) likeButton += '<span class="like-count like-count-display">' + data.likes + '</span>';
-        likeButton += '</button>';
+        const editHtml = buildEditHtml(data.editInfo);
+        const likeButton = buildLikeButtonHtml(data.postId, data.likes);
         const reactionsHtml = generateReactionButtons({ postId: data.postId, hasReactions: data.hasReactions, reactionCount: data.reactionCount, reactions: data.reactions });
 
         let actionsHtml = '';
-        if (data.availableActions.quote) actionsHtml += '<button class="action-icon" title="Quote" aria-label="Quote this post" data-action="quote" data-pid="' + data.postId + '"><i class="fa-regular fa-quote-left"></i></button>';
-        if (data.availableActions.edit) actionsHtml += '<button class="action-icon" title="Edit" aria-label="Edit this post" data-action="edit" data-pid="' + data.postId + '"><i class="fa-regular fa-pen-to-square"></i></button>';
-        if (data.availableActions.share) actionsHtml += '<button class="action-icon" title="Share" aria-label="Share this post" data-action="share" data-pid="' + data.postId + '"><i class="fa-regular fa-share-nodes"></i></button>';
-        if (data.availableActions.delete) actionsHtml += '<button class="action-icon delete-action" title="Delete" aria-label="Delete this post" data-action="delete" data-pid="' + data.postId + '"><i class="fa-regular fa-trash-can"></i></button>';
+        if (data.availableActions.quote) actionsHtml += '<button class="action-icon" title="Quote" aria-label="Quote this post" data-action="quote" data-pid="' + safePid + '"><i class="fa-regular fa-quote-left"></i></button>';
+        if (data.availableActions.edit) actionsHtml += '<button class="action-icon" title="Edit" aria-label="Edit this post" data-action="edit" data-pid="' + safePid + '"><i class="fa-regular fa-pen-to-square"></i></button>';
+        if (data.availableActions.share) actionsHtml += '<button class="action-icon" title="Share" aria-label="Share this post" data-action="share" data-pid="' + safePid + '"><i class="fa-regular fa-share-nodes"></i></button>';
+        if (data.availableActions.delete) actionsHtml += '<button class="action-icon delete-action" title="Delete" aria-label="Delete this post" data-action="delete" data-pid="' + safePid + '"><i class="fa-regular fa-trash-can"></i></button>';
 
-        return '<article class="post-card post-card--blog ' + groupCssClass + '" data-original-id="' + CONFIG.POST_ID_PREFIX + data.postId + '" data-post-id="' + data.postId + '">' +
-            '<div class="anchor"><a id="entry' + data.postId + '"></a></div>' +
-            '<header class="blog-card-header"><h1 class="blog-title"><a href="' + escapeHtml(data.permalink) + '">' + escapeHtml(data.title) + '</a></h1><div class="blog-meta"><span class="blog-date">' + data.absoluteDate + '</span>' + (actionsHtml ? '<div class="blog-actions top-actions">' + actionsHtml + '</div>' : '') + '</div></header>' +
+        const safePermalink = isSafeUrl(data.permalink) ? escapeHtml(data.permalink) : '#';
+        return '<article class="post-card post-card--blog ' + groupCssClass + '" data-original-id="' + CONFIG.POST_ID_PREFIX + safePid + '" data-post-id="' + safePid + '">' +
+            '<div class="anchor"><a id="entry' + safePid + '"></a></div>' +
+            '<header class="blog-card-header"><h1 class="blog-title"><a href="' + safePermalink + '">' + escapeHtml(data.title) + '</a></h1><div class="blog-meta"><span class="blog-date">' + escapeHtml(data.absoluteDate) + '</span>' + (actionsHtml ? '<div class="blog-actions top-actions">' + actionsHtml + '</div>' : '') + '</div></header>' +
             '<div class="post-card-body"><div class="avatar-modern">' + avatarHtml + '</div>' +
-            '<div class="post-user-info"><div class="user-name"><a href="' + profileUrl + '" class="user-profile-link">' + escapeHtml(username) + '</a></div>' +
+            '<div class="post-user-info"><div class="user-name"><a href="' + escapeHtml(profileUrl) + '" class="user-profile-link">' + escapeHtml(username) + '</a></div>' +
             '<div class="user-group"><span class="' + roleClass + '">' + escapeHtml(groupName) + '</span></div>' +
-            '<div class="user-stats"><div class="user-rank"><i class="fa-regular fa-medal"></i> ' + escapeHtml(data.userTitle || 'Member') + '</div>' +
+            '<div class="user-stats"><div class="user-rank"><i class="' + escapeHtml(data.rankIconClass || 'fa-regular fa-medal') + '"></i> ' + escapeHtml(data.userTitle || 'Member') + '</div>' +
             '<div class="user-posts"><i class="fa-regular fa-message"></i> ' + formatNumber(postCount) + ' posts</div>' +
             '<div class="user-reputation"><i class="fa-regular fa-thumbs-up"></i> ' + formatNumber(reputation) + ' rep</div>' +
-            '<div class="user-joined"><i class="fa-regular fa-user-plus"></i> ' + joinDateFormatted + '</div></div>' +
+            '<div class="user-joined"><i class="fa-regular fa-user-plus"></i> ' + escapeHtml(joinDateFormatted) + '</div></div>' +
             '</div></div>' +
             '<div class="post-content"><div class="post-message">' + data.contentHtml + editHtml + '</div></div>' +
             '<footer class="post-footer"><div class="post-reactions">' + likeButton + reactionsHtml + '</div></footer></article>';
@@ -1484,16 +1625,20 @@ function postProcessPreviewContent(el) {
     // ============================================================================
     // EMBEDDED LINK TRANSFORMATION
     // ============================================================================
-    function transformEmbeddedLinks(htmlContent) {
-        if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = htmlContent;
-        const embedContainers = tempDiv.querySelectorAll('.ffb_embedlink');
+    function transformEmbeddedLinksNode(root) {
+        if (!root) return;
+        const embedContainers = root.querySelectorAll('.ffb_embedlink');
         for (const container of embedContainers) {
             const modernEmbed = convertToModernEmbed(container);
-            if (modernEmbed) container.parentNode.replaceChild(modernEmbed, container);
+            if (modernEmbed && container.parentNode) container.parentNode.replaceChild(modernEmbed, container);
         }
-        return tempDiv.innerHTML;
+    }
+
+    function transformEmbeddedLinks(htmlContent) {
+        if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+        const tpl = parseInertHTML(htmlContent);
+        transformEmbeddedLinksNode(tpl.content);
+        return tpl.innerHTML;
     }
 
     function convertToModernEmbed(originalContainer) {
@@ -1516,7 +1661,8 @@ function postProcessPreviewContent(el) {
             }
             const titleLink = contentDiv.querySelector('a');
             const title = titleLink ? titleLink.textContent.trim() : '';
-            const mainUrl = titleLink ? titleLink.getAttribute('href') : '';
+            const rawMainUrl = titleLink ? (titleLink.getAttribute('href') || '') : '';
+            const mainUrl = isSafeUrl(rawMainUrl) ? rawMainUrl : '#';
             const clone = contentDiv.cloneNode(true);
             clone.querySelectorAll('a').forEach(a => a.remove());
             let rawDescription = clone.textContent.trim()
@@ -1532,18 +1678,72 @@ function postProcessPreviewContent(el) {
             } else {
                 domainText = extractDomain(mainUrl);
             }
-            if (!faviconUrl) {
+            if (!faviconUrl || !isSafeUrl(faviconUrl, { allowDataImage: true, allowMailTel: false })) {
                 const fallbackDomain = domainLink ? extractDomain(domainLink.getAttribute('href') || '') : extractDomain(mainUrl);
-                if (fallbackDomain) faviconUrl = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(fallbackDomain) + '&sz=32';
+                faviconUrl = fallbackDomain ? 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(fallbackDomain) + '&sz=32' : '';
             }
             const siteName = domainText.replace(/^www\./i, '').split('.')[0];
-            let modernHtml = '<div class="modern-embedded-link"><a href="' + escapeHtml(mainUrl) + '" class="embedded-link-container" target="_blank" rel="noopener noreferrer" title="' + escapeHtml(title) + '">';
-            if (imageUrl) modernHtml += '<div class="embedded-link-image"><img src="' + imageUrl + '" alt="' + escapeHtml(title) + '" loading="lazy" decoding="async" style="max-width:100%;object-fit:cover;display:block;"></div>';
-            modernHtml += '<div class="embedded-link-content"><h3 class="embedded-link-title">' + escapeHtml(title) + '</h3>';
-            if (rawDescription) modernHtml += '<p class="embedded-link-description">' + escapeHtml(rawDescription) + '</p>';
-            modernHtml += '<div class="embedded-link-meta"><span class="embedded-link-read-more" style="background-image:url(' + faviconUrl + ');background-repeat:no-repeat;background-position:left center;background-size:16px 16px;padding-left:22px;display:inline;">' + escapeHtml(siteName) + '</span></div>';
-            modernHtml += '</div></a></div>';
-            return createElementFromHTML(modernHtml);
+
+            // Build with DOM APIs so titles, URLs, and CSS url() can never inject HTML/CSS.
+            const outer = document.createElement('div');
+            outer.className = 'modern-embedded-link';
+
+            const link = document.createElement('a');
+            link.href = mainUrl;
+            link.className = 'embedded-link-container';
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.title = title;
+
+            if (imageUrl && isSafeUrl(imageUrl, { allowDataImage: false, allowMailTel: false })) {
+                const imgWrap = document.createElement('div');
+                imgWrap.className = 'embedded-link-image';
+                const img = document.createElement('img');
+                img.src = imageUrl;
+                img.alt = title;
+                img.loading = 'lazy';
+                img.decoding = 'async';
+                img.style.maxWidth = '100%';
+                img.style.objectFit = 'cover';
+                img.style.display = 'block';
+                imgWrap.appendChild(img);
+                link.appendChild(imgWrap);
+            }
+
+            const body = document.createElement('div');
+            body.className = 'embedded-link-content';
+
+            const h3 = document.createElement('h3');
+            h3.className = 'embedded-link-title';
+            h3.textContent = title;
+            body.appendChild(h3);
+
+            if (rawDescription) {
+                const desc = document.createElement('p');
+                desc.className = 'embedded-link-description';
+                desc.textContent = rawDescription;
+                body.appendChild(desc);
+            }
+
+            const meta = document.createElement('div');
+            meta.className = 'embedded-link-meta';
+            const readMore = document.createElement('span');
+            readMore.className = 'embedded-link-read-more';
+            if (faviconUrl) {
+                readMore.style.backgroundImage = 'url("' + escapeCssUrl(faviconUrl) + '")';
+            }
+            readMore.style.backgroundRepeat = 'no-repeat';
+            readMore.style.backgroundPosition = 'left center';
+            readMore.style.backgroundSize = '16px 16px';
+            readMore.style.paddingLeft = '22px';
+            readMore.style.display = 'inline';
+            readMore.textContent = siteName;
+            meta.appendChild(readMore);
+            body.appendChild(meta);
+
+            link.appendChild(body);
+            outer.appendChild(link);
+            return outer;
         } catch (e) { return null; }
     }
 
@@ -1621,13 +1821,9 @@ function extractDomain(url) {
     // ============================================================================
     // USER TAG TRANSFORMATION (replaces legacy <mark data-uid>)
     // ============================================================================
-    function transformUserTags(htmlContent) {
-        if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-        if (htmlContent.indexOf('<mark') === -1) return htmlContent;
-
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = htmlContent;
-        const marks = tempDiv.querySelectorAll('mark[data-uid]');
+    function transformUserTagsNode(root) {
+        if (!root) return;
+        const marks = root.querySelectorAll('mark[data-uid]');
         marks.forEach(mark => {
             const uid = (mark.getAttribute('data-uid') || '').trim();
             if (!uid || !/^\d+$/.test(uid)) return;
@@ -1642,21 +1838,20 @@ function extractDomain(url) {
             a.textContent = '@' + username;
             mark.parentNode.replaceChild(a, mark);
         });
-        return tempDiv.innerHTML;
     }
 
-function transformNSFWTags(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    if (htmlContent.indexOf('ff-nsfw') === -1) return htmlContent;
+    function transformUserTags(htmlContent) {
+        if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+        if (htmlContent.indexOf('<mark') === -1) return htmlContent;
+        const tpl = parseInertHTML(htmlContent);
+        transformUserTagsNode(tpl.content);
+        return tpl.innerHTML;
+    }
 
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-    const tags = tempDiv.querySelectorAll('span.ff-nsfw');
+function transformNSFWTagsNode(root) {
+    if (!root) return;
+    const tags = root.querySelectorAll('span.ff-nsfw');
     tags.forEach(tag => {
-        // Pull any non-emoji images out of the text span. They're marked
-        // with data-nsfw="true" and moved out as siblings; the image
-        // wrapper pass further down the pipeline turns them into
-        // .nsfw-image wrappers.
         const images = Array.from(tag.querySelectorAll('img'));
         const extracted = [];
         images.forEach(img => {
@@ -1680,11 +1875,18 @@ function transformNSFWTags(htmlContent) {
         replacement.setAttribute('tabindex', '0');
         replacement.setAttribute('aria-pressed', 'false');
         replacement.setAttribute('aria-label', 'Hidden content, click to reveal');
-        replacement.innerHTML = tag.innerHTML;
+        while (tag.firstChild) replacement.appendChild(tag.firstChild);
         decodeTextNodesInPlace(replacement);
         tag.parentNode.replaceChild(replacement, tag);
     });
-    return tempDiv.innerHTML;
+}
+
+function transformNSFWTags(htmlContent) {
+    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+    if (htmlContent.indexOf('ff-nsfw') === -1) return htmlContent;
+    const tpl = parseInertHTML(htmlContent);
+    transformNSFWTagsNode(tpl.content);
+    return tpl.innerHTML;
 }
 
     // ============================================================================
@@ -1707,38 +1909,22 @@ function transformNSFWTags(htmlContent) {
 // Runs right after transformEmbeddedLinks in every chain, as a string-to-string
 // step, so the markup is normalised before any later step parses it.
 // ---------------------------------------------------------------------------
-function transformLegacyVideos(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+function transformLegacyVideosNode(root) {
+    if (!root) return;
     const VIDEO_URL_RE = /^https?:\/\/[^\s"'<>]+\.(?:mp4|m4v|webm|mov|ogv)(?:[?#][^\s"'<>]*)?$/i;
     const BLOCKISH = /^(?:BR|DIV|P|BLOCKQUOTE|UL|OL|LI|PRE|TABLE|HR|H[1-6])$/;
-    let out = htmlContent;
 
-    // 1. normalise existing players
-    if (/<video\b/i.test(out)) {
-        out = out.replace(/<video\b([^>]*)>/gi, function (m, attrs) {
-            attrs = attrs.replace(/\s*\/\s*$/, '');
-            attrs = attrs
-                .replace(/\s(?:preload|width|height)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-                .replace(/\s(?:preload|width|height)(?=\s|$)/gi, '');
-            let hasClass = false;
-            attrs = attrs.replace(/(\sclass\s*=\s*)(?:"([^"]*)"|'([^']*)')/i, function (mm, pre, dq, sq) {
-                hasClass = true;
-                const cls = (dq != null ? dq : sq) || '';
-                return pre + '"' + (/(^|\s)forum-video(\s|$)/.test(cls) ? cls : (cls ? cls + ' ' : '') + 'forum-video') + '"';
-            });
-            if (!hasClass) attrs += ' class="forum-video"';
-            if (!/\scontrols(?=[\s=]|$)/i.test(attrs) && !/\sautoplay(?=[\s=]|$)/i.test(attrs)) attrs += ' controls';
-            if (!/\splaysinline(?=[\s=]|$)/i.test(attrs)) attrs += ' playsinline';
-            return '<video' + attrs + ' preload="none">';
-        });
-    }
+    // 1. normalise existing players directly on DOM nodes
+    root.querySelectorAll('video').forEach(function (v) {
+        v.removeAttribute('width');
+        v.removeAttribute('height');
+        v.classList.add('forum-video');
+        if (!v.hasAttribute('controls') && !v.hasAttribute('autoplay')) v.setAttribute('controls', '');
+        if (!v.hasAttribute('playsinline')) v.setAttribute('playsinline', '');
+        v.setAttribute('preload', 'none');
+    });
 
     // 2. bare links to video files, alone on their line
-    if (!/<a\b[^>]*href\s*=\s*["']https?:[^"']*\.(?:mp4|m4v|webm|mov|ogv)/i.test(out)) return out;
-
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = out;
-
     function standsAlone(a, dir) {
         let n = a[dir];
         while (n) {
@@ -1750,17 +1936,16 @@ function transformLegacyVideos(htmlContent) {
             n = n[dir];
         }
         const p = a.parentNode;
-        return !p || p === tempDiv || (p.nodeType === 1 && /^(?:DIV|P|LI|BLOCKQUOTE)$/.test(p.tagName));
+        return !p || p === root || (p.nodeType === 1 && /^(?:DIV|P|LI|BLOCKQUOTE)$/.test(p.tagName));
     }
 
-    let changed = false;
-    tempDiv.querySelectorAll('a[href]').forEach(function (a) {
+    root.querySelectorAll('a[href]').forEach(function (a) {
         const href = a.getAttribute('href') || '';
         if (!VIDEO_URL_RE.test(href)) return;
         if (a.closest('video, blockquote, [class*="quote"], .lite-embed-wrapper, .modern-embedded-link')) return;
         if (a.querySelector('img')) return;
         const label = a.textContent.trim();
-        if (label && !/^https?:\/\//i.test(label)) return; // custom label: keep as a link
+        if (label && !/^https?:\/\//i.test(label)) return;
         if (!standsAlone(a, 'previousSibling') || !standsAlone(a, 'nextSibling')) return;
 
         const v = document.createElement('video');
@@ -1770,17 +1955,21 @@ function transformLegacyVideos(htmlContent) {
         v.setAttribute('playsinline', '');
         v.setAttribute('src', href);
         a.replaceWith(v);
-        changed = true;
     });
-    return changed ? tempDiv.innerHTML : out;
 }
 
-function transformLiteEmbeds(htmlContent) {
+function transformLegacyVideos(htmlContent) {
     if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    if (htmlContent.indexOf('ff-lite-') === -1) return htmlContent;
+    if (!/<video\b/i.test(htmlContent) && !/<a\b[^>]*href\s*=\s*["']https?:[^"']*\.(?:mp4|m4v|webm|mov|ogv)/i.test(htmlContent)) {
+        return htmlContent;
+    }
+    const tpl = parseInertHTML(htmlContent);
+    transformLegacyVideosNode(tpl.content);
+    return tpl.innerHTML;
+}
 
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
+function transformLiteEmbedsNode(root) {
+    if (!root) return;
 
     function buildWrapper(kind, marker) {
         const videoid = marker.getAttribute('data-videoid') || '';
@@ -1826,35 +2015,33 @@ function transformLiteEmbeds(htmlContent) {
         marker.parentNode.replaceChild(wrapper, marker);
     }
 
-    tempDiv.querySelectorAll('span.ff-lite-youtube').forEach(span => buildWrapper('youtube', span));
-    tempDiv.querySelectorAll('span.ff-lite-vimeo').forEach(span => buildWrapper('vimeo', span));
+    root.querySelectorAll('span.ff-lite-youtube').forEach(span => buildWrapper('youtube', span));
+    root.querySelectorAll('span.ff-lite-vimeo').forEach(span => buildWrapper('vimeo', span));
+}
 
-    return tempDiv.innerHTML;
+function transformLiteEmbeds(htmlContent) {
+    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+    if (htmlContent.indexOf('ff-lite-') === -1) return htmlContent;
+    const tpl = parseInertHTML(htmlContent);
+    transformLiteEmbedsNode(tpl.content);
+    return tpl.innerHTML;
 }
 
     // ============================================================================
     // LEGACY QUOTE & SPOILER CONVERSION (FIXED AUTHOR EXTRACTION)
     // ============================================================================
-function transformLegacyQuotesAndSpoilers(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
+function getDomDepth(el) {
+    let depth = 0;
+    let cur = el.parentNode;
+    while (cur) { depth++; cur = cur.parentNode; }
+    return depth;
+}
 
-    const quoteWrappers = tempDiv.querySelectorAll('div[align="center"]:has(> .quote_top)');
-    quoteWrappers.forEach(wrapper => {
-        const quoteTop = wrapper.querySelector('.quote_top');
-        const quoteBody = wrapper.querySelector('.quote');
-        if (!quoteTop || !quoteBody) return;
-        const modernQuote = convertLegacyQuote(quoteTop, quoteBody);
-        if (modernQuote) wrapper.parentNode.replaceChild(modernQuote, wrapper);
-    });
+function transformLegacyQuotesAndSpoilersNode(root) {
+    if (!root) return;
 
-    // Extract spoiler title markers before converting spoilers. The
-    // marker span sits immediately before the legacy .spoiler div, with
-    // optional <br>s between them; its text becomes the modern spoiler's
-    // data-title attribute.
-    const titleMarkers = tempDiv.querySelectorAll('.ff-spoiler-title');
-    titleMarkers.forEach(marker => {
+    // Extract spoiler title markers before converting spoilers.
+    root.querySelectorAll('.ff-spoiler-title').forEach(marker => {
         let next = marker.nextElementSibling;
         while (next && next.tagName === 'BR') next = next.nextElementSibling;
         if (next && next.classList && next.classList.contains('spoiler')) {
@@ -1864,28 +2051,51 @@ function transformLegacyQuotesAndSpoilers(htmlContent) {
         marker.remove();
     });
 
-    const spoilerDivs = tempDiv.querySelectorAll('div.spoiler[align="center"]');
-    spoilerDivs.forEach(spoiler => {
-        const codeTop = spoiler.querySelector('.code_top');
-        const codeBody = spoiler.querySelector('.code');
-        if (!codeTop || !codeBody) return;
-        const title = spoiler.getAttribute('data-title') || 'Spoiler';
-        const modernSpoiler = convertLegacySpoiler(codeTop, codeBody, title);
-        if (modernSpoiler) spoiler.parentNode.replaceChild(modernSpoiler, spoiler);
+    // Process quotes and spoilers together, deepest-first (bottom-up), so
+    // nested quotes, spoilers, and quote-in-spoiler combinations are converted
+    // cleanly before their outer container wraps them.
+    const items = [];
+    root.querySelectorAll('div[align="center"]:has(> .quote_top)').forEach(el => {
+        items.push({ kind: 'quote', el, depth: getDomDepth(el) });
     });
+    root.querySelectorAll('div.spoiler[align="center"]').forEach(el => {
+        items.push({ kind: 'spoiler', el, depth: getDomDepth(el) });
+    });
+    items.sort((a, b) => b.depth - a.depth);
 
-    return tempDiv.innerHTML;
+    for (const item of items) {
+        const wrapper = item.el;
+        if (!wrapper.parentNode) continue;
+        if (item.kind === 'quote') {
+            const quoteTop = wrapper.querySelector(':scope > .quote_top') || wrapper.querySelector('.quote_top');
+            const quoteBody = wrapper.querySelector(':scope > .quote') || wrapper.querySelector('.quote');
+            if (!quoteTop || !quoteBody) continue;
+            const modernQuote = convertLegacyQuote(quoteTop, quoteBody);
+            if (modernQuote) wrapper.parentNode.replaceChild(modernQuote, wrapper);
+        } else {
+            const codeTop = wrapper.querySelector(':scope > .code_top') || wrapper.querySelector('.code_top');
+            const codeBody = wrapper.querySelector(':scope > .code') || wrapper.querySelector('.code');
+            if (!codeTop || !codeBody) continue;
+            const title = wrapper.getAttribute('data-title') || 'Spoiler';
+            const modernSpoiler = convertLegacySpoiler(codeTop, codeBody, title);
+            if (modernSpoiler) wrapper.parentNode.replaceChild(modernSpoiler, wrapper);
+        }
+    }
+}
+
+function transformLegacyQuotesAndSpoilers(htmlContent) {
+    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+    const tpl = parseInertHTML(htmlContent);
+    transformLegacyQuotesAndSpoilersNode(tpl.content);
+    return tpl.innerHTML;
 }
 
     function convertLegacyQuote(quoteTopElem, quoteBodyElem) {
     try {
         const fullText = quoteTopElem.textContent || '';
-
-        // Strip the leading marker so we can tell "QUOTE" (no author)
-        // apart from "QUOTE (Author @ Date)".
         const strippedText = fullText.replace(/^QUOTE\s*/i, '').trim();
 
-        let author = null;                 // null = no author
+        let author = null;
         if (strippedText) {
             const match = fullText.match(/\(([^@]+?)@/);
             if (match && match[1]) {
@@ -1895,8 +2105,6 @@ function transformLegacyQuotesAndSpoilers(htmlContent) {
                 if (fallbackMatch && fallbackMatch[1]) {
                     author = fallbackMatch[1].trim();
                 } else {
-                    // Anchored on "QUOTE\s+" so it cannot backtrack
-                    // into the marker itself.
                     const simpleMatch = fullText.match(/^QUOTE\s+(.+?)(?:\s+@|\s+said:|$)/i);
                     if (simpleMatch && simpleMatch[1]) {
                         author = simpleMatch[1].trim();
@@ -1910,58 +2118,124 @@ function transformLegacyQuotesAndSpoilers(htmlContent) {
         }
 
         const jumpLink   = quoteTopElem.querySelector('a');
-        const targetUrl  = jumpLink ? jumpLink.getAttribute('href') : '';
+        const rawTargetUrl = jumpLink ? (jumpLink.getAttribute('href') || '') : '';
+        const targetUrl  = isSafeUrl(rawTargetUrl) ? rawTargetUrl : '';
         let   anchorId   = '';
         if (targetUrl) {
             const m = targetUrl.match(/#entry(\d+)/);
             if (m) anchorId = m[1];
         }
 
-        const contentClone = quoteBodyElem.cloneNode(true);
-        contentClone.querySelectorAll('div[align="center"], .quote_top, .quote').forEach(el => el.remove());
-        const innerHtml = contentClone.innerHTML;
+        const quote = document.createElement('div');
+        quote.className = 'modern-quote long-quote';
 
-        const quoteInfoHtml = author
-            ? `<span class="quote-author">${escapeHtml(author)} <span class="quote-said">said:</span></span>`
-            : `<span class="quote-author">Quote</span>`;
-
-        let quoteHtml = `<div class="modern-quote long-quote">
-            <div class="quote-header">
-                <div class="quote-meta">
-                    <div class="quote-icon"><i class="fa-regular fa-quote-left"></i></div>
-                    <div class="quote-info">${quoteInfoHtml}</div>
-                </div>`;
-        if (targetUrl && anchorId) {
-            quoteHtml += `<button class="quote-jump-btn" data-anchor-id="${anchorId}" data-is-cross-page="false" data-target-url="${escapeHtml(targetUrl)}" title="Jump to quoted post" aria-label="Jump to quoted post" type="button"><i class="fa-regular fa-angle-up"></i></button>`;
+        const header = document.createElement('div');
+        header.className = 'quote-header';
+        const meta = document.createElement('div');
+        meta.className = 'quote-meta';
+        const iconWrap = document.createElement('div');
+        iconWrap.className = 'quote-icon';
+        iconWrap.innerHTML = '<i class="fa-regular fa-quote-left"></i>';
+        const info = document.createElement('div');
+        info.className = 'quote-info';
+        const authorSpan = document.createElement('span');
+        authorSpan.className = 'quote-author';
+        if (author) {
+            authorSpan.textContent = author + ' ';
+            const saidSpan = document.createElement('span');
+            saidSpan.className = 'quote-said';
+            saidSpan.textContent = 'said:';
+            authorSpan.appendChild(saidSpan);
+        } else {
+            authorSpan.textContent = 'Quote';
         }
-        quoteHtml += `</div><div class="quote-content">${innerHtml}</div>`;
-        quoteHtml += `<button class="quote-expand-btn" type="button" aria-expanded="false" aria-label="Show full quote">
-            <i class="fa-regular fa-angle-down"></i> <span class="expand-text">Show more</span>
-        </button></div>`;
-        return createElementFromHTML(quoteHtml);
+        info.appendChild(authorSpan);
+        meta.appendChild(iconWrap);
+        meta.appendChild(info);
+        header.appendChild(meta);
+
+        if (targetUrl && anchorId) {
+            const jumpBtn = document.createElement('button');
+            jumpBtn.className = 'quote-jump-btn';
+            jumpBtn.type = 'button';
+            jumpBtn.setAttribute('data-anchor-id', anchorId);
+            jumpBtn.setAttribute('data-is-cross-page', 'false');
+            jumpBtn.setAttribute('data-target-url', targetUrl);
+            jumpBtn.title = 'Jump to quoted post';
+            jumpBtn.setAttribute('aria-label', 'Jump to quoted post');
+            jumpBtn.innerHTML = '<i class="fa-regular fa-angle-up"></i>';
+            header.appendChild(jumpBtn);
+        }
+
+        const content = document.createElement('div');
+        content.className = 'quote-content';
+        // Preserve already-converted nested quotes/spoilers and centered content.
+        while (quoteBodyElem.firstChild) content.appendChild(quoteBodyElem.firstChild);
+
+        const expandBtn = document.createElement('button');
+        expandBtn.className = 'quote-expand-btn';
+        expandBtn.type = 'button';
+        expandBtn.setAttribute('aria-expanded', 'false');
+        expandBtn.setAttribute('aria-label', 'Show full quote');
+        expandBtn.innerHTML = '<i class="fa-regular fa-angle-down"></i> <span class="expand-text">Show more</span>';
+
+        quote.appendChild(header);
+        quote.appendChild(content);
+        quote.appendChild(expandBtn);
+        return quote;
     } catch (e) { return null; }
 }
 
 function convertLegacySpoiler(codeTopElem, codeBodyElem, title) {
     try {
         const spoilerTitle = decodeHtmlEntities(title) || 'Spoiler';
-        const contentClone = codeBodyElem.cloneNode(true);
-        contentClone.querySelectorAll('.code_top, .code').forEach(el => el.remove());
-        const innerHtml = contentClone.innerHTML;
         const spoilerId = 'spoiler-' + Date.now() + '-' + Math.floor(Math.random() * 10000);
-        const spoilerHtml = `<div class="modern-spoiler">
-            <div class="spoiler-header" role="button" tabindex="0" aria-expanded="false">
-                <div class="spoiler-icon"><i class="fa-regular fa-square-caret-down"></i></div>
-                <div class="spoiler-info"><span class="spoiler-title">${escapeHtml(spoilerTitle)}</span></div>
-                <button class="spoiler-toggle" type="button" aria-expanded="false" aria-controls="${spoilerId}">
-                    <i class="fa-regular fa-angle-down"></i>
-                </button>
-            </div>
-            <div id="${spoilerId}" class="spoiler-content" aria-hidden="true">
-                <div class="spoiler-content-inner">${innerHtml}</div>
-            </div>
-        </div>`;
-        return createElementFromHTML(spoilerHtml);
+
+        const spoiler = document.createElement('div');
+        spoiler.className = 'modern-spoiler';
+
+        const header = document.createElement('div');
+        header.className = 'spoiler-header';
+        header.setAttribute('role', 'button');
+        header.setAttribute('tabindex', '0');
+        header.setAttribute('aria-expanded', 'false');
+
+        const iconWrap = document.createElement('div');
+        iconWrap.className = 'spoiler-icon';
+        iconWrap.innerHTML = '<i class="fa-regular fa-square-caret-down"></i>';
+
+        const info = document.createElement('div');
+        info.className = 'spoiler-info';
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'spoiler-title';
+        titleSpan.textContent = spoilerTitle;
+        info.appendChild(titleSpan);
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.className = 'spoiler-toggle';
+        toggleBtn.type = 'button';
+        toggleBtn.setAttribute('aria-expanded', 'false');
+        toggleBtn.setAttribute('aria-controls', spoilerId);
+        toggleBtn.innerHTML = '<i class="fa-regular fa-angle-down"></i>';
+
+        header.appendChild(iconWrap);
+        header.appendChild(info);
+        header.appendChild(toggleBtn);
+
+        const content = document.createElement('div');
+        content.id = spoilerId;
+        content.className = 'spoiler-content';
+        content.setAttribute('aria-hidden', 'true');
+
+        const inner = document.createElement('div');
+        inner.className = 'spoiler-content-inner';
+        // Preserve already-converted nested spoilers and nested code blocks.
+        while (codeBodyElem.firstChild) inner.appendChild(codeBodyElem.firstChild);
+        content.appendChild(inner);
+
+        spoiler.appendChild(header);
+        spoiler.appendChild(content);
+        return spoiler;
     } catch (e) { return null; }
 }
 
@@ -2342,18 +2616,49 @@ function setupGlobalImageErrorHandler() {
         if (options.maxWidth) el.setAttribute('data-tippy-maxwidth', String(options.maxWidth));
         if (options.hideOnClick === false) el.setAttribute('data-tippy-hideonclick', 'false');
 
+        const tipOpts = {
+            placement: el.getAttribute('data-tippy-placement') || 'top',
+            interactive: el.getAttribute('data-tippy-interactive') === 'true',
+            maxWidth: el.getAttribute('data-tippy-maxwidth') ? parseInt(el.getAttribute('data-tippy-maxwidth'), 10) : 320,
+            hideOnClick: el.getAttribute('data-tippy-hideonclick') !== 'false'
+        };
+        if (options.delay !== undefined) {
+            tipOpts.delay = options.delay;
+        }
+
         if (isTippyAvailable()) {
-            initTippyOn(el, {
-                placement: el.getAttribute('data-tippy-placement') || 'top',
-                interactive: el.getAttribute('data-tippy-interactive') === 'true',
-                maxWidth: el.getAttribute('data-tippy-maxwidth') ? parseInt(el.getAttribute('data-tippy-maxwidth'), 10) : 320,
-                hideOnClick: el.getAttribute('data-tippy-hideonclick') !== 'false'
-            });
+            initTippyOn(el, tipOpts);
         } else {
             whenTippyReady(function () {
-                initAllTippys(el.parentNode || document);
+                initTippyOn(el, tipOpts);
             });
         }
+    }
+
+    function syncTippyTitleOnElement(el) {
+        if (!el || el.nodeType !== Node.ELEMENT_NODE || !isTippyAvailable()) return;
+        if (el.closest('.tippy-box')) return;
+        if (el.tagName === 'HTML' || el.tagName === 'BODY' || el.tagName === 'IFRAME') return;
+
+        const text = (el.getAttribute('title') || '').trim();
+        if (!text) return;
+
+        const tipHtml = '<div class="tip-plain">' + escapeHtml(text) + '</div>';
+        if (el.hasAttribute('data-tippy-content')) {
+            if (el.getAttribute('data-tippy-content') !== tipHtml) {
+                el.setAttribute('data-tippy-content', tipHtml);
+                if (el._tippy && typeof el._tippy.setContent === 'function') {
+                    el._tippy.setContent(tipHtml);
+                }
+            }
+            if (!el._tippy) initTippyOn(el);
+            el.removeAttribute('title');
+            return;
+        }
+        if (el._tippy) return;
+        el.setAttribute('data-tippy-content', tipHtml);
+        el.removeAttribute('title');
+        initTippyOn(el);
     }
 
     let tooltipObserver = null;
@@ -2361,80 +2666,54 @@ function setupTooltipObserver() {
     if (isGuest()) return;
     if (tooltipObserver) return;
 
+    const pendingNodes = new Set();
+    let flushScheduled = false;
+
+    function flushPending() {
+        flushScheduled = false;
+        if (!isTippyAvailable()) { pendingNodes.clear(); return; }
+        pendingNodes.forEach(function (node) {
+            pendingNodes.delete(node);
+            if (!node.isConnected) return;
+            if (node.hasAttribute('data-tippy-content')) initTippyOn(node);
+            if (node.hasAttribute('title')) syncTippyTitleOnElement(node);
+            if (node.querySelectorAll) {
+                node.querySelectorAll('[data-tippy-content]').forEach(function (el) {
+                    initTippyOn(el);
+                });
+                node.querySelectorAll('[title]').forEach(syncTippyTitleOnElement);
+            }
+        });
+    }
+
     tooltipObserver = new MutationObserver(function (mutations) {
         if (!isTippyAvailable()) return;
 
         mutations.forEach(function (mutation) {
-
-            // ------------------------------------------------------------
-            // Attribute mutation: another module re-labelled an element
-            // after tooltip init. The freshest label lives in `title`,
-            // so re-run the conversion on the element's parent scope.
-            //
-            // autoTippyFromTitle reconciles the "already has tippy
-            // content" case by syncing tippy to the new title text and
-            // dropping the (now-redundant) title attribute, which also
-            // prevents the browser's native tooltip from appearing
-            // underneath tippy's.
-            //
-            // The `!current` guard matters: autoTippyFromTitle removes
-            // the title attribute itself, which fires another attributes
-            // mutation. That removal must not re-enter the observer.
-            // ------------------------------------------------------------
             if (mutation.type === 'attributes' && mutation.attributeName === 'title') {
                 const current = (mutation.target.getAttribute('title') || '').trim();
-                if (!current) return;                 // our own removal — ignore
-                const parent = mutation.target.parentNode || document.body;
-                autoTippyFromTitle(parent);
+                if (!current) return;
+                syncTippyTitleOnElement(mutation.target);
                 return;
             }
-
-            // ------------------------------------------------------------
-            // Added nodes: elements that arrived already carrying
-            // data-tippy-content get tippy attached directly; elements
-            // that arrived with a bare `title` go through
-            // autoTippyFromTitle so the title → tippy-content swap is
-            // done in one place.
-            // ------------------------------------------------------------
             mutation.addedNodes.forEach(function (node) {
                 if (node.nodeType !== Node.ELEMENT_NODE) return;
-
-                if (node.hasAttribute && node.hasAttribute('data-tippy-content')) {
-                    initTippyOn(node);
-                }
-
-                if (node.hasAttribute && node.hasAttribute('title')) {
-                    autoTippyFromTitle(node.parentNode || document.body);
-                }
-
-                if (node.querySelectorAll) {
-                    node.querySelectorAll('[data-tippy-content]').forEach(function (el) {
-                        initTippyOn(el);
-                    });
-                    node.querySelectorAll('[title]').forEach(function (el) {
-                        if (!el._tippy && !el.hasAttribute('data-tippy-content')) {
-                            const t = (el.getAttribute('title') || '').trim();
-                            if (t) {
-                                el.setAttribute(
-                                    'data-tippy-content',
-                                    '<div class="tip-plain">' + escapeHtml(t) + '</div>'
-                                );
-                                el.removeAttribute('title');
-                                initTippyOn(el);
-                            }
-                        }
-                    });
-                }
+                pendingNodes.add(node);
             });
         });
+
+        if (pendingNodes.size > 0 && !flushScheduled) {
+            flushScheduled = true;
+            queueMicrotask(flushPending);
+        }
     });
 
     tooltipObserver.observe(document.body, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['title', 'data-tippy-content']   // ← add
-});
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['title']
+    });
 }
 
     const ROLE_DESCRIPTIONS = {
@@ -2462,7 +2741,7 @@ function setupTooltipObserver() {
         if (avatarData.type === 'img') {
             avatarHtml = '<img class="tip-avatar-img" src="' + escapeHtml(avatarData.url) + '" alt="" width="56" height="56" loading="lazy">';
         } else {
-            avatarHtml = '<div class="tip-avatar-initial" style="background-color:#' + avatarData.bgColor + '">' + escapeHtml(avatarData.initial) + '</div>';
+            avatarHtml = '<div class="tip-avatar-initial" style="background-color:#' + escapeHtml(avatarData.bgColor) + '">' + escapeHtml(avatarData.initial) + '</div>';
         }
 
         let groupName = data.groupText || user?.group?.name || 'Member';
@@ -2573,37 +2852,49 @@ function setupTooltipObserver() {
             applyTip(ipBtn, IP_TIP_HTML, { placement: 'top' });
         }
 
-        const userTags = card.querySelectorAll('.user-tag');
-        userTags.forEach(tag => {
-            if (tag._tippy || tag.hasAttribute('data-tippy-content')) return;
-            const uid = tag.getAttribute('data-uid');
-            const username = tag.getAttribute('data-username') || tag.textContent.trim().replace(/^@/, '');
-            if (!uid) return;
+        const userTags = Array.from(card.querySelectorAll('.user-tag')).filter(tag => {
+            return !tag._tippy && !tag.hasAttribute('data-tippy-content') && tag.getAttribute('data-uid');
+        });
+        if (!userTags.length) return;
 
-            if (isGuest()) {
+        if (isGuest()) {
+            userTags.forEach(tag => {
+                const username = tag.getAttribute('data-username') || tag.textContent.trim().replace(/^@/, '');
                 tag.setAttribute('title', 'View profile of ' + username);
-                return;
-            }
+            });
+            return;
+        }
 
-            fetchUserData(uid).then(user => {
-                const tagData = {
-                    mid: uid,
-                    username: username,
-                    apiUser: user,
-                    groupText: user?.group?.name || 'Member',
-                    postCount: user?.messages ?? 0,
-                    reputation: user?.reputation ?? 0,
-                    isOnline: user?.status === 'online'
-                };
-                const html = buildProfileHovercardHtml(tagData);
-                applyTip(tag, html, {
-                    placement: 'top',
-                    interactive: true,
-                    maxWidth: 300,
-                    delay: [250, 80],
-                    hideOnClick: false
-                });
-            }).catch(() => {
+        const attachMentionTip = (tag, uid, username, user) => {
+            if (!tag.isConnected) return;
+            const tagData = {
+                mid: uid,
+                username: username,
+                apiUser: user,
+                groupText: user?.group?.name || 'Member',
+                postCount: user?.messages ?? 0,
+                reputation: user?.reputation ?? 0,
+                isOnline: user?.status === 'online'
+            };
+            applyTip(tag, buildProfileHovercardHtml(tagData), {
+                placement: 'top',
+                interactive: true,
+                maxWidth: 300,
+                delay: [250, 80],
+                hideOnClick: false
+            });
+        };
+
+        const mentionUids = [...new Set(userTags.map(tag => String(tag.getAttribute('data-uid'))))];
+        fetchMultipleUsers(mentionUids, { abortPrevious: false }).then(() => {
+            userTags.forEach(tag => {
+                const uid = String(tag.getAttribute('data-uid'));
+                const username = tag.getAttribute('data-username') || tag.textContent.trim().replace(/^@/, '');
+                attachMentionTip(tag, uid, username, userDataCache.get(uid) || null);
+            });
+        }).catch(() => {
+            userTags.forEach(tag => {
+                const username = tag.getAttribute('data-username') || tag.textContent.trim().replace(/^@/, '');
                 tag.setAttribute('title', 'View profile of ' + username);
             });
         });
@@ -2614,16 +2905,23 @@ function setupTooltipObserver() {
     // ============================================================================
     function initModernLightGallery() {
         if (typeof lightGallery === 'undefined') {
-            setTimeout(initModernLightGallery, 100);
+            if (!_lgInitStartedAt) _lgInitStartedAt = Date.now();
+            if (Date.now() - _lgInitStartedAt < CONFIG.LIGHTGALLERY_WAIT_TIMEOUT) {
+                clearTimeout(_lgInitTimer);
+                _lgInitTimer = setTimeout(initModernLightGallery, CONFIG.LIGHTGALLERY_POLL_INTERVAL);
+            } else {
+                _lgInitStartedAt = 0;
+            }
             return;
         }
+        _lgInitStartedAt = 0;
 
         const validPages = ['topic', 'send', 'blog', 'search'];
         if (!validPages.includes(document.body.id)) return;
 
         const cards = document.querySelectorAll(
-    '#' + CONFIG.CONTAINER_ID + ' .post-card, #modern-summary-container .post-card'
-);
+            '#' + CONFIG.CONTAINER_ID + ' .post-card, #modern-summary-container .post-card'
+        );
 
         cards.forEach(card => {
             if (card.dataset.lgInit === 'true') return;
@@ -2637,13 +2935,10 @@ function setupTooltipObserver() {
             let idx = 0;
 
             images.forEach(img => {
-    if (img.getAttribute('data-nsfw') === 'true') return;
-    // Use the same detection the wrap pipeline uses, so forum
-    // emoticons and shortcode- or smiley-alt images are excluded
-    // regardless of whether twemoji has run yet.
-    if (isTwemojiLike(img)) return;
-    if (img.closest('.modern-embedded-link')) return;
-    if (img.dataset.src) return;
+                if (img.getAttribute('data-nsfw') === 'true') return;
+                if (isTwemojiLike(img)) return;
+                if (img.closest('.modern-embedded-link')) return;
+                if (img.dataset.src) return;
 
                 const link = img.closest('a');
                 if (link) {
@@ -2654,24 +2949,28 @@ function setupTooltipObserver() {
 
                 let fullSizeSrc = isProxyUrl(img.src) ? getOriginalImageUrl(img) : img.getAttribute('data-original');
                 if (!fullSizeSrc) fullSizeSrc = img.src;
+                if (!isSafeUrl(fullSizeSrc, { allowDataImage: false, allowMailTel: false })) return;
 
                 img.dataset.src = fullSizeSrc;
                 img.dataset.thumb = img.src;
                 if (!img.dataset.lgId) img.dataset.lgId = `lg-${initTime}-${idx++}`;
 
+                // Derive size lazily from the element itself so loading="lazy"
+                // and proxy bandwidth optimizations are not defeated by eager
+                // full-resolution Image() probes.
                 if (img.naturalWidth && img.naturalHeight) {
                     img.dataset.lgSize = `${img.naturalWidth}-${img.naturalHeight}`;
                 } else {
-                    const probe = new Image();
-                    probe.onload = () => {
-                        img.dataset.lgSize = `${probe.naturalWidth}-${probe.naturalHeight}`;
-                    };
-                    probe.onerror = () => {
-                        const w = img.getAttribute('width') || '1920';
-                        const h = img.getAttribute('height') || '1080';
+                    const w = img.getAttribute('width');
+                    const h = img.getAttribute('height');
+                    if (w && h && !isNaN(w) && !isNaN(h)) {
                         img.dataset.lgSize = `${w}-${h}`;
-                    };
-                    probe.src = fullSizeSrc;
+                    }
+                    img.addEventListener('load', () => {
+                        if (img.naturalWidth && img.naturalHeight) {
+                            img.dataset.lgSize = `${img.naturalWidth}-${img.naturalHeight}`;
+                        }
+                    }, { once: true });
                 }
 
                 hasValidImages = true;
@@ -2741,6 +3040,8 @@ function setupTooltipObserver() {
             typeof lgHash !== 'undefined' &&
             typeof lgShare !== 'undefined'
         ) {
+            _lgWaitStartedAt = 0;
+            clearTimeout(_lgWaitTimer);
             const run = () => setTimeout(initModernLightGallery, 300);
             if (typeof requestIdleCallback === 'function') {
                 requestIdleCallback(run);
@@ -2748,7 +3049,13 @@ function setupTooltipObserver() {
                 run();
             }
         } else {
-            setTimeout(waitForLightGallery, 100);
+            if (!_lgWaitStartedAt) _lgWaitStartedAt = Date.now();
+            if (Date.now() - _lgWaitStartedAt < CONFIG.LIGHTGALLERY_WAIT_TIMEOUT) {
+                clearTimeout(_lgWaitTimer);
+                _lgWaitTimer = setTimeout(waitForLightGallery, CONFIG.LIGHTGALLERY_POLL_INTERVAL);
+            } else {
+                _lgWaitStartedAt = 0;
+            }
         }
     }
 
@@ -2872,17 +3179,19 @@ emojiItem.setAttribute('title', emoji.alt || ':' + emoji.name + ':');
 emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
 
             const img = document.createElement('img');
-            img.src = emoji.src || ('https://images.weserv.nl/?url=https://upload.forumfree.net/i/fc11517378/emojis/' + encodeURIComponent(emoji.name) + '.png&output=webp&maxage=1y&q=90&il&af&l=9');
+            img.src = (emoji.src && isSafeUrl(emoji.src, { allowDataImage: true, allowMailTel: false }))
+                ? emoji.src
+                : (CONFIG.WESERV_CDN + '?url=' + encodeURIComponent(CONFIG.EMOJI_FALLBACK_BASE + encodeURIComponent(emoji.name) + '.png') + '&output=webp&maxage=' + CONFIG.CACHE + '&q=90&il&af&l=9');
             img.alt = emoji.alt || ':' + emoji.name + ':';
             img.loading = 'lazy';
             img.width = 32;
             img.height = 32;
             img.onerror = function () {
-    if (advanceImageFallback(this)) return;
-    if (!this.src.includes('twemoji')) {
-        this.src = 'https://twemoji.maxcdn.com/v/latest/svg/1f606.svg';
-    }
-};
+                if (advanceImageFallback(this)) return;
+                if (this.src !== CONFIG.TWEMOJI_FALLBACK_SVG) {
+                    this.src = CONFIG.TWEMOJI_FALLBACK_SVG;
+                }
+            };
             emojiItem.appendChild(img);
 
             const activate = function (e) {
@@ -2957,20 +3266,27 @@ emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
     }
 
     function generateReactionButtons(data) {
+        const safePid = escapeHtml(data.postId);
         if (!data.hasReactions || data.reactionCount === 0) {
-            return '<button class="reaction-btn reaction-add-btn" aria-label="Add a reaction" data-pid="' + data.postId + '"><i class="fa-regular fa-face-smile" aria-hidden="true"></i></button>';
+            return '<button class="reaction-btn reaction-add-btn" aria-label="Add a reaction" data-pid="' + safePid + '"><i class="fa-regular fa-face-smile" aria-hidden="true"></i></button>';
         }
         const reactionMap = new Map();
         for (const r of data.reactions) {
+            if (!r || !r.src || !isSafeUrl(r.src, { allowDataImage: true, allowMailTel: false })) continue;
+            const parsedCount = Number(r.count);
+            const amt = (Number.isFinite(parsedCount) && parsedCount > 0) ? parsedCount : 1;
             if (reactionMap.has(r.src)) {
-                reactionMap.get(r.src).count++;
+                reactionMap.get(r.src).count += amt;
             } else {
-                reactionMap.set(r.src, { src: r.src, alt: r.alt, name: r.name, count: 1 });
+                reactionMap.set(r.src, { src: r.src, alt: r.alt, name: r.name, count: amt });
             }
         }
-        let html = '<div class="reactions-container" data-pid="' + data.postId + '">';
+        if (reactionMap.size === 0) {
+            return '<button class="reaction-btn reaction-add-btn" aria-label="Add a reaction" data-pid="' + safePid + '"><i class="fa-regular fa-face-smile" aria-hidden="true"></i></button>';
+        }
+        let html = '<div class="reactions-container" data-pid="' + safePid + '">';
         reactionMap.forEach(r => {
-            html += '<button class="reaction-btn reaction-with-image" title="' + escapeHtml(r.name || 'Reaction') + '" data-pid="' + data.postId + '"><img src="' + r.src + '" alt="' + escapeHtml(r.alt || 'reaction') + '" width="18" height="18" loading="lazy"><span class="reaction-count">' + r.count + '</span></button>';
+            html += '<button class="reaction-btn reaction-with-image" title="' + escapeHtml(r.name || 'Reaction') + '" data-pid="' + safePid + '"><img src="' + escapeHtml(r.src) + '" alt="' + escapeHtml(r.alt || 'reaction') + '" width="18" height="18" loading="lazy"><span class="reaction-count">' + r.count + '</span></button>';
         });
         html += '</div>';
         return html;
@@ -2986,28 +3302,28 @@ emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
     }
 
     function resolveGroupBadge(user, fallbackName) {
-    const groupNameRaw = user?.group?.name || fallbackName || 'Member';
-    const isFounder = user?.group && (
-        user.group.class?.includes('founder') ||
-        user.group.bodyclass?.includes('founder')
-    );
-    if (isFounder) {
-        return { roleClass: 'role-badge founder', groupName: 'Founder' };
+        const groupNameRaw = fallbackName || user?.group?.name || 'Member';
+        const isFounder = user?.group && (
+            user.group.class?.includes('founder') ||
+            user.group.bodyclass?.includes('founder')
+        );
+        if (isFounder) {
+            return { roleClass: 'role-badge founder', groupName: 'Founder' };
+        }
+        const key = groupNameRaw.toLowerCase();
+        const classMap = {
+            'administrator':    'admin',
+            'global moderator': 'global-moderator',
+            'moderator':        'moderator',
+            'developer':        'developer',
+            'game dev':         'game-dev',
+            'fan':              'fan'
+        };
+        return {
+            roleClass: 'role-badge ' + (classMap[key] || 'member'),
+            groupName: groupNameRaw
+        };
     }
-    const key = groupNameRaw.toLowerCase();
-    const classMap = {
-        'administrator':    'admin',
-        'global moderator': 'global-moderator',
-        'moderator':        'moderator',
-        'developer':        'developer',
-        'game dev':         'game-dev',
-        'fan':              'fan',
-    };
-    return {
-        roleClass: 'role-badge ' + (classMap[key] || 'member'),
-        groupName: isFounder ? 'Founder' : groupNameRaw,
-    };
-}
 
     // ============================================================================
     // GENERATE MODERN CARD
@@ -3032,27 +3348,13 @@ emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
         const isOnline = (user?.status === 'online') || data.isOnline;
         const statusClass = isOnline ? 'online' : 'offline';
         const statusText = isOnline ? 'Online' : 'Offline';
-        const profileUrl = userId ? '/?act=Profile&MID=' + userId : '#';
+        const safePid = escapeHtml(data.postId);
+        const safePrefix = escapeHtml(data.originalIdPrefix || CONFIG.POST_ID_PREFIX);
+        const profileUrl = userId ? '/?act=Profile&MID=' + encodeURIComponent(userId) : '#';
         const avatarData = getUserAvatarData(user, username, userId);
-        let avatarHtml = '';
-        if (avatarData.type === 'img') {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><img class="avatar-circle" src="' + escapeHtml(avatarData.url) + '" alt="Avatar of ' + escapeHtml(username) + '" width="' + CONFIG.AVATAR_SIZE + '" height="' + CONFIG.AVATAR_SIZE + '" loading="lazy"></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
-        } else {
-            avatarHtml = '<div class="post-avatar-wrapper"><a href="' + escapeHtml(profileUrl) + '" class="avatar-link" aria-label="Profile of ' + escapeHtml(username) + '"><div class="initial-avatar" style="background-color: #' + avatarData.bgColor + ';" data-initial="' + escapeHtml(avatarData.initial) + '">' + escapeHtml(avatarData.initial) + '</div></a><span class="status-dot ' + statusClass + '" role="img" data-status="' + statusText + '" aria-label="User is ' + statusText + '"></span></div>';
-        }
+        const avatarHtml = buildAvatarHtml(avatarData, profileUrl, username, statusClass, statusText);
 
-        let groupName = data.groupText || user?.group?.name || 'Member';
-        let roleClass = 'role-badge';
-        const isFounder = user?.group && ((user.group.class?.includes('founder')) || (user.group.bodyclass?.includes('founder')));
-        const groupKey = groupName.toLowerCase();
-        if (isFounder) { roleClass += ' founder'; groupName = 'Founder'; }
-        else if (groupKey === 'administrator') roleClass += ' admin';
-        else if (groupKey === 'global moderator') roleClass += ' global-moderator';
-        else if (groupKey === 'moderator') roleClass += ' moderator';
-        else if (groupKey === 'developer') roleClass += ' developer';
-        else if (groupKey === 'game dev') roleClass += ' game-dev';
-        else if (groupKey === 'fan') roleClass += ' fan';
-        else roleClass += ' member';
+        const { roleClass, groupName } = resolveGroupBadge(user, data.groupText);
         const groupCssClass = 'group-' + sanitizeGroupName(groupName);
 
         const postCount = user?.messages ?? data.postCount;
@@ -3065,12 +3367,9 @@ emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
             joinDateFormatted = data.joinDate;
         }
 
-        let likeButton = '';
-        if (!data.hideFooter && !data.isMessage) {
-            likeButton = '<button class="reaction-btn like-btn" aria-label="Like this post" data-pid="' + data.postId + '"><i class="fa-regular fa-thumbs-up like-icon" aria-hidden="true"></i>';
-            if (data.likes > 0) likeButton += '<span class="like-count like-count-display">' + data.likes + '</span>';
-            likeButton += '</button>';
-        }
+        const likeButton = (!data.hideFooter && !data.isMessage)
+            ? buildLikeButtonHtml(data.postId, data.likes)
+            : '';
 
         let reactionsHtml = '';
         if (!data.isMemberPostsPage && !data.hideFooter && !data.isMessage) {
@@ -3082,28 +3381,21 @@ emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
             });
         }
 
-        let editHtml = '';
-        if (data.editInfo?.relative) {
-            const editDate = data.editInfo.rawDate;
-            const isoEdit = editDate ? editDate.toISOString() : '';
-            const titleEdit = editDate ? editDate.toLocaleString() : '';
-            editHtml = '<div class="post-edit-info"><i class="fa-regular fa-pen-to-square" aria-hidden="true"></i> Edited <time datetime="' + isoEdit + '" title="' + escapeHtml(titleEdit) + '">' + escapeHtml(data.editInfo.relative) + '</time></div>';
-        }
-
+        const editHtml = buildEditHtml(data.editInfo);
         const signatureHtml = data.signatureHtml ? '<div class="post-signature">' + data.signatureHtml + '</div>' : '';
         const ipHtml = buildPostIpHtml(data.ipInfo);
-        const postTimeHtml = '<div class="post-time"><time datetime="' + (data.postDate ? data.postDate.toISOString() : '') + '">' + escapeHtml(data.relativeTime) + '</time></div>';
+        const postTimeHtml = '<div class="post-time"><time datetime="' + escapeHtml(data.postDate ? data.postDate.toISOString() : '') + '">' + escapeHtml(data.relativeTime) + '</time></div>';
 
         let actionsHtml = '';
         if (!data.hideActions && !data.isMemberPostsPage) {
-            if (data.availableActions?.quote) actionsHtml += '<button class="action-icon" title="Quote" aria-label="Quote this post" data-action="quote" data-pid="' + data.postId + '"><i class="fa-regular fa-quote-left"></i></button>';
-if (data.availableActions?.edit) actionsHtml += '<button class="action-icon" title="Edit" aria-label="Edit this post" data-action="edit" data-pid="' + data.postId + '"><i class="fa-regular fa-pen-to-square"></i></button>';
-if (data.availableActions?.share) actionsHtml += '<button class="action-icon" title="Share" aria-label="Share this post" data-action="share" data-pid="' + data.postId + '"><i class="fa-regular fa-share-nodes"></i></button>';
-if (data.availableActions?.report) actionsHtml += '<button class="action-icon report-action" title="Report" aria-label="Report this post" data-action="report" data-pid="' + data.postId + '"><i class="fa-regular fa-circle-exclamation"></i></button>';
-            if (data.isMessage && data.availableActions?.reply && data.replyHref) {
+            if (data.availableActions?.quote) actionsHtml += '<button class="action-icon" title="Quote" aria-label="Quote this post" data-action="quote" data-pid="' + safePid + '"><i class="fa-regular fa-quote-left"></i></button>';
+            if (data.availableActions?.edit) actionsHtml += '<button class="action-icon" title="Edit" aria-label="Edit this post" data-action="edit" data-pid="' + safePid + '"><i class="fa-regular fa-pen-to-square"></i></button>';
+            if (data.availableActions?.share) actionsHtml += '<button class="action-icon" title="Share" aria-label="Share this post" data-action="share" data-pid="' + safePid + '"><i class="fa-regular fa-share-nodes"></i></button>';
+            if (data.availableActions?.report) actionsHtml += '<button class="action-icon report-action" title="Report" aria-label="Report this post" data-action="report" data-pid="' + safePid + '"><i class="fa-regular fa-circle-exclamation"></i></button>';
+            if (data.isMessage && data.availableActions?.reply && data.replyHref && isSafeUrl(data.replyHref)) {
                 actionsHtml += '<a href="' + escapeHtml(data.replyHref) + '" class="action-icon" title="Reply" aria-label="Reply"><i class="fa-regular fa-reply"></i></a>';
             }
-if (data.availableActions?.delete) actionsHtml += '<button class="action-icon delete-action" title="Delete" aria-label="Delete this post" data-action="delete" data-pid="' + data.postId + '"><i class="fa-regular fa-trash-can"></i></button>';
+            if (data.availableActions?.delete) actionsHtml += '<button class="action-icon delete-action" title="Delete" aria-label="Delete this post" data-action="delete" data-pid="' + safePid + '"><i class="fa-regular fa-trash-can"></i></button>';
         }
 
         let memberActionsHtml = '';
@@ -3114,10 +3406,10 @@ if (data.availableActions?.delete) actionsHtml += '<button class="action-icon de
             memberActionsHtml += '</div>';
         }
 
-        const statsHtml = '<div class="user-rank"><i class="' + (data.rankIconClass || 'fa-medal fa-regular') + '" aria-hidden="true"></i> ' + (data.userTitle || 'Member') + '</div>' +
+        const statsHtml = '<div class="user-rank"><i class="' + escapeHtml(data.rankIconClass || 'fa-medal fa-regular') + '" aria-hidden="true"></i> ' + escapeHtml(data.userTitle || 'Member') + '</div>' +
             '<div class="user-posts"><i class="fa-regular fa-message"></i> ' + formatNumber(postCount) + ' posts</div>' +
             (!data.isMemberPostsPage && !data.isMessage ? '<div class="user-reputation"><i class="fa-regular fa-thumbs-up"></i> ' + formatNumber(reputation) + ' rep</div>' : '') +
-            '<div class="user-joined"><i class="fa-regular fa-user-plus"></i> ' + joinDateFormatted + '</div>';
+            '<div class="user-joined"><i class="fa-regular fa-user-plus"></i> ' + escapeHtml(joinDateFormatted) + '</div>';
 
         const headerActionsHtml = actionsHtml ? '<div class="post-actions">' + actionsHtml + '</div>' : '';
 
@@ -3126,8 +3418,8 @@ if (data.availableActions?.delete) actionsHtml += '<button class="action-icon de
             let messageActionsHtml = '';
             if (data.isMessage && (data.availableActions?.friend || data.availableActions?.block)) {
                 messageActionsHtml = '<div class="post-message-actions">';
-                if (data.availableActions.friend) messageActionsHtml += '<button class="action-icon" title="Add as friend" aria-label="Add as Friend" data-action="friend" data-pid="' + data.postId + '"><i class="fa-regular fa-user-plus"></i></button>';
-                if (data.availableActions.block) messageActionsHtml += '<button class="action-icon" title="Block user" aria-label="Block User" data-action="block" data-pid="' + data.postId + '"><i class="fa-regular fa-ban"></i></button>';
+                if (data.availableActions.friend) messageActionsHtml += '<button class="action-icon" title="Add as friend" aria-label="Add as Friend" data-action="friend" data-pid="' + safePid + '"><i class="fa-regular fa-user-plus"></i></button>';
+                if (data.availableActions.block) messageActionsHtml += '<button class="action-icon" title="Block user" aria-label="Block User" data-action="block" data-pid="' + safePid + '"><i class="fa-regular fa-ban"></i></button>';
                 messageActionsHtml += '</div>';
             }
             footerHtml = '<footer class="post-footer"><div class="post-reactions">' + likeButton + reactionsHtml + '</div>' + memberActionsHtml + messageActionsHtml + ipHtml + '</footer>';
@@ -3135,12 +3427,12 @@ if (data.availableActions?.delete) actionsHtml += '<button class="action-icon de
 
         const receiptClass = data.isReadReceipt ? ' is-read-receipt' : '';
         return '<article class="post-card ' + groupCssClass + receiptClass + '"' +
-            ' data-original-id="' + (data.originalIdPrefix || CONFIG.POST_ID_PREFIX) + data.postId + '"' +
-            ' data-post-id="' + data.postId + '">' +
-            '<div class="anchor"><a id="entry' + data.postId + '"></a></div>' +
-            '<header class="post-card-header"><div class="post-meta"><div class="post-number"><i class="fa-regular fa-hashtag" aria-hidden="true"></i> ' + data.postNumber + '</div>' + postTimeHtml + '</div>' + headerActionsHtml + '</header>' +
+            ' data-original-id="' + safePrefix + safePid + '"' +
+            ' data-post-id="' + safePid + '">' +
+            '<div class="anchor"><a id="entry' + safePid + '"></a></div>' +
+            '<header class="post-card-header"><div class="post-meta"><div class="post-number"><i class="fa-regular fa-hashtag" aria-hidden="true"></i> ' + escapeHtml(data.postNumber) + '</div>' + postTimeHtml + '</div>' + headerActionsHtml + '</header>' +
             '<div class="post-card-body"><div class="avatar-modern">' + avatarHtml + '</div>' +
-            '<div class="post-user-info"><div class="user-name"><a href="' + profileUrl + '" class="user-profile-link">' + escapeHtml(username) + '</a></div>' +
+            '<div class="post-user-info"><div class="user-name"><a href="' + escapeHtml(profileUrl) + '" class="user-profile-link">' + escapeHtml(username) + '</a></div>' +
             '<div class="user-group"><span class="' + roleClass + '">' + escapeHtml(groupName) + '</span></div>' +
             '<div class="user-stats">' + statsHtml + '</div></div></div>' +
             '<div class="post-content"><div class="post-message">' + data.contentHtml + editHtml + '</div>' + signatureHtml + '</div>' +
@@ -3227,7 +3519,8 @@ function resolveFaviconUrl(domain) {
                 // Ensure the link is still in the DOM before applying (in case of rapid navigation)
                 if (!link.isConnected) return;
                 
-                link.style.backgroundImage = 'url("' + faviconUrl + '")';
+                if (!isSafeUrl(faviconUrl, { allowDataImage: true, allowMailTel: false })) return;
+                link.style.backgroundImage = 'url("' + escapeCssUrl(faviconUrl) + '")';
                 link.style.backgroundRepeat = 'no-repeat';
                 link.style.backgroundPosition = 'left center';
                 link.style.backgroundSize = '16px 16px';
@@ -3275,15 +3568,17 @@ function resolveFaviconUrl(domain) {
         const postReactionsDiv = modernCard.querySelector('.post-reactions');
         if (!postReactionsDiv) return;
         if (reactionData.reactions.length > 0) postReactions.set(postId, reactionData.reactions);
-        const likeButton = postReactionsDiv.querySelector('.like-btn');
-        const likeButtonHtml = likeButton ? likeButton.outerHTML : '';
+        // Update only the reaction buttons so the existing .like-btn element
+        // (and its focus/tooltip state) stays intact.
+        postReactionsDiv.querySelectorAll('.reactions-container, .reaction-add-btn').forEach(el => el.remove());
         const newReactionsHtml = generateReactionButtons({
             postId,
             hasReactions: reactionData.hasReactions,
             reactionCount: reactionData.reactionCount,
             reactions: reactionData.reactions
         });
-        setSanitizedHTML(postReactionsDiv, likeButtonHtml + newReactionsHtml);
+        const newNode = createElementFromHTML(newReactionsHtml);
+        if (newNode) postReactionsDiv.appendChild(newNode);
     }
 
     // ============================================================================
@@ -3404,7 +3699,16 @@ function resolveFaviconUrl(domain) {
     }
     function onKey(e) {
         if (e.key === 'Escape') { e.preventDefault(); close(); }
-        else if (e.key === 'Enter') { e.preventDefault(); close(); if (opts.onConfirm) opts.onConfirm(); }
+        else if (e.key === 'Enter') {
+            // Let focused buttons handle Enter natively so pressing Enter on
+            // Cancel does not accidentally confirm deletion.
+            if (document.activeElement && document.activeElement.tagName === 'BUTTON' && box.contains(document.activeElement)) {
+                return;
+            }
+            e.preventDefault();
+            close();
+            if (opts.onConfirm) opts.onConfirm();
+        }
     }
 
     document.addEventListener('keydown', onKey);
@@ -3428,31 +3732,35 @@ function resolveFaviconUrl(domain) {
 
             if (legacyPost && modernCard) {
                 let done = false;
+                let obs = null;
+                let timer = null;
                 const finish = () => {
                     if (done) return;
                     done = true;
+                    if (obs) { obs.disconnect(); obs = null; }
+                    if (timer) { clearTimeout(timer); timer = null; }
                     if (modernCard.parentNode) modernCard.remove();
                 };
-                const check = () => {
+                const check = (mutations) => {
                     if (done) return;
                     if (!document.body.contains(legacyPost)) { finish(); return; }
-                    if (window.getComputedStyle(legacyPost).display === 'none') { finish(); return; }
-                    if (legacyPost.classList.contains('hidden')) { finish(); return; }
+                    const attrChanged = !mutations || mutations.some(m => m.type === 'attributes');
+                    if (attrChanged && (legacyPost.classList.contains('hidden') || window.getComputedStyle(legacyPost).display === 'none')) {
+                        finish();
+                    }
                 };
 
-                // Primary: shared observer if the current build exposes it.
-                // Safety net: local observer + attribute watch, scoped to 5s.
-                // The local observer catches both the "removed from DOM" case
-                // (childList) and the "hidden via style" case (attributes).
                 if (globalThis.forumObserver && typeof globalThis.forumObserver.watchForRemoval === 'function') {
                     globalThis.forumObserver.watchForRemoval(legacyPost, finish, { timeout: 5000 });
                 }
-                const obs = new MutationObserver(check);
+                obs = new MutationObserver(check);
                 obs.observe(legacyPost, { attributes: true, attributeFilter: ['style', 'class'] });
-                obs.observe(document.body, { childList: true, subtree: true });
-                setTimeout(function() {
-                    obs.disconnect();
-                    check();
+                const watchParent = legacyPost.parentNode || document.body;
+                obs.observe(watchParent, { childList: true, subtree: !legacyPost.parentNode });
+                timer = setTimeout(function() {
+                    check(null);
+                    if (obs) { obs.disconnect(); obs = null; }
+                    timer = null;
                 }, 5000);
             }
 
@@ -3600,27 +3908,27 @@ function resolveFaviconUrl(domain) {
         if (linkWithMsid) return linkWithMsid.closest('.post');
         return null;
     }
-    function handleQuoteExpand(btn) {
-        const quote = btn.closest('.modern-quote');
-        if (!quote) return;
-        const content = quote.querySelector('.quote-content');
+    function toggleCollapsibleSection(btn, containerSelector, contentSelector) {
+        const container = btn.closest(containerSelector);
+        if (!container) return;
+        const content = container.querySelector(contentSelector);
         if (!content) return;
 
-        const isExpanded = quote.classList.contains('expanded');
+        const isExpanded = container.classList.contains('expanded');
 
         if (isExpanded) {
             content.style.maxHeight = content.scrollHeight + 'px';
             void content.offsetHeight;
             content.style.maxHeight = '';
-            quote.classList.remove('expanded');
+            container.classList.remove('expanded');
         } else {
             content.style.maxHeight = content.scrollHeight + 'px';
-            quote.classList.add('expanded');
+            container.classList.add('expanded');
 
             const cleanup = function (e) {
                 if (e.propertyName !== 'max-height') return;
                 content.removeEventListener('transitionend', cleanup);
-                if (quote.classList.contains('expanded')) {
+                if (container.classList.contains('expanded')) {
                     content.style.maxHeight = '';
                 }
             };
@@ -3634,38 +3942,12 @@ function resolveFaviconUrl(domain) {
         }
     }
 
+    function handleQuoteExpand(btn) {
+        toggleCollapsibleSection(btn, '.modern-quote', '.quote-content');
+    }
+
     function handleCodeExpand(btn) {
-        const codeBlock = btn.closest('.modern-code');
-        if (!codeBlock) return;
-        const content = codeBlock.querySelector('.code-content');
-        if (!content) return;
-
-        const isExpanded = codeBlock.classList.contains('expanded');
-
-        if (isExpanded) {
-            content.style.maxHeight = content.scrollHeight + 'px';
-            void content.offsetHeight;
-            content.style.maxHeight = '';
-            codeBlock.classList.remove('expanded');
-        } else {
-            content.style.maxHeight = content.scrollHeight + 'px';
-            codeBlock.classList.add('expanded');
-
-            const cleanup = function (e) {
-                if (e.propertyName !== 'max-height') return;
-                content.removeEventListener('transitionend', cleanup);
-                if (codeBlock.classList.contains('expanded')) {
-                    content.style.maxHeight = '';
-                }
-            };
-            content.addEventListener('transitionend', cleanup);
-        }
-
-        btn.setAttribute('aria-expanded', String(!isExpanded));
-        const textSpan = btn.querySelector('.expand-text');
-        if (textSpan) {
-            textSpan.textContent = isExpanded ? 'Show more' : 'Show less';
-        }
+        toggleCollapsibleSection(btn, '.modern-code', '.code-content');
     }
 
     function handleQuoteJump(btn) {
@@ -3737,165 +4019,130 @@ function resolveFaviconUrl(domain) {
     }
 
     function attachEventHandlers() {
+        if (eventsAttached) return;
+        eventsAttached = true;
+        eventHandlersController = new AbortController();
+        const opts = { signal: eventHandlersController.signal };
+
+        const toggleReveal = (el, e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const isRevealed = el.classList.toggle('revealed');
+            el.setAttribute('aria-pressed', String(isRevealed));
+        };
+
         document.addEventListener('click', function (e) {
-            const ipBtn = e.target.closest('.post-ip-toggle');
-            if (ipBtn) { e.preventDefault(); toggleIp(ipBtn); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="quote"]');
-            if (btn) { e.preventDefault(); handleQuote(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="edit"]');
-            if (btn) { e.preventDefault(); handleEdit(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="delete"]');
-            if (btn) { e.preventDefault(); handleDelete(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="share"]');
-            if (btn) { e.preventDefault(); handleShare(btn.getAttribute('data-pid'), btn); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="report"]');
-            if (btn) { e.preventDefault(); handleReport(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const topicBtn = e.target.closest('.member-topic-link');
+            const target = e.target;
+            if (!target || !target.closest) return;
+
+            const ipBtn = target.closest('.post-ip-toggle');
+            if (ipBtn) { e.preventDefault(); toggleIp(ipBtn); return; }
+
+            const actionBtn = target.closest('.action-icon[data-action]');
+            if (actionBtn) {
+                const action = actionBtn.getAttribute('data-action');
+                const pid = actionBtn.getAttribute('data-pid');
+                if (action === 'quote')  { e.preventDefault(); handleQuote(pid); return; }
+                if (action === 'edit')   { e.preventDefault(); handleEdit(pid); return; }
+                if (action === 'delete') { e.preventDefault(); handleDelete(pid); return; }
+                if (action === 'share')  { e.preventDefault(); handleShare(pid, actionBtn); return; }
+                if (action === 'report') { e.preventDefault(); handleReport(pid); return; }
+                if (action === 'friend') { e.preventDefault(); handleMessageFriend(pid); return; }
+                if (action === 'block')  { e.preventDefault(); handleMessageBlock(pid); return; }
+            }
+
+            const topicBtn = target.closest('.member-topic-link');
             if (topicBtn) {
                 e.preventDefault();
                 const url = topicBtn.getAttribute('data-topic-url');
-                if (url) window.location.href = url;
+                if (url && isSafeUrl(url)) window.location.href = url;
+                return;
             }
-        });
-        document.addEventListener('click', function (e) {
-            const forumBtn = e.target.closest('.member-forum-link');
+            const forumBtn = target.closest('.member-forum-link');
             if (forumBtn) {
                 e.preventDefault();
                 const url = forumBtn.getAttribute('data-forum-url');
-                if (url) window.location.href = url;
+                if (url && isSafeUrl(url)) window.location.href = url;
+                return;
             }
-        });
-        document.addEventListener('click', function (e) {
-    const tag = e.target.closest('.nsfw-tag');
-    if (tag) {
-        e.preventDefault();
-        e.stopPropagation();
-        const isRevealed = tag.classList.toggle('revealed');
-        tag.setAttribute('aria-pressed', String(isRevealed));
-    }
-});
 
-document.addEventListener('keydown', function (e) {
-    if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
-    const tag = e.target.closest('.nsfw-tag');
-    if (tag) {
-        e.preventDefault();
-        e.stopPropagation();
-        const isRevealed = tag.classList.toggle('revealed');
-        tag.setAttribute('aria-pressed', String(isRevealed));
-    }
-});
-                document.addEventListener('click', function (e) {
-            const wrapper = e.target.closest('.nsfw-image');
-            if (wrapper) {
+            const nsfw = target.closest('.nsfw-tag, .nsfw-image');
+            if (nsfw) { toggleReveal(nsfw, e); return; }
+
+            const likeBtn = target.closest('.like-btn');
+            if (likeBtn) {
                 e.preventDefault();
-                e.stopPropagation();
-                const isRevealed = wrapper.classList.toggle('revealed');
-                wrapper.setAttribute('aria-pressed', String(isRevealed));
+                const pid = likeBtn.getAttribute('data-pid');
+                const isCountClick = target.classList.contains('like-count-display');
+                if (isCountClick && window.ModalsModule && typeof window.ModalsModule.openLikesModal === 'function') {
+                    window.ModalsModule.openLikesModal(pid, likeBtn);
+                    return;
+                }
+                handleLike(pid, isCountClick);
+                return;
             }
-        });
 
-        document.addEventListener('keydown', function (e) {
-            if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
-            const wrapper = e.target.closest('.nsfw-image');
-            if (wrapper) {
-                e.preventDefault();
-                e.stopPropagation();
-                const isRevealed = wrapper.classList.toggle('revealed');
-                wrapper.setAttribute('aria-pressed', String(isRevealed));
-            }
-        });
-        document.addEventListener('click', function (e) {
-    const likeBtn = e.target.closest('.like-btn');
-    if (!likeBtn) return;
-
-    e.preventDefault();
-
-    const pid = likeBtn.getAttribute('data-pid');
-    const isCountClick = e.target.classList.contains('like-count-display');
-
-    if (isCountClick && window.ModalsModule && typeof window.ModalsModule.openLikesModal === 'function') {
-        window.ModalsModule.openLikesModal(pid, likeBtn);
-        return;
-    }
-
-    handleLike(pid, isCountClick);
-});
-        document.addEventListener('click', function (e) {
-            const reactionCount = e.target.closest('.reaction-count');
+            const reactionCount = target.closest('.reaction-count');
             if (reactionCount) {
-                e.preventDefault(); e.stopPropagation();
+                e.preventDefault();
+                e.stopPropagation();
                 const reactionBtn = reactionCount.closest('.reaction-btn');
                 if (reactionBtn) handleReactionCountClick(reactionBtn.getAttribute('data-pid'));
+                return;
             }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.reaction-btn:not(.like-btn)');
-            if (btn && !e.target.classList.contains('reaction-count')) {
-                e.preventDefault(); e.stopPropagation();
-                handleReact(btn.getAttribute('data-pid'), btn);
+
+            const reactionBtn = target.closest('.reaction-btn:not(.like-btn)');
+            if (reactionBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                handleReact(reactionBtn.getAttribute('data-pid'), reactionBtn);
+                return;
             }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="friend"]');
-            if (btn) { e.preventDefault(); handleMessageFriend(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.action-icon[data-action="block"]');
-            if (btn) { e.preventDefault(); handleMessageBlock(btn.getAttribute('data-pid')); }
-        });
-        document.addEventListener('click', function (e) {
-            const expandBtn = e.target.closest('.quote-expand-btn');
-            if (expandBtn) { e.preventDefault(); handleQuoteExpand(expandBtn); }
-        });
-                document.addEventListener('click', function (e) {
-            const expandBtn = e.target.closest('.code-expand-btn');
-            if (expandBtn) { e.preventDefault(); handleCodeExpand(expandBtn); }
-        });
-        document.addEventListener('click', function (e) {
-            const jumpBtn = e.target.closest('.quote-jump-btn');
-            if (jumpBtn) { e.preventDefault(); handleQuoteJump(jumpBtn); }
-        });
-        document.addEventListener('click', function (e) {
-            const spoilerHeader = e.target.closest('.spoiler-header');
-            if (spoilerHeader) { e.preventDefault(); handleSpoilerToggle(spoilerHeader); }
-        });
-        document.addEventListener('click', function (e) {
-            const btn = e.target.closest('.code-copy-btn');
-            if (btn) { e.preventDefault(); handleCodeCopy(btn); }
-        });
+
+            const quoteExpandBtn = target.closest('.quote-expand-btn');
+            if (quoteExpandBtn) { e.preventDefault(); handleQuoteExpand(quoteExpandBtn); return; }
+
+            const codeExpandBtn = target.closest('.code-expand-btn');
+            if (codeExpandBtn) { e.preventDefault(); handleCodeExpand(codeExpandBtn); return; }
+
+            const jumpBtn = target.closest('.quote-jump-btn');
+            if (jumpBtn) { e.preventDefault(); handleQuoteJump(jumpBtn); return; }
+
+            const spoilerHeader = target.closest('.spoiler-header');
+            if (spoilerHeader) { e.preventDefault(); handleSpoilerToggle(spoilerHeader); return; }
+
+            const copyBtn = target.closest('.code-copy-btn');
+            if (copyBtn) { e.preventDefault(); handleCodeCopy(copyBtn); }
+        }, opts);
+
         document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && activePopup) {
-        activePopup.remove();
-        activePopup = null;
-        document.removeEventListener('click', activePopupClickHandler);
-    }
-});
+            if (e.key === 'Escape' && activePopup) {
+                activePopup.remove();
+                activePopup = null;
+                document.removeEventListener('click', activePopupClickHandler);
+                return;
+            }
+            if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
+            const target = e.target;
+            if (!target || !target.closest) return;
+            const nsfw = target.closest('.nsfw-tag, .nsfw-image');
+            if (nsfw) { toggleReveal(nsfw, e); return; }
+            const spoilerHeader = target.closest('.spoiler-header');
+            if (spoilerHeader && target === spoilerHeader) {
+                e.preventDefault();
+                handleSpoilerToggle(spoilerHeader);
+            }
+        }, opts);
     }
 
     // ============================================================================
     // CODE BLOCK CONVERSION
     // ============================================================================
 
-function transformLegacyCodeBlocks(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
+function transformLegacyCodeBlocksNode(root) {
+    if (!root) return;
 
-    const langMarkers = tempDiv.querySelectorAll('.ff-code-lang');
-    langMarkers.forEach(marker => {
+    root.querySelectorAll('.ff-code-lang').forEach(marker => {
         let next = marker.nextElementSibling;
         while (next && next.tagName === 'BR') next = next.nextElementSibling;
 
@@ -3913,8 +4160,7 @@ function transformLegacyCodeBlocks(htmlContent) {
         marker.remove();
     });
 
-    const codeTops = tempDiv.querySelectorAll('.code_top');
-    codeTops.forEach(codeTop => {
+    root.querySelectorAll('.code_top').forEach(codeTop => {
         let codeBody = codeTop.nextElementSibling;
         while (codeBody && !codeBody.classList.contains('code')) {
             codeBody = codeBody.nextElementSibling;
@@ -3924,57 +4170,69 @@ function transformLegacyCodeBlocks(htmlContent) {
         const titleTag = codeTop.querySelector('b');
         const defaultTitle = titleTag ? titleTag.textContent.trim() : 'CODE';
         const title = codeTop.getAttribute('data-ff-lang') || defaultTitle;
-
         const codeContent = highlightCode(codeBody.textContent || '');
 
-        const modernHtml = `<div class="modern-code">
-            <div class="code-header" style="cursor: default;">
-                <div class="code-icon"><i class="fa-regular fa-code" aria-hidden="true"></i></div>
-                <div class="code-info"><span class="code-title">${escapeHtml(title)}</span></div>
-                <button class="code-copy-btn" type="button" aria-label="Copy code" tabindex="0"><i class="fa-regular fa-copy" aria-hidden="true"></i></button>
-            </div>
-            <div class="code-content collapsible-content"><pre><code>${codeContent}</code></pre></div>
-            <button class="code-expand-btn" type="button" aria-expanded="false" aria-label="Show full code">
-                <i class="fa-regular fa-angle-down" aria-hidden="true"></i> <span class="expand-text">Show more</span>
-            </button>
-        </div>`;
+        const modernNode = document.createElement('div');
+        modernNode.className = 'modern-code';
 
-        const modernNode = createElementFromHTML(modernHtml);
-        if (modernNode) {
-            const parent = codeTop.parentNode;
-            let wrapper = null;
-            if (parent && parent.tagName === 'DIV' && parent.getAttribute('align') === 'center') {
-                wrapper = parent;
-            }
-            const target = wrapper || codeTop;
-            target.parentNode.insertBefore(modernNode, target);
-            target.remove();
-            if (!wrapper && codeBody.parentNode) {
-                codeBody.remove();
-            }
+        const header = document.createElement('div');
+        header.className = 'code-header';
+        header.style.cursor = 'default';
+        header.innerHTML =
+            '<div class="code-icon"><i class="fa-regular fa-code" aria-hidden="true"></i></div>' +
+            '<div class="code-info"><span class="code-title"></span></div>' +
+            '<button class="code-copy-btn" type="button" aria-label="Copy code" tabindex="0"><i class="fa-regular fa-copy" aria-hidden="true"></i></button>';
+        header.querySelector('.code-title').textContent = title;
 
-            let nextSibling = modernNode.nextSibling;
-            while (nextSibling && nextSibling.tagName === 'BR') {
-                const toRemove = nextSibling;
-                nextSibling = nextSibling.nextSibling;
-                toRemove.remove();
-            }
+        const content = document.createElement('div');
+        content.className = 'code-content collapsible-content';
+        const pre = document.createElement('pre');
+        const code = document.createElement('code');
+        code.innerHTML = codeContent;
+        pre.appendChild(code);
+        content.appendChild(pre);
+
+        const expandBtn = document.createElement('button');
+        expandBtn.className = 'code-expand-btn';
+        expandBtn.type = 'button';
+        expandBtn.setAttribute('aria-expanded', 'false');
+        expandBtn.setAttribute('aria-label', 'Show full code');
+        expandBtn.innerHTML = '<i class="fa-regular fa-angle-down" aria-hidden="true"></i> <span class="expand-text">Show more</span>';
+
+        modernNode.appendChild(header);
+        modernNode.appendChild(content);
+        modernNode.appendChild(expandBtn);
+
+        const parent = codeTop.parentNode;
+        const wrapper = (parent && parent.tagName === 'DIV' && parent.getAttribute('align') === 'center') ? parent : null;
+        const target = wrapper || codeTop;
+        if (!target.parentNode) return;
+        target.parentNode.insertBefore(modernNode, target);
+        target.remove();
+        if (!wrapper && codeBody.parentNode) codeBody.remove();
+
+        let nextSibling = modernNode.nextSibling;
+        while (nextSibling && nextSibling.tagName === 'BR') {
+            const toRemove = nextSibling;
+            nextSibling = nextSibling.nextSibling;
+            toRemove.remove();
         }
     });
-    return tempDiv.innerHTML;
+}
+
+function transformLegacyCodeBlocks(htmlContent) {
+    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+    const tpl = parseInertHTML(htmlContent);
+    transformLegacyCodeBlocksNode(tpl.content);
+    return tpl.innerHTML;
 }
 
     // ============================================================================
 // EMBEDS — synchronous transforms + async post-insertion hydration
 // ============================================================================
-function transformLegacySocialEmbeds(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    if (htmlContent.indexOf('<blockquote') === -1) return htmlContent;
-
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-
-    const blockquotes = tempDiv.querySelectorAll(
+function transformLegacySocialEmbedsNode(root) {
+    if (!root) return;
+    const blockquotes = root.querySelectorAll(
         'blockquote.twitter-tweet, blockquote.instagram-media'
     );
 
@@ -3982,11 +4240,11 @@ function transformLegacySocialEmbeds(htmlContent) {
         const links = bq.querySelectorAll('a[href]');
         let url = '';
         for (let i = links.length - 1; i >= 0; i--) {
-            const href = links[i].href || '';
+            const href = links[i].getAttribute('href') || '';
             if (/twitter\.com|x\.com|instagram\.com/i.test(href)) { url = href; break; }
         }
-        if (!url && links.length) url = links[links.length - 1].href || '';
-        if (!url) { bq.remove(); return; }
+        if (!url && links.length) url = links[links.length - 1].getAttribute('href') || '';
+        if (!url || !isSafeUrl(url, { allowDataImage: false, allowMailTel: false })) { bq.remove(); return; }
 
         const skeleton = document.createElement('span');
         skeleton.className = 'link-preview-card link-preview-card--loading';
@@ -4028,8 +4286,14 @@ function transformLegacySocialEmbeds(htmlContent) {
 
         bq.parentNode.replaceChild(skeleton, bq);
     });
+}
 
-    return tempDiv.innerHTML;
+function transformLegacySocialEmbeds(htmlContent) {
+    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+    if (htmlContent.indexOf('<blockquote') === -1) return htmlContent;
+    const tpl = parseInertHTML(htmlContent);
+    transformLegacySocialEmbedsNode(tpl.content);
+    return tpl.innerHTML;
 }
 
 const _socialHydrationCache = new Map();
@@ -4131,7 +4395,7 @@ function hydrateSocialEmbeds(root) {
                 text.insertBefore(desc, urlRow);
             }
 
-            if (data.imageSrc) {
+            if (data.imageSrc && isSafeUrl(data.imageSrc, { allowDataImage: false, allowMailTel: false })) {
                 const finalImageUrl = data.imageSrc;
                 const proxied = finalImageUrl;
                 const imageWrap = document.createElement('span');
@@ -4151,32 +4415,27 @@ function hydrateSocialEmbeds(root) {
     });
 }
 
-function transformLegacyIframes(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    if (htmlContent.indexOf('<iframe') === -1) return htmlContent;
-
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-
-    const iframes = tempDiv.querySelectorAll('iframe[src]');
+function transformLegacyIframesNode(root) {
+    if (!root) return;
+    const iframes = root.querySelectorAll('iframe[src]');
     iframes.forEach(iframe => {
         const src = iframe.getAttribute('src') || '';
         const parsed = parseLegacyIframeProvider(src);
         if (!parsed) return;
 
         const wrapper = document.createElement('div');
-wrapper.className = 'lite-embed-wrapper';
-wrapper.setAttribute('data-videoid', parsed.videoid);
-if (parsed.start != null) wrapper.setAttribute('data-start', String(parsed.start));
-if (parsed.end   != null) wrapper.setAttribute('data-end',   String(parsed.end));
+        wrapper.className = 'lite-embed-wrapper';
+        wrapper.setAttribute('data-videoid', parsed.videoid);
+        if (parsed.start != null) wrapper.setAttribute('data-start', String(parsed.start));
+        if (parsed.end   != null) wrapper.setAttribute('data-end',   String(parsed.end));
 
-const lite = document.createElement(
-    parsed.kind === 'youtube' ? 'lite-youtube' : 'lite-vimeo'
-);
-lite.setAttribute('videoid', parsed.videoid);
-if (parsed.start != null) lite.setAttribute('start', String(parsed.start));
-if (parsed.end   != null) lite.setAttribute('end',   String(parsed.end));
-wrapper.appendChild(lite);
+        const lite = document.createElement(
+            parsed.kind === 'youtube' ? 'lite-youtube' : 'lite-vimeo'
+        );
+        lite.setAttribute('videoid', parsed.videoid);
+        if (parsed.start != null) lite.setAttribute('start', String(parsed.start));
+        if (parsed.end   != null) lite.setAttribute('end',   String(parsed.end));
+        wrapper.appendChild(lite);
 
         const parent = iframe.parentNode;
         const target = (
@@ -4187,8 +4446,14 @@ wrapper.appendChild(lite);
 
         target.parentNode.replaceChild(wrapper, target);
     });
+}
 
-    return tempDiv.innerHTML;
+function transformLegacyIframes(htmlContent) {
+    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+    if (htmlContent.indexOf('<iframe') === -1) return htmlContent;
+    const tpl = parseInertHTML(htmlContent);
+    transformLegacyIframesNode(tpl.content);
+    return tpl.innerHTML;
 }
 
 function parseLegacyIframeProvider(src) {
@@ -4302,9 +4567,11 @@ function parseLegacyIframeProvider(src) {
             filename = alt || 'image';
         }
 
+        const safeImageUrl = isSafeUrl(imageUrl, { allowDataImage: false, allowMailTel: false }) ? imageUrl : '#';
+        const safePreviewSrc = (previewSrc && isSafeUrl(previewSrc, { allowDataImage: false, allowMailTel: false })) ? previewSrc : '';
         const title = 'Attached Image';
         const details = filename + ' • IMAGE FILE';
-        const previewHtml = previewSrc ? `<div class="attachment-preview"><a href="${escapeHtml(imageUrl)}" class="attachment-image-link" title="${escapeHtml(title)}" target="_blank" rel="nofollow"><img src="${escapeHtml(previewSrc)}" alt="${escapeHtml(title)}" loading="lazy" decoding="async" style="max-width:100%;display:block;"${width ? ` width="${escapeHtml(width)}"` : ''}${height ? ` height="${escapeHtml(height)}"` : ''}></a></div>` : '';
+        const previewHtml = safePreviewSrc ? `<div class="attachment-preview"><a href="${escapeHtml(safeImageUrl)}" class="attachment-image-link" title="${escapeHtml(title)}" target="_blank" rel="nofollow"><img src="${escapeHtml(safePreviewSrc)}" alt="${escapeHtml(title)}" loading="lazy" decoding="async" style="max-width:100%;display:block;"${width ? ` width="${escapeHtml(width)}"` : ''}${height ? ` height="${escapeHtml(height)}"` : ''}></a></div>` : '';
 
         return `<div class="modern-attachment image-attachment">
             <div class="attachment-header">
@@ -4314,8 +4581,8 @@ function parseLegacyIframeProvider(src) {
                     <span class="attachment-details">${escapeHtml(details)}</span>
                 </div>
                 <div class="attachment-actions">
-                    <a href="${escapeHtml(imageUrl)}" class="attachment-download-btn" download="${escapeHtml(filename)}" title="Download image" target="_blank" rel="nofollow"><i class="fa-regular fa-download" aria-hidden="true"></i></a>
-                    <a href="${escapeHtml(imageUrl)}" class="attachment-view-btn" title="View full size" target="_blank" rel="nofollow"><i class="fa-regular fa-expand" aria-hidden="true"></i></a>
+                    <a href="${escapeHtml(safeImageUrl)}" class="attachment-download-btn" download="${escapeHtml(filename)}" title="Download image" target="_blank" rel="nofollow"><i class="fa-regular fa-download" aria-hidden="true"></i></a>
+                    <a href="${escapeHtml(safeImageUrl)}" class="attachment-view-btn" title="View full size" target="_blank" rel="nofollow"><i class="fa-regular fa-expand" aria-hidden="true"></i></a>
                 </div>
             </div>
             ${previewHtml}
@@ -4323,10 +4590,11 @@ function parseLegacyIframeProvider(src) {
     }
 
     function buildModernFileAttachment(filename, downloadUrl, downloads, fileType) {
+        const safeDownloadUrl = isSafeUrl(downloadUrl, { allowDataImage: false, allowMailTel: false }) ? downloadUrl : '#';
         const title = 'Attached File';
         const details = filename + ' • ' + fileType;
         const downloadsLabel = downloads === 1 ? '1 download' : `${downloads} downloads`;
-        
+
         const extension = filename.split('.').pop() || '';
         const iconClass = 'fa-regular ' + getFileIcon(extension);
         const iconHtml = `<i class="${iconClass}" aria-hidden="true"></i>`;
@@ -4339,7 +4607,7 @@ function parseLegacyIframeProvider(src) {
                     <span class="attachment-details">${escapeHtml(details)}</span>
                 </div>
                 <div class="attachment-actions">
-                    <a href="${escapeHtml(downloadUrl)}" class="attachment-download-btn" download="${escapeHtml(filename)}" title="Download file" target="_blank" rel="nofollow"><i class="fa-regular fa-download" aria-hidden="true"></i></a>
+                    <a href="${escapeHtml(safeDownloadUrl)}" class="attachment-download-btn" download="${escapeHtml(filename)}" title="Download file" target="_blank" rel="nofollow"><i class="fa-regular fa-download" aria-hidden="true"></i></a>
                 </div>
             </div>
             <div class="attachment-stats">
@@ -4395,11 +4663,9 @@ function findDownloadAttachmentLink(container) {
     return null;
 }
 
-function transformLegacyAttachments(htmlContent) {
-    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
-    const fancyTops = tempDiv.querySelectorAll('.fancytop');
+function transformLegacyAttachmentsNode(root) {
+    if (!root) return;
+    const fancyTops = root.querySelectorAll('.fancytop');
     fancyTops.forEach(fancyTop => {
         let container = null;
         let isImage = false;
@@ -4468,7 +4734,13 @@ function transformLegacyAttachments(htmlContent) {
             }
         }
     });
-    return tempDiv.innerHTML;
+}
+
+function transformLegacyAttachments(htmlContent) {
+    if (!htmlContent || typeof htmlContent !== 'string') return htmlContent;
+    const tpl = parseInertHTML(htmlContent);
+    transformLegacyAttachmentsNode(tpl.content);
+    return tpl.innerHTML;
 }
 
     // ============================================================================
@@ -4641,12 +4913,15 @@ function buildModernPoll(data) {
         headerStats = `<i class="fa-regular fa-users" aria-hidden="true"></i><span>${voters} ${voters === 1 ? 'voter' : 'voters'}</span>`;
         footerMessage = `Poll results • ${voters} ${voters === 1 ? 'voter' : 'voters'}`;
         actionsHtml = `
-            <button type="button" class="poll-btn secondary" onclick="location.reload()"><i class="fa-regular fa-rotate" aria-hidden="true"></i>Refresh</button>
+            <button type="button" class="poll-btn secondary refresh-poll-btn"><i class="fa-regular fa-rotate" aria-hidden="true"></i>Refresh</button>
         `;
     } else if (pollState === 'voted') {
         headerStats = `<i class="fa-regular fa-users" aria-hidden="true"></i><span>${voters} ${voters === 1 ? 'voter' : 'voters'}</span>`;
-        const votedChoice = (userVoteIndex >= 0 && userVoteIndex < choices.length) ? choices[userVoteIndex].label : 'unknown';
-        footerMessage = `You voted for option&nbsp;<strong>${userVoteIndex + 1}</strong>&nbsp;: <span class="poll-choice-name">${escapeHtml(votedChoice)}</span>`;
+        if (userVoteIndex >= 0 && userVoteIndex < choices.length) {
+            footerMessage = `You voted for option&nbsp;<strong>${userVoteIndex + 1}</strong>&nbsp;: <span class="poll-choice-name">${escapeHtml(choices[userVoteIndex].label)}</span>`;
+        } else {
+            footerMessage = 'You have voted in this poll';
+        }
         actionsHtml = `
             <button type="button" class="poll-btn delete cancel-vote-btn"><i class="fa-regular fa-xmark" aria-hidden="true"></i>Cancel vote</button>
         `;
@@ -4665,7 +4940,7 @@ function buildModernPoll(data) {
 
         let radioHtml = '';
         if (pollState === 'vote') {
-            radioHtml = `<input type="radio" class="choice-radio" id="modern_poll_vote${i}" name="poll_vote" value="${i}" aria-label="${escapeHtml(String(choice.label).replace(/<[^>]*>/g, ''))}" onclick="event.stopPropagation()">`;
+            radioHtml = `<input type="radio" class="choice-radio" id="modern_poll_vote${i}" name="poll_vote" value="${i}" aria-label="${escapeHtml(String(choice.label).replace(/<[^>]*>/g, ''))}">`;
         } else if (pollState === 'voted' && isSelected) {
             radioHtml = `<input type="radio" class="choice-radio" checked disabled aria-label="${escapeHtml(String(choice.label).replace(/<[^>]*>/g, ''))}">`;
         }
@@ -4753,6 +5028,14 @@ function attachPollHandlers(modernPoll, legacyPoll, pollData) {
         });
     }
 
+    const refreshBtn = modernPoll.querySelector('.refresh-poll-btn');
+    if (refreshBtn) {
+        refreshBtn.addEventListener('click', function(e) {
+            e.preventDefault();
+            window.location.reload();
+        });
+    }
+
     const cancelVoteBtn = modernPoll.querySelector('.cancel-vote-btn');
     if (cancelVoteBtn) {
         cancelVoteBtn.addEventListener('click', function(e) {
@@ -4760,6 +5043,12 @@ function attachPollHandlers(modernPoll, legacyPoll, pollData) {
             clickOriginalButton('delvote');
         });
     }
+
+    modernPoll.querySelectorAll('input.choice-radio').forEach(radio => {
+        radio.addEventListener('click', function(e) {
+            e.stopPropagation();
+        });
+    });
 
     const choiceRows = modernPoll.querySelectorAll('.poll-choice');
     choiceRows.forEach(row => {
@@ -4875,6 +5164,26 @@ function attachPollHandlers(modernPoll, legacyPoll, pollData) {
     // ============================================================================
     // CONVERSION FUNCTIONS
     // ============================================================================
+    function postProcessCard(card, data, options) {
+        if (!card) return;
+        const opts = options || {};
+        if (opts.applyEmoji) applyEmojiNow(card);
+        fixMissingImageDimensions(card);
+        applyFaviconsToMessageLinks(card);
+        wrapImagesWithDimensions(card);
+        attachTips(card, data);
+        try {
+            hydrateSocialEmbeds(card);
+        } catch (e) {
+            console.warn('[PostsModule] Social embed hydration skipped' + (opts.label ? ' (' + opts.label + ')' : '') + ':', e);
+        }
+        try {
+            hydrateLiteEmbeds(card);
+        } catch (e) {
+            console.warn('[PostsModule] Lite embed hydration skipped' + (opts.label ? ' (' + opts.label + ')' : '') + ':', e);
+        }
+    }
+
     async function convertMessages() {
         if (conversionInProgress) { conversionPending = true; return; }
         conversionInProgress = true;
@@ -4896,7 +5205,7 @@ function attachPollHandlers(modernPoll, legacyPoll, pollData) {
                 mids.push(mid);
                 const postDate = getMessagePostDate($post);
                 const relativeTime = postDate ? getRelativeTimeString(postDate) : 'Recently';
-                                const contentResult = getMessageContent($post);
+                const contentResult = getMessageContent($post);
                 const replyLink = $post.querySelector('a[href*="CODE=04"]');
                 const replyHref = replyLink ? replyLink.getAttribute('href') : null;
                 postsData.push({
@@ -4918,21 +5227,9 @@ function attachPollHandlers(modernPoll, legacyPoll, pollData) {
                 const completeData = { ...data, apiUser, originalIdPrefix: '' };
                 const cardHtml = generateModernPost(completeData);
                 const card = createElementFromHTML(cardHtml);
+                if (!card) continue;
                 container.appendChild(card);
-                fixMissingImageDimensions(card);
-                applyFaviconsToMessageLinks(card);
-                wrapImagesWithDimensions(card);
-                attachTips(card, completeData);
-                try {
-                    hydrateSocialEmbeds(card);
-                } catch (e) {
-                    console.warn('[PostsModule] Social embed hydration skipped:', e);
-                }
-                try {
-                    hydrateLiteEmbeds(card);
-                } catch (e) {
-                    console.warn('[PostsModule] Lite embed hydration skipped:', e);
-                }
+                postProcessCard(card, completeData);
             }
             attachEventHandlers();
             initQuotesAndSpoilers();
@@ -5011,8 +5308,7 @@ function deriveRankFromTitles(titles, postCount) {
         if (Number.isFinite(threshold) && postCount >= threshold) match = t;
         else break;
     }
-    const tmp = document.createElement('div');
-    tmp.innerHTML = match.pips || '';
+    const tmp = parseInertHTML(match.pips || '').content;
     const iconEl = tmp.querySelector('i');
     const labelEl = tmp.querySelector('span');
     const iconClass = iconEl
@@ -5024,8 +5320,7 @@ function deriveRankFromTitles(titles, postCount) {
 
 function extractEditInfoFromContent(html) {
     if (!html || typeof html !== 'string') return null;
-    const tmp = document.createElement('div');
-    tmp.innerHTML = html;
+    const tmp = parseInertHTML(html).content;
     const editSpan = tmp.querySelector('.edit');
     if (!editSpan) return null;
 
@@ -5339,7 +5634,7 @@ function hydrateIpFromLegacy(postsData, container) {
         if (st === 'lastpost' || st === 'last') {
             const probe = await fetchTopicPage(topicId, 0);
             const pages = probe && probe.info && probe.info.pages;
-            const perPage = (probe && probe.messages && probe.messages.length) || 15;
+            const perPage = (probe && probe.info && probe.info.per_page) || (probe && probe.messages && probe.messages.length) || 15;
             if (pages && pages > 1) return (pages - 1) * perPage;
             return 0;
         }
@@ -5388,14 +5683,13 @@ async function convertAllPostsViaApi() {
 const rawSt = urlParams.get('st') || '0';
 const postStartOffset = await resolveStOffset(topicId, rawSt);
 
+// Fetch viewer permissions in parallel with the topic payload instead of
+// serializing an extra round-trip after stale checks.
+const viewerContextPromise = resolveViewerContext();
+
 let topicData = await fetchTopicPage(topicId, postStartOffset);
     if (!topicData) return null;
 
-    // The legacy .post nodes are rendered by the server for this very request,
-    // so they are always current, while api.php can be served stale for minutes.
-    // If the two disagree (a new or deleted post, a newer edit marker), refetch
-    // once with a cache-buster instead of rendering outdated cards. Covers posts
-    // made from another device/tab and anything the session flag can't know about.
     if (isTopicDataStale(topicData)) {
         console.warn('[PostsModule] API data is behind the page — refetching fresh');
         try { if (globalThis.ForumApiPrefetch && globalThis.ForumApiPrefetch.markDirty) globalThis.ForumApiPrefetch.markDirty(); } catch (e) {}
@@ -5404,15 +5698,13 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
         if (fresh) topicData = fresh;
     }
 
-    const viewerContext = await resolveViewerContext();
-
-const mids = [...new Set(
-    topicData.messages
-        .map(m => m.user?.id)
-        .filter(id => id != null)
-        .map(String)
-)];
-    await fetchMultipleUsers(mids);
+    const mids = [...new Set(
+        topicData.messages
+            .map(m => m.user?.id)
+            .filter(id => id != null)
+            .map(String)
+    )];
+    const [viewerContext] = await Promise.all([viewerContextPromise, fetchMultipleUsers(mids)]);
 
     const container = getPostsContainer();
     setSanitizedHTML(container, '');
@@ -5422,7 +5714,7 @@ const mids = [...new Set(
     try { convertPoll(); } catch (e) { console.warn('[PostsModule] Poll convert failed:', e); }
 
     const postsData = [];
-    const cards = [];
+    const cardsByPostId = new Map();
 
     for (let i = 0; i < topicData.messages.length; i++) {
         const message = topicData.messages[i];
@@ -5440,18 +5732,9 @@ const mids = [...new Set(
         const card = createElementFromHTML(cardHtml);
         if (!card) continue;
         container.appendChild(card);
-        cards.push(card);
+        cardsByPostId.set(data.postId, card);
 
-        // API content never went through twemoji's initial body pass, so swap
-        // emoticons / Unicode emoji now instead of waiting for the low-priority
-        // observer (no flash, and later steps see .twemoji and skip them).
-        applyEmojiNow(card);
-        fixMissingImageDimensions(card);
-        applyFaviconsToMessageLinks(card);
-        wrapImagesWithDimensions(card);
-        attachTips(card, data);
-        try { hydrateSocialEmbeds(card); } catch (e) {}
-        try { hydrateLiteEmbeds(card);   } catch (e) {}
+        postProcessCard(card, data, { applyEmoji: true });
     }
 
     attachEventHandlers();
@@ -5461,10 +5744,13 @@ const mids = [...new Set(
     setTimeout(fixBrokenWeservImages, 300);
     stripLegacyEntryAnchors();
 
-        if (postsData.some(d => d.availableActions._needsDomSync)) {
+    if (postsData.some(d => d.availableActions._needsDomSync)) {
         const needsSync = new Map();
-        postsData.forEach((d, i) => {
-            if (d.availableActions._needsDomSync) needsSync.set(d.postId, cards[i]);
+        postsData.forEach(d => {
+            if (d.availableActions._needsDomSync) {
+                const card = cardsByPostId.get(d.postId);
+                if (card) needsSync.set(d.postId, card);
+            }
         });
 
         // Prime: legacy posts already in the DOM get their buttons
@@ -5589,13 +5875,10 @@ const postStartOffset = (() => {
             }
 
             const blogArticles = document.querySelectorAll('.blog .article');
-            let blogCount = 0;
+            const blogItems = [];
             const allMids = [];
             for (const articleLi of blogArticles) {
                 const blogData = getBlogArticleData(articleLi);
-                                // Override the broken DOM-scraped date with the exact ISO
-                // from ?f=. Topic ID comes from the `a<id>` class on the
-                // <li> (matches the title link's ?t=<id> target).
                 if (blogDateMap) {
                     const clsMatch = (articleLi.className || '').match(/\ba(\d+)\b/);
                     const topicId = clsMatch && clsMatch[1];
@@ -5612,25 +5895,17 @@ const postStartOffset = (() => {
                 }
                 if (blogData.postId && convertedPostIds.has(blogData.postId)) continue;
                 if (blogData.mid) allMids.push(blogData.mid);
-                await fetchMultipleUsers(allMids);
+                blogItems.push(blogData);
+            }
+            if (allMids.length) await fetchMultipleUsers(allMids);
+            let blogCount = 0;
+            for (const blogData of blogItems) {
                 const apiUser = blogData.mid ? userDataCache.get(blogData.mid) : null;
                 const blogCardHtml = generateBlogPost(blogData, apiUser);
                 const blogCard = createElementFromHTML(blogCardHtml);
+                if (!blogCard) continue;
                 container.appendChild(blogCard);
-                fixMissingImageDimensions(blogCard);
-                applyFaviconsToMessageLinks(blogCard);
-                wrapImagesWithDimensions(blogCard);
-                attachTips(blogCard, { ...blogData, apiUser });
-                try {
-                    hydrateSocialEmbeds(blogCard);
-                } catch (e) {
-                    console.warn('[PostsModule] Social embed hydration skipped (blog):', e);
-                }
-                try {
-                    hydrateLiteEmbeds(blogCard);
-                } catch (e) {
-                    console.warn('[PostsModule] Lite embed hydration skipped (blog):', e);
-                }
+                postProcessCard(blogCard, { ...blogData, apiUser }, { label: 'blog' });
                 if (blogData.postId) convertedPostIds.add(blogData.postId);
                 blogCount++;
             }
@@ -5696,21 +5971,9 @@ const postStartOffset = (() => {
                 const completeData = { ...data, apiUser, postNumber: postStartOffset + i + 1 + blogCount };
                 const cardHtml = generateModernPost(completeData);
                 const card = createElementFromHTML(cardHtml);
+                if (!card) continue;
                 container.appendChild(card);
-                fixMissingImageDimensions(card);
-                applyFaviconsToMessageLinks(card);
-                wrapImagesWithDimensions(card);
-                attachTips(card, completeData);
-                try {
-                    hydrateSocialEmbeds(card);
-                } catch (e) {
-                    console.warn('[PostsModule] Social embed hydration skipped:', e);
-                }
-                try {
-                    hydrateLiteEmbeds(card);
-                } catch (e) {
-                    console.warn('[PostsModule] Lite embed hydration skipped:', e);
-                }
+                postProcessCard(card, completeData);
             }
             attachEventHandlers();
             initQuotesAndSpoilers();
@@ -5764,23 +6027,9 @@ const postStartOffset = (() => {
             }
             const relativeTime = postDate ? getRelativeTimeString(postDate) : 'Recently';
             const contentDiv = li.querySelector('.color.Item');
-            let contentHtml = '';
-            if (contentDiv) {
-                const clone = contentDiv.cloneNode(true);
-                clone.querySelector('.signature')?.remove();
-                clone.querySelector('.edit')?.remove();
-                contentHtml = transformEmbeddedLinks(clone.innerHTML);
-                contentHtml = transformLegacyVideos(contentHtml);
-                contentHtml = transformLegacyQuotesAndSpoilers(contentHtml);
-                contentHtml = transformLegacyAttachments(contentHtml);
-                contentHtml = transformLegacyCodeBlocks(contentHtml);
-                contentHtml = transformLegacyIframes(contentHtml);
-                contentHtml = transformLiteEmbeds(contentHtml);
-                contentHtml = transformLegacySocialEmbeds(contentHtml);
-                contentHtml = transformUserTags(contentHtml);
-                contentHtml = transformNSFWTags(contentHtml);
-                contentHtml = paragraphizeHtml(contentHtml);
-            }
+            const contentHtml = contentDiv
+                ? transformContentPipeline(contentDiv, { removeEmptyParagraphs: true })
+                : '';
             postsData.push({
                 postId: 'summary_' + i, mid, username, groupText: groupName, contentHtml,
                 relativeTime, postDate, isSummary: true, hideActions: true, hideFooter: true,
@@ -5796,21 +6045,9 @@ const postStartOffset = (() => {
             const completeData = { ...data, apiUser };
             const cardHtml = generateModernPost(completeData);
             const card = createElementFromHTML(cardHtml);
+            if (!card) continue;
             container.appendChild(card);
-            fixMissingImageDimensions(card);
-            applyFaviconsToMessageLinks(card);
-            wrapImagesWithDimensions(card);
-            attachTips(card, completeData);
-            try {
-                hydrateSocialEmbeds(card);
-            } catch (e) {
-                console.warn('[PostsModule] Social embed hydration skipped:', e);
-            }
-            try {
-                hydrateLiteEmbeds(card);
-            } catch (e) {
-                console.warn('[PostsModule] Lite embed hydration skipped:', e);
-            }
+            postProcessCard(card, completeData);
         }
         initQuotesAndSpoilers();
         whenTippyReady(function () { autoTippyFromTitle(container); });
@@ -5898,15 +6135,14 @@ const postStartOffset = (() => {
             // retargets the scroll. The fresh-load case is handled by
             // scrollToHashAfterBuild inside convertAllPosts / convertMessages.
             //
-            // Note: the container is #posts-container (CONFIG.CONTAINER_ID),
-            // not #modern-posts-container. getPostsContainer resolves it
-            // (creating it if needed) — the previous getElementById call
-            // looked for an id getPostsContainer never creates, so in-page
-            // hash changes were a silent no-op.
-                        window.addEventListener('hashchange', function () {
+            // Note: getPostsContainer resolves CONFIG.CONTAINER_ID
+            // (#modern-posts-container), creating it if needed.
+            if (hashChangeController) hashChangeController.abort();
+            hashChangeController = new AbortController();
+            window.addEventListener('hashchange', function () {
                 var container = getPostsContainer();
                 if (container) scrollToHashAfterBuild(container);
-            });
+            }, { signal: hashChangeController.signal });
 
             // Keep relative timestamps fresh ("2 minutes ago" stays honest
             // as time passes). 60s tick is imperceptible for anything older
@@ -5951,17 +6187,55 @@ const postStartOffset = (() => {
             forceCacheBust: function () {
     _forceBustOnNextFetch = true;
 },
-                reset: function () {
+        reset: function () {
             convertedPostIds.clear();
             postReactions.clear();
             userDataCache.clear();
+            userDataInFlight.clear();
+            faviconCache.clear();
+            _socialHydrationCache.clear();
+            _liteEmbedCache.clear();
+            _viewerContextPromise = null;
+            currentAbortController?.abort();
+            currentAbortController = null;
+            conversionInProgress = false;
+            conversionPending = false;
+            _forceBustOnNextFetch = false;
             isInitialized = false;
+            if (eventHandlersController) {
+                eventHandlersController.abort();
+                eventHandlersController = null;
+            }
+            if (hashChangeController) {
+                hashChangeController.abort();
+                hashChangeController = null;
+            }
+            eventsAttached = false;
+            if (tooltipObserver) {
+                tooltipObserver.disconnect();
+                tooltipObserver = null;
+            }
+            if (tippyPollTimer) {
+                clearInterval(tippyPollTimer);
+                tippyPollTimer = null;
+                tippyReadyCallbacks = [];
+            }
+            if (_lgWaitTimer) {
+                clearTimeout(_lgWaitTimer);
+                _lgWaitTimer = null;
+                _lgWaitStartedAt = 0;
+            }
+            if (_lgInitTimer) {
+                clearTimeout(_lgInitTimer);
+                _lgInitTimer = null;
+                _lgInitStartedAt = 0;
+            }
             if (activePopup) {
                 activePopup.remove();
                 activePopup = null;
                 document.removeEventListener('click', activePopupClickHandler);
             }
-            if (_relativeTimeTicker) {                       // ← add this block
+            if (_relativeTimeTicker) {
                 clearInterval(_relativeTimeTicker);
                 _relativeTimeTicker = null;
             }
