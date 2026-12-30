@@ -1,36 +1,59 @@
 (function () {
     'use strict';
 
+    var wrappedCount = 0;
+
     function isExactContainer(el) {
         return !!(el && el.nodeType === 1 && el.classList &&
             el.classList.length === 1 && el.classList.contains('container'));
     }
 
-    function wrapTagsInHtml(html) {
-        return String(html).replace(/<(img|iframe)\b[^>]*>(?:<\/\1>)?/gi, function (match) {
-            return '<template data-trap="html">' + match + '</template>';
-        });
+    function wrapContainer(el) {
+        if (!isExactContainer(el) || !el.parentNode) return;
+        if (el.parentNode.tagName === 'TEMPLATE') return;
+
+        var tpl = document.createElement('template');
+        tpl.setAttribute('data-container-template', '1');
+        el.parentNode.replaceChild(tpl, el);
+        tpl.content.appendChild(el);
+        wrappedCount++;
     }
 
-    var origInsertAdjacentHTML = Element.prototype.insertAdjacentHTML;
-    Element.prototype.insertAdjacentHTML = function (position, text) {
-        if ((position === 'beforeend' || position === 'afterbegin') && isExactContainer(this)) {
-            text = wrapTagsInHtml(text);
+    function sweep(root) {
+        if (!root || !root.querySelectorAll) return;
+        var list = root.querySelectorAll('.container');
+        for (var i = 0; i < list.length; i++) {
+            wrapContainer(list[i]);
         }
-        return origInsertAdjacentHTML.call(this, position, text);
-    };
-
-    var desc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
-    if (desc && desc.set) {
-        Object.defineProperty(Element.prototype, 'innerHTML', {
-            get: desc.get,
-            configurable: true,
-            set: function (value) {
-                if (isExactContainer(this)) {
-                    value = wrapTagsInHtml(value);
-                }
-                return desc.set.call(this, value);
-            }
-        });
     }
+
+    var obs = new MutationObserver(function (mutations) {
+        for (var i = 0; i < mutations.length; i++) {
+            var added = mutations[i].addedNodes;
+            for (var j = 0; j < added.length; j++) {
+                var node = added[j];
+                if (node.nodeType !== 1) continue;
+                if (isExactContainer(node)) {
+                    wrapContainer(node);
+                } else {
+                    sweep(node);
+                }
+            }
+        }
+    });
+
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', function () { sweep(document); });
+    } else {
+        sweep(document);
+    }
+
+    window.__containerTemplateStats = function () {
+        return {
+            wrappedCount: wrappedCount,
+            templatesInDom: document.querySelectorAll('template[data-container-template="1"]').length
+        };
+    };
 })();
