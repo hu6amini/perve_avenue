@@ -1108,12 +1108,6 @@ function postProcessPreviewContent(el) {
     });
 }
 
-    function getSignatureHtml($post) {
-        const signature = $post.querySelector('.signature');
-        if (!signature) return '';
-        return paragraphizeHtml(signature.innerHTML);
-    }
-
     function getEditInfo($post) {
         const editSpan = $post.querySelector('.edit');
         if (!editSpan) return null;
