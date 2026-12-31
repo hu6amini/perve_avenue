@@ -4741,38 +4741,6 @@ function transformLegacyAttachments(htmlContent) {
     // POLL CONVERSION
     // ============================================================================
 
-        function convertPoll() {
-        if (document.body.id !== 'topic') return;
-        const legacyPoll = document.querySelector('div.poll');
-        if (!legacyPoll) return;
-
-        // Self-consistent idempotency check: skip only if a modern poll
-        // already exists in the container. When the container is wiped
-        // by a re-conversion (setSanitizedHTML(container, '')), the
-        // modern poll goes with it, so this correctly triggers a fresh
-        // conversion on the next pass. Replaces the old dataset.converted
-        // marker, which outlived the container wipe and caused the poll
-        // to vanish after any observer-driven re-conversion.
-        const container = getPostsContainer();
-        if (container.querySelector('.modern-poll')) return;
-
-        const pollData = parseLegacyPoll(legacyPoll);
-        if (!pollData) return;
-
-        const modernHtml = buildModernPoll(pollData);
-        const modernPoll = createElementFromHTML(modernHtml);
-        if (!modernPoll) return;
-
-        const firstPost = container.querySelector('.post-card');
-        if (firstPost) {
-            container.insertBefore(modernPoll, firstPost);
-        } else {
-            container.prepend(modernPoll);
-        }
-
-        attachPollHandlers(modernPoll, legacyPoll, pollData);
-    }
-
 function attachPollHandlers(modernPoll, legacyPoll, pollData) {
     const form = pollData.form;
     if (!form) return;
@@ -5609,8 +5577,6 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
     convertedPostIds.clear();
     postReactions.clear();
 
-    try { convertPoll(); } catch (e) { console.warn('[PostsModule] Poll convert failed:', e); }
-
     const postsData = [];
     const cardsByPostId = new Map();
     const topicSignatureMap = new Map();
@@ -5707,7 +5673,7 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
                     return;
                 }
             }
-            await convertAllPostsLegacy();
+            console.warn('[PostsModule] API conversion unavailable or disabled; skipping legacy fallback.');
         } catch (err) {
             console.error('[PostsModule] Conversion error:', err);
         } finally {
