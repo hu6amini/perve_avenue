@@ -5670,6 +5670,32 @@ function buildModernPollHtml(pollData) {
     `;
 }
 
+function renderApiPollIntoContainer(container, apiPoll, legacyForm) {
+    if (!container || !apiPoll || container.querySelector('.modern-poll')) return false;
+
+    const html = buildModernPollHtml(apiPoll);
+    const pollEl = createElementFromHTML(html);
+    if (!pollEl) return false;
+
+    const firstPost = container.querySelector('.post-card');
+    if (firstPost) {
+        container.insertBefore(pollEl, firstPost);
+    } else {
+        container.prepend(pollEl);
+    }
+
+    if (legacyForm) {
+        // Adapt the API poll shape to the fields attachPollHandlers reads
+        // (form, plus submit/nullvote/delvote forwarding).
+        attachPollHandlers(pollEl, legacyForm.querySelector('div.poll') || legacyForm, {
+            form: legacyForm,
+            state: apiPoll.isClosed ? 'results' : (apiPoll.hasVoted ? 'voted' : 'vote')
+        });
+    }
+
+    return true;
+}
+
 function syncActionVisibilityFromLegacy(modernCard, postId) {
     const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + postId);
     if (!legacyPost) return false;
@@ -5825,6 +5851,18 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
         cardsByPostId.set(data.postId, card);
 
         postProcessCard(card, data, { applyEmoji: true });
+    }
+
+    try {
+        const apiPoll = parseApiPoll(topicData);
+        const renderedApiPoll = apiPoll
+            ? renderApiPollIntoContainer(container, apiPoll, legacyPollForm)
+            : false;
+        if (!renderedApiPoll) {
+            convertPoll();
+        }
+    } catch (e) {
+        console.warn('[PostsModule] Poll convert failed:', e);
     }
 
     attachEventHandlers();
