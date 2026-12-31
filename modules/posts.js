@@ -1592,7 +1592,7 @@ function postProcessPreviewContent(el) {
         }
 
         const editHtml = buildEditHtml(data.editInfo);
-        const likeButton = buildLikeButtonHtml(data.postId, data.likes);
+        const likeButton = buildLikeButtonHtml(data.postId, data.likes, data.isLiked);
         const reactionsHtml = generateReactionButtons({ postId: data.postId, hasReactions: data.hasReactions, reactionCount: data.reactionCount, reactions: data.reactions });
 
         let actionsHtml = '';
@@ -3363,7 +3363,7 @@ emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
         }
 
         const likeButton = (!data.hideFooter && !data.isMessage)
-            ? buildLikeButtonHtml(data.postId, data.likes)
+            ? buildLikeButtonHtml(data.postId, data.likes, data.isLiked)
             : '';
 
         let reactionsHtml = '';
@@ -3433,7 +3433,7 @@ emojiItem.setAttribute('aria-label', emoji.alt || emoji.name);
             '<div class="post-content"><div class="post-message">' + data.contentHtml + editHtml + '</div>' + signatureHtml + '</div>' +
             footerHtml + '</article>';
     }
-
+    
     // ============================================================================
     // FAVICON INJECTION
     // ============================================================================
@@ -5601,30 +5601,29 @@ function hydrateIpFromLegacy(postsData, container) {
 }
 
 function isTopicDataStale(topicData) {
-    const legacy = document.querySelectorAll('.post[id^="ee"]');
-    if (legacy.length === 0 || !topicData || !Array.isArray(topicData.messages)) return false;
-    if (document.body.id === 'blog' && legacy.length === 0) return false;
+        const legacy = document.querySelectorAll('.post[id^="ee"]');
+        if (legacy.length === 0 || !topicData || !Array.isArray(topicData.messages)) return false;
 
-    const norm = function (t) { return String(t || '').replace(/\s+/g, ' ').trim(); };
-    const apiIds = new Set(topicData.messages.map(function (m) { return String(m.id); }));
-    const legacyIds = new Set();
-    legacy.forEach(function (el) { legacyIds.add(el.id.slice(2)); });
+        const norm = function (t) { return String(t || '').replace(/\s+/g, ' ').trim(); };
+        const apiIds = new Set(topicData.messages.map(function (m) { return String(m.id); }));
+        const legacyIds = new Set();
+        legacy.forEach(function (el) { legacyIds.add(el.id.slice(2)); });
 
-    // A post the page has but the API doesn't (new), or the reverse (deleted).
-    for (const id of legacyIds) if (!apiIds.has(id)) return true;
-    for (const id of apiIds) if (!legacyIds.has(id)) return true;
+        // A post the page has but the API doesn't (new), or the reverse (deleted).
+        for (const id of legacyIds) if (!apiIds.has(id)) return true;
+        for (const id of apiIds) if (!legacyIds.has(id)) return true;
 
-    // Same posts, but edited since the API copy was made.
-    for (const msg of topicData.messages) {
-        const el = document.getElementById('ee' + msg.id);
-        const legacyEdit = el && el.querySelector('.edit');
-        if (!legacyEdit) continue;
-        const m = String(msg.content || '').match(/<span class="edit">([\s\S]*?)<\/span>/);
-        const apiEdit = m ? norm(m[1].replace(/<[^>]*>/g, '')) : '';
-        if (norm(legacyEdit.textContent) !== apiEdit) return true;
+        // Same posts, but edited since the API copy was made.
+        for (const msg of topicData.messages) {
+            const el = document.getElementById('ee' + msg.id);
+            const legacyEdit = el && el.querySelector('.edit');
+            if (!legacyEdit) continue;
+            const m = String(msg.content || '').match(/<span class="edit">([\s\S]*?)<\/span>/);
+            const apiEdit = m ? norm(m[1].replace(/<[^>]*>/g, '')) : '';
+            if (norm(legacyEdit.textContent) !== apiEdit) return true;
+        }
+        return false;
     }
-    return false;
-}
 
 async function convertAllPostsViaApi() {
     if (document.body.id !== 'topic' && document.body.id !== 'blog') return null;
