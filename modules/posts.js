@@ -5586,6 +5586,90 @@ async function fetchTopicPage(topicId, st) {
     }
 }
 
+function parseApiPoll(topicData) {
+    const poll = topicData && topicData.poll;
+    if (!poll || !Array.isArray(poll.choices) || poll.choices.length === 0) {
+        return null;
+    }
+
+    const totalVotes = Number(poll.total_votes) || 0;
+    const myVotes = new Set(
+        Array.isArray(poll.my_votes) ? poll.my_votes.map(v => String(v)) : []
+    );
+    const isClosed = Boolean(poll.closed) || String(poll.state || '').toLowerCase() === 'closed';
+    const maxVotes = Number(poll.max_votes) || 0;
+    const isMulti = maxVotes > 1;
+
+    const choices = poll.choices.map((item, idx) => {
+        const id = item.id !== undefined ? String(item.id) : String(idx);
+        const votes = Number(item.votes) || 0;
+        const pct = totalVotes > 0 ? Math.round((votes / totalVotes) * 1000) / 10 : 0;
+        return {
+            id,
+            label: String(item.choice ?? ''),
+            votes,
+            pct,
+            selected: myVotes.has(id)
+        };
+    });
+
+    return {
+        title: String(poll.title || 'Poll'),
+        choices,
+        totalVotes,
+        isClosed,
+        isMulti,
+        maxVotes,
+        canDeleteVote: Boolean(poll.del) && myVotes.size > 0,
+        hasVoted: myVotes.size > 0,
+        isPublic: Boolean(poll.public)
+    };
+}
+
+function buildModernPollHtml(pollData) {
+    const inputType = pollData.isMulti ? 'checkbox' : 'radio';
+    const canVote = !pollData.isClosed && !pollData.hasVoted;
+
+    const rowsHtml = pollData.choices.map(c => {
+        const inputHtml = canVote
+            ? `<label class="poll-choice-label">
+                   <input type="${inputType}" name="poll_vote" value="${escapeHtml(c.id)}">
+                   <span>${escapeHtml(c.label)}</span>
+               </label>`
+            : `<div class="poll-choice-row${c.selected ? ' is-selected' : ''}">
+                   <span class="poll-choice-label">${escapeHtml(c.label)}${c.selected ? ' ✓' : ''}</span>
+                   <span class="poll-choice-meta">${c.votes} (${c.pct}%)</span>
+               </div>`;
+
+        return `
+            <li class="poll-choice" data-choice-id="${escapeHtml(c.id)}">
+                ${inputHtml}
+                <div class="poll-bar"><div class="poll-bar-fill" style="width:${c.pct}%"></div></div>
+            </li>
+        `;
+    }).join('');
+
+    const actions = [];
+    if (canVote) {
+        actions.push('<button type="button" class="poll-btn poll-btn-vote" data-poll-action="vote">Vote</button>');
+        actions.push('<button type="button" class="poll-btn poll-btn-null" data-poll-action="nullvote">View results (null vote)</button>');
+    }
+    if (pollData.canDeleteVote) {
+        actions.push('<button type="button" class="poll-btn poll-btn-del" data-poll-action="delvote">Remove vote</button>');
+    }
+
+    return `
+        <section class="modern-poll" data-poll-state="${pollData.isClosed ? 'closed' : 'open'}">
+            <header class="poll-header">
+                <h3 class="poll-title">${escapeHtml(pollData.title)}</h3>
+                <span class="poll-total">${pollData.totalVotes} vote${pollData.totalVotes === 1 ? '' : 's'}</span>
+            </header>
+            <ul class="poll-choices">${rowsHtml}</ul>
+            ${actions.length ? `<div class="poll-actions">${actions.join('')}</div>` : ''}
+        </section>
+    `;
+}
+
 function syncActionVisibilityFromLegacy(modernCard, postId) {
     const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + postId);
     if (!legacyPost) return false;
@@ -5709,6 +5793,8 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
     const [viewerContext] = await Promise.all([viewerContextPromise, fetchMultipleUsers(mids)]);
 
     const container = getPostsContainer();
+    const legacyPollEl = document.querySelector('div.poll');
+    const legacyPollForm = legacyPollEl ? legacyPollEl.closest('form') : null;
     setSanitizedHTML(container, '');
     convertedPostIds.clear();
     postReactions.clear();
