@@ -5424,7 +5424,7 @@ function buildModernPollHtml(pollData) {
     if (pollData.canDeleteVote) {
         actions.push('<button type="button" class="poll-btn delete cancel-vote-btn"><i class="fa-regular fa-trash-can" aria-hidden="true"></i>Remove vote</button>');
     }
-    actions.push('<button type="button" class="poll-btn secondary refresh-poll-btn" title="Refresh poll"><i class="fa-regular fa-rotate-right" aria-hidden="true"></i></button>');
+    actions.push('<button type="button" class="poll-btn secondary refresh-poll-btn" title="Refresh poll"><i class="fa-regular fa-arrow-rotate-right" aria-hidden="true"></i></button>');
 
     const totalLabel = `${pollData.totalVotes} vote${pollData.totalVotes === 1 ? '' : 's'}`;
 
