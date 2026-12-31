@@ -5381,43 +5381,65 @@ function parseApiPoll(topicData) {
 function buildModernPollHtml(pollData) {
     const inputType = pollData.isMulti ? 'checkbox' : 'radio';
     const canVote = !pollData.isClosed && !pollData.hasVoted;
+    const maxVotes = pollData.choices.reduce((m, c) => Math.max(m, c.votes), 0);
 
     const rowsHtml = pollData.choices.map(c => {
-        const inputHtml = canVote
-            ? `<label class="poll-choice-label">
-                   <input type="${inputType}" name="poll_vote" value="${escapeHtml(c.id)}">
+        const isMax = pollData.totalVotes > 0 && c.votes === maxVotes;
+        const classes = [
+            'poll-choice',
+            c.selected ? 'selected' : '',
+            isMax ? 'max' : ''
+        ].filter(Boolean).join(' ');
+
+        const labelHtml = canVote
+            ? `<label class="choice-label">
+                   <input type="${inputType}" class="choice-radio" name="poll_vote" value="${escapeHtml(c.id)}">
                    <span>${escapeHtml(c.label)}</span>
                </label>`
-            : `<div class="poll-choice-row${c.selected ? ' is-selected' : ''}">
-                   <span class="poll-choice-label">${escapeHtml(c.label)}${c.selected ? ' ✓' : ''}</span>
-                   <span class="poll-choice-meta">${c.votes} (${c.pct}%)</span>
-               </div>`;
+            : `<span class="choice-label">${escapeHtml(c.label)}${c.selected ? ' <strong>(your vote)</strong>' : ''}</span>`;
 
         return `
-            <li class="poll-choice" data-choice-id="${escapeHtml(c.id)}">
-                ${inputHtml}
-                <div class="poll-bar"><div class="poll-bar-fill" style="width:${c.pct}%"></div></div>
-            </li>
+            <div class="${classes}" data-choice-id="${escapeHtml(c.id)}">
+                ${labelHtml}
+                <div class="choice-stats">
+                    <span class="choice-percentage">${c.pct}%</span>
+                    <div class="choice-bar"><div class="choice-fill" style="width:${c.pct}%"></div></div>
+                    <span class="choice-votes">${c.votes}</span>
+                </div>
+            </div>
         `;
     }).join('');
 
+    const statusText = pollData.isClosed
+        ? 'Poll closed'
+        : (pollData.hasVoted
+            ? `You voted for <strong>${escapeHtml(pollData.choices.filter(c => c.selected).map(c => c.label).join(', ') || 'a choice')}</strong>`
+            : (pollData.isMulti ? `Select up to ${pollData.maxVotes} choices` : 'Select an option'));
+
     const actions = [];
     if (canVote) {
-        actions.push('<button type="button" class="poll-btn poll-btn-vote" data-poll-action="vote">Vote</button>');
-        actions.push('<button type="button" class="poll-btn poll-btn-null" data-poll-action="nullvote">View results (null vote)</button>');
+        actions.push('<button type="button" class="poll-btn vote-btn"><i class="fa-regular fa-check-to-slot" aria-hidden="true"></i>Vote</button>');
+        actions.push('<button type="button" class="poll-btn secondary view-results-btn"><i class="fa-regular fa-chart-simple" aria-hidden="true"></i>View results</button>');
     }
     if (pollData.canDeleteVote) {
-        actions.push('<button type="button" class="poll-btn poll-btn-del" data-poll-action="delvote">Remove vote</button>');
+        actions.push('<button type="button" class="poll-btn delete cancel-vote-btn"><i class="fa-regular fa-trash-can" aria-hidden="true"></i>Remove vote</button>');
     }
+    actions.push('<button type="button" class="poll-btn secondary refresh-poll-btn" title="Refresh poll"><i class="fa-regular fa-rotate-right" aria-hidden="true"></i></button>');
+
+    const totalLabel = `${pollData.totalVotes} vote${pollData.totalVotes === 1 ? '' : 's'}`;
 
     return `
         <section class="modern-poll" data-poll-state="${pollData.isClosed ? 'closed' : 'open'}">
             <header class="poll-header">
+                <div class="poll-icon"><i class="fa-regular fa-square-poll-vertical" aria-hidden="true"></i></div>
                 <h3 class="poll-title">${escapeHtml(pollData.title)}</h3>
-                <span class="poll-total">${pollData.totalVotes} vote${pollData.totalVotes === 1 ? '' : 's'}</span>
+                <div class="poll-stats"><span>${totalLabel}</span></div>
             </header>
-            <ul class="poll-choices">${rowsHtml}</ul>
-            ${actions.length ? `<div class="poll-actions">${actions.join('')}</div>` : ''}
+            <div class="poll-choices">${rowsHtml}</div>
+            <footer class="poll-footer">
+                <p class="poll-message">${statusText}</p>
+                <div class="poll-actions">${actions.join('')}</div>
+            </footer>
         </section>
     `;
 }
