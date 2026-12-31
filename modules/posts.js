@@ -1560,12 +1560,13 @@ function postProcessPreviewContent(el) {
         return '<div class="post-edit-info"><i class="fa-regular fa-pen-to-square" aria-hidden="true"></i> Edited <time datetime="' + escapeHtml(isoEdit) + '" title="' + escapeHtml(titleEdit) + '">' + escapeHtml(editInfo.relative) + '</time></div>';
     }
 
-    function buildLikeButtonHtml(postId, likes) {
-        const safePid = escapeHtml(postId);
-        let html = '<button class="reaction-btn like-btn" aria-label="Like this post" data-pid="' + safePid + '"><i class="fa-regular fa-thumbs-up like-icon" aria-hidden="true"></i>';
-        if (likes > 0) html += '<span class="like-count like-count-display">' + escapeHtml(likes) + '</span>';
-        return html + '</button>';
-    }
+    function buildLikeButtonHtml(postId, likes, isLiked) {
+    const safePid = escapeHtml(postId);
+    const cls = 'reaction-btn like-btn' + (isLiked ? ' is-liked' : '');
+    let html = '<button class="' + cls + '" aria-label="Like this post" aria-pressed="' + (isLiked ? 'true' : 'false') + '" data-pid="' + safePid + '"><i class="fa-regular fa-thumbs-up like-icon" aria-hidden="true"></i>';
+    if (likes > 0) html += '<span class="like-count like-count-display">' + escapeHtml(likes) + '</span>';
+    return html + '</button>';
+   }
 
     function generateBlogPost(data, apiUser) {
         const user = apiUser || {};
@@ -3711,75 +3712,76 @@ function resolveFaviconUrl(domain) {
     overlay.addEventListener('click', function(e) { if (e.target === overlay) close(); });
 }
     function handleDelete(pid) {
-    if (document.body.id === 'msg') {
-        handleMessageDelete(pid);
-        return;
-    }
-    showConfirmDialog({
-        title: 'Delete post?',
-        message: 'This post will be permanently deleted. This action cannot be undone.',
-        confirmText: 'Delete',
-        icon: 'fa-regular fa-trash-can',
-        onConfirm: function() {
-            const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + pid);
-            const modernCard = document.querySelector('.post-card[data-original-id="' + CONFIG.POST_ID_PREFIX + pid + '"]');
-
-            if (legacyPost && modernCard) {
-                let done = false;
-                let obs = null;
-                let timer = null;
-                const finish = () => {
-                    if (done) return;
-                    done = true;
-                    if (obs) { obs.disconnect(); obs = null; }
-                    if (timer) { clearTimeout(timer); timer = null; }
-                    if (modernCard.parentNode) modernCard.remove();
-                };
-                const check = (mutations) => {
-                    if (done) return;
-                    if (!document.body.contains(legacyPost)) { finish(); return; }
-                    const attrChanged = !mutations || mutations.some(m => m.type === 'attributes');
-                    if (attrChanged && (legacyPost.classList.contains('hidden') || window.getComputedStyle(legacyPost).display === 'none')) {
-                        finish();
-                    }
-                };
-
-                if (globalThis.forumObserver && typeof globalThis.forumObserver.watchForRemoval === 'function') {
-                    globalThis.forumObserver.watchForRemoval(legacyPost, finish, { timeout: 5000 });
-                }
-                obs = new MutationObserver(check);
-                obs.observe(legacyPost, { attributes: true, attributeFilter: ['style', 'class'] });
-                const watchParent = legacyPost.parentNode || document.body;
-                obs.observe(watchParent, { childList: true, subtree: !legacyPost.parentNode });
-                timer = setTimeout(function() {
-                    check(null);
-                    if (obs) { obs.disconnect(); obs = null; }
-                    timer = null;
-                }, 5000);
-            }
-
-            // Suppress delete_post's internal confirm — the modern dialog
-            // has already asked. Restored in finally so an exception can't
-            // leave window.confirm permanently overridden.
-            const originalConfirm = window.confirm;
-            window.confirm = function() { return true; };
-            try {
-                if (typeof window.delete_post === 'function') {
-                    window.delete_post(pid);
-                } else if (legacyPost) {
-                    const deleteLink = legacyPost.querySelector(
-                        'a[onclick*="delete_post"], a[href*="delete_post"], .deletepost, a[href*="CODE=09"]'
-                    );
-                    if (deleteLink) deleteLink.click();
-                }
-            } catch (e) {
-                console.error('[PostsModule] Delete failed:', e);
-            } finally {
-                window.confirm = originalConfirm;
-            }
+        if (document.body.id === 'msg') {
+            handleMessageDelete(pid);
+            return;
         }
-    });
-}
+        showConfirmDialog({
+            title: 'Delete post?',
+            message: 'This post will be permanently deleted. This action cannot be undone.',
+            confirmText: 'Delete',
+            icon: 'fa-regular fa-trash-can',
+            onConfirm: function () {
+                const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + pid);
+                const modernCard = document.querySelector('.post-card[data-original-id="' + CONFIG.POST_ID_PREFIX + pid + '"]');
+
+                if (legacyPost && modernCard) {
+                    let done = false;
+                    let obs = null;
+                    let timer = null;
+                    const finish = () => {
+                        if (done) return;
+                        done = true;
+                        if (obs) { obs.disconnect(); obs = null; }
+                        if (timer) { clearTimeout(timer); timer = null; }
+                        if (modernCard.parentNode) modernCard.remove();
+                    };
+                    const check = (mutations) => {
+                        if (done) return;
+                        if (!document.body.contains(legacyPost)) { finish(); return; }
+                        const attrChanged = !mutations || mutations.some(m => m.type === 'attributes');
+                        if (attrChanged && (legacyPost.classList.contains('hidden') || window.getComputedStyle(legacyPost).display === 'none')) {
+                            finish();
+                        }
+                    };
+
+                    if (globalThis.forumObserver && typeof globalThis.forumObserver.watchForRemoval === 'function') {
+                        globalThis.forumObserver.watchForRemoval(legacyPost, finish, { timeout: 5000 });
+                    }
+                    obs = new MutationObserver(check);
+                    obs.observe(legacyPost, { attributes: true, attributeFilter: ['style', 'class'] });
+                    const watchParent = legacyPost.parentNode || document.body;
+                    obs.observe(watchParent, { childList: true, subtree: !legacyPost.parentNode });
+                    timer = setTimeout(function () {
+                        check(null);
+                        if (obs) { obs.disconnect(); obs = null; }
+                        timer = null;
+                    }, 5000);
+                }
+
+                // Suppress delete_post's internal confirm — the modern dialog
+                // has already asked. Restored in finally so an exception can't
+                // leave window.confirm permanently overridden.
+                const originalConfirm = window.confirm;
+                window.confirm = function () { return true; };
+                try {
+                    if (typeof window.delete_post === 'function') {
+                        window.delete_post(pid);
+                    } else if (legacyPost) {
+                        const deleteLink = legacyPost.querySelector(
+                            'a[onclick*="delete_post"], a[href*="delete_post"], .deletepost, a[href*="CODE=09"]'
+                        );
+                        if (deleteLink) deleteLink.click();
+                    }
+                } catch (e) {
+                    console.error('[PostsModule] Delete failed:', e);
+                } finally {
+                    window.confirm = originalConfirm;
+                }
+                invalidateTopicCache();
+            }
+        });
+    }
 
     function handleShare(pid, buttonElement) {
         const url = window.location.href.split('#')[0] + '#entry' + pid;
@@ -3853,7 +3855,11 @@ function resolveFaviconUrl(domain) {
                 if (pointsUpLink) pointsUpLink.click();
             }
         }
-        setTimeout(() => { refreshLikeDisplay(pid); refreshReactionDisplay(pid); }, CONFIG.REACTION_DELAY);
+        setTimeout(() => {
+    refreshLikeDisplay(pid);
+    refreshReactionDisplay(pid);
+    invalidateTopicCache();
+}, CONFIG.REACTION_DELAY);
     }
     function handleReact(pid, buttonElement) {
         createCustomReactionPopup(buttonElement, pid);
@@ -4742,92 +4748,94 @@ function transformLegacyAttachments(htmlContent) {
     // ============================================================================
 
 function attachPollHandlers(modernPoll, legacyPoll, pollData) {
-    const form = pollData.form;
-    if (!form) return;
+        const form = pollData.form;
+        if (!form) return;
 
-    function clickOriginalButton(name) {
-        const btn = form.querySelector(`input[type="submit"][name="${name}"]`);
-        if (btn) {
-            btn.click();
-        } else {
-            const input = document.createElement('input');
-            input.type = 'hidden';
-            input.name = name;
-            form.appendChild(input);
-            form.submit();
+        function clickOriginalButton(name) {
+            const btn = form.querySelector(`input[type="submit"][name="${name}"]`);
+            if (btn) {
+                btn.click();
+            } else {
+                const input = document.createElement('input');
+                input.type = 'hidden';
+                input.name = name;
+                form.appendChild(input);
+                form.submit();
+            }
         }
-    }
 
-    const voteBtn = modernPoll.querySelector('.vote-btn');
-    if (voteBtn) {
-        voteBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            const selectedRadio = modernPoll.querySelector('input[name="poll_vote"]:checked');
-            if (selectedRadio) {
-                const value = selectedRadio.value;
-                const originalRadio = form.querySelector(`input[name="poll_vote"][value="${value}"]`);
-                if (originalRadio) originalRadio.checked = true;
-            }
-            clickOriginalButton('submit');
+        const voteBtn = modernPoll.querySelector('.vote-btn');
+        if (voteBtn) {
+            voteBtn.addEventListener('click', function (e) {
+                e.preventDefault();
+                const selectedRadio = modernPoll.querySelector('input[name="poll_vote"]:checked');
+                if (selectedRadio) {
+                    const value = selectedRadio.value;
+                    const originalRadio = form.querySelector(`input[name="poll_vote"][value="${value}"]`);
+                    if (originalRadio) originalRadio.checked = true;
+                }
+                invalidateTopicCache();
+                clickOriginalButton('submit');
+            });
+        }
+
+        const viewResultsBtn = modernPoll.querySelector('.view-results-btn');
+        if (viewResultsBtn) {
+            viewResultsBtn.addEventListener('click', function (e) {
+                e.preventDefault();
+                clickOriginalButton('nullvote');
+            });
+        }
+
+        const refreshBtn = modernPoll.querySelector('.refresh-poll-btn');
+        if (refreshBtn) {
+            refreshBtn.addEventListener('click', function (e) {
+                e.preventDefault();
+                window.location.reload();
+            });
+        }
+
+        const cancelVoteBtn = modernPoll.querySelector('.cancel-vote-btn');
+        if (cancelVoteBtn) {
+            cancelVoteBtn.addEventListener('click', function (e) {
+                e.preventDefault();
+                invalidateTopicCache();
+                clickOriginalButton('delvote');
+            });
+        }
+
+        modernPoll.querySelectorAll('input.choice-radio').forEach(radio => {
+            radio.addEventListener('click', function (e) {
+                e.stopPropagation();
+            });
+        });
+
+        const choiceRows = modernPoll.querySelectorAll('.poll-choice');
+        choiceRows.forEach(row => {
+            row.addEventListener('click', function (e) {
+                if (e.target.closest('input, label')) return;
+                const radio = this.querySelector('input[type="radio"]');
+                if (radio && !radio.disabled) {
+                    radio.checked = true;
+                    choiceRows.forEach(r => r.classList.remove('selected'));
+                    this.classList.add('selected');
+                }
+            });
+        });
+
+        modernPoll.querySelectorAll('.choice-label').forEach(label => {
+            label.addEventListener('click', function (e) {
+                const row = this.closest('.poll-choice');
+                if (!row) return;
+                const radio = row.querySelector('input[type="radio"]');
+                if (radio && !radio.disabled) {
+                    radio.checked = true;
+                    choiceRows.forEach(r => r.classList.remove('selected'));
+                    row.classList.add('selected');
+                }
+            });
         });
     }
-
-    const viewResultsBtn = modernPoll.querySelector('.view-results-btn');
-    if (viewResultsBtn) {
-        viewResultsBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            clickOriginalButton('nullvote');
-        });
-    }
-
-    const refreshBtn = modernPoll.querySelector('.refresh-poll-btn');
-    if (refreshBtn) {
-        refreshBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            window.location.reload();
-        });
-    }
-
-    const cancelVoteBtn = modernPoll.querySelector('.cancel-vote-btn');
-    if (cancelVoteBtn) {
-        cancelVoteBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            clickOriginalButton('delvote');
-        });
-    }
-
-    modernPoll.querySelectorAll('input.choice-radio').forEach(radio => {
-        radio.addEventListener('click', function(e) {
-            e.stopPropagation();
-        });
-    });
-
-    const choiceRows = modernPoll.querySelectorAll('.poll-choice');
-    choiceRows.forEach(row => {
-        row.addEventListener('click', function(e) {
-            if (e.target.closest('input, label')) return;
-            const radio = this.querySelector('input[type="radio"]');
-            if (radio && !radio.disabled) {
-                radio.checked = true;
-                choiceRows.forEach(r => r.classList.remove('selected'));
-                this.classList.add('selected');
-            }
-        });
-    });
-
-    modernPoll.querySelectorAll('.choice-label').forEach(label => {
-        label.addEventListener('click', function(e) {
-            const row = this.closest('.poll-choice');
-            if (!row) return;
-            const radio = row.querySelector('input[type="radio"]');
-            if (radio && !radio.disabled) {
-                radio.checked = true;
-                choiceRows.forEach(r => r.classList.remove('selected'));
-                row.classList.add('selected');
-            }
-        });
-    });
-}
 
     // ============================================================================
     // POST-BUILD HASH NAVIGATION
@@ -4860,7 +4868,7 @@ function attachPollHandlers(modernPoll, legacyPoll, pollData) {
     //      above the target. Guarded so it only fires when the card
     //      is still roughly on screen (won't fight a manual scroll).
     // ============================================================================
-    function scrollToHashAfterBuild(container) {
+    function scrollToHashAfterBuild(container, topicData) {
         if (!container) return;
         var hash = window.location.hash;
         if (!hash || hash === '#') return;
@@ -4871,13 +4879,17 @@ function attachPollHandlers(modernPoll, legacyPoll, pollData) {
         if (/^entry\d+$/.test(id)) {
             target = document.getElementById(id);
         } else if (id === 'lastpost' || id === 'newpost') {
-            var legacyAnchor = document.querySelector('.post .anchor a[id="' + id + '"]');
-            if (!legacyAnchor) return;
-            var legacyPost = legacyAnchor.closest('.post');
-            if (!legacyPost) return;
-            var postId = (legacyPost.id || '').replace(/^ee/, '');
-            if (!postId) return;
-            target = document.getElementById('entry' + postId);
+            var apiTargetId = resolveApiHashTarget(hash, topicData);
+            if (apiTargetId) {
+                target = document.getElementById(apiTargetId);
+            }
+            if (!target) {
+                var legacyAnchor = document.querySelector('.post .anchor a[id="' + id + '"]');
+                var legacyPost = legacyAnchor && legacyAnchor.closest('.post');
+                var postId = (legacyPost?.id || '').replace(/^ee/, '');
+                if (postId) target = document.getElementById('entry' + postId);
+            }
+            if (!target) return;
         } else {
             return;
         }
@@ -4896,6 +4908,34 @@ function attachPollHandlers(modernPoll, legacyPoll, pollData) {
             if (onTarget) jump();
         }, 600);
     }
+
+    function parseApiIpField(rawIp) {
+    if (!rawIp || typeof rawIp !== 'string') return null;
+    const ipMatch = rawIp.match(/\b(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:]+:[0-9a-f:.]*)\b/i);
+    if (!ipMatch) return null;
+    const ip = ipMatch[0];
+    const hrefMatch = rawIp.match(/href=["']([^"']+)["']/i);
+    const rawHref = hrefMatch ? decodeHtmlEntities(hrefMatch[1]) : '';
+    const href = /^https?:\/\//i.test(rawHref)
+        ? rawHref
+        : 'https://apps.db.ripe.net/db-web-ui/#/query?searchtext=' + encodeURIComponent(ip);
+    return { ip, href };
+}
+
+function resolveApiHashTarget(hash, topicData) {
+    const msgs = Array.isArray(topicData?.messages) ? topicData.messages : [];
+    if (!msgs.length) return null;
+    if (hash === '#lastpost') {
+        const lastId = msgs[msgs.length - 1]?.id;
+        return lastId ? 'entry' + lastId : null;
+    }
+    if (hash === '#newpost') {
+        const unread = msgs.find(m => Number(m?.new_post) === 1 || Boolean(m?.info?.new_post));
+        const targetId = unread?.id || topicData?.info?.start_pid;
+        return targetId ? 'entry' + targetId : null;
+    }
+    return null;
+}
 
     // The modern card carries id="entry<postId>" on its inner <a>.
     // Legacy markup *also* carries <a id="entry<postId>"> inside
@@ -5223,13 +5263,22 @@ function buildPostDataFromApi({ message, topicData, apiUser, viewerContext, post
     const relativeTime = postDate ? getRelativeTimeString(postDate) : 'Recently';
 
     const likes = parseInt(points.points, 10) || 0;
+    const isLiked = Boolean(points.voted || points.cancel_code);
+    const apiIpInfo = parseApiIpField(message.ip);
 
-        const isBlogOp = document.body.id === 'blog'
+    const isBlogOp = document.body.id === 'blog'
         && Array.isArray(topicData.messages)
         && topicData.messages[0]
         && message.id === topicData.messages[0].id;
 
-const userId = user.id != null ? String(user.id) : null;
+    const userId = user.id != null ? String(user.id) : null;
+    const starterId = topicData?.starter?.id != null ? String(topicData.starter.id) : null;
+    const startPid = topicData?.info?.start_pid != null ? String(topicData.info.start_pid) : null;
+    const isOp = Boolean(
+        (starterId && userId && starterId === userId && postNumber === 1) ||
+        (startPid && String(message.id) === startPid)
+    );
+
     let rawSignature = typeof user.signature === 'string' ? user.signature : '';
 
     if (rawSignature.trim() && userId && topicSignatureMap) {
@@ -5242,7 +5291,7 @@ const userId = user.id != null ? String(user.id) : null;
 
     const data = {
         postId: String(message.id),
-        mid: user.id != null ? String(user.id) : null,
+        mid: userId,
         originalPost: null,
         // the API sends entity-encoded text ("Mormont&trade;"); decode once here so the
         // card, the letter avatar and its colour all work from the real name
@@ -5257,10 +5306,13 @@ const userId = user.id != null ? String(user.id) : null;
         signatureHtml: signatureHtml,
         editInfo: extractEditInfoFromContent(message.content || ''),
         likes,
+        isLiked,
+        cancelCode: points.cancel_code || null,
+        isOp,
         hasReactions: false,
         reactionCount: 0,
         reactions: [],
-        ipInfo: null,
+        ipInfo: apiIpInfo,
         relativeTime,
         postDate,
         availableActions: deriveAvailableActions({
@@ -5294,6 +5346,15 @@ const userId = user.id != null ? String(user.id) : null;
     }
 
     return data;
+}
+
+function invalidateTopicCache() {
+    _forceBustOnNextFetch = true;
+    try {
+        if (globalThis.ForumApiPrefetch && typeof globalThis.ForumApiPrefetch.markDirty === 'function') {
+            globalThis.ForumApiPrefetch.markDirty();
+        }
+    } catch (e) {}
 }
 
 async function fetchTopicPage(topicId, st) {
@@ -5491,14 +5552,18 @@ function hydrateReactionsFromLegacy(postIds) {
 function hydrateIpFromLegacy(postsData, container) {
     postsData.forEach(data => {
         if (!data.postId) return;
-        const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + data.postId);
-        if (!legacyPost) return;
-        const info = getPostIpInfo(legacyPost);
-        if (!info) return;
         const card = container.querySelector('.post-card[data-original-id="' + CONFIG.POST_ID_PREFIX + data.postId + '"]');
         if (!card) return;
         const footer = card.querySelector('.post-footer');
         if (!footer || footer.querySelector('.post-ip')) return;
+
+        // Prefer API-sourced IP if already present on data; only scrape DOM as fallback.
+        const info = data.ipInfo || (() => {
+            const legacyPost = document.getElementById(CONFIG.POST_ID_PREFIX + data.postId);
+            return legacyPost ? getPostIpInfo(legacyPost) : null;
+        })();
+        if (!info) return;
+
         const ipEl = createElementFromHTML(buildPostIpHtml(info));
         if (!ipEl) return;
         footer.appendChild(ipEl);
@@ -5538,6 +5603,7 @@ function hydrateIpFromLegacy(postsData, container) {
 function isTopicDataStale(topicData) {
     const legacy = document.querySelectorAll('.post[id^="ee"]');
     if (legacy.length === 0 || !topicData || !Array.isArray(topicData.messages)) return false;
+    if (document.body.id === 'blog' && legacy.length === 0) return false;
 
     const norm = function (t) { return String(t || '').replace(/\s+/g, ' ').trim(); };
     const apiIds = new Set(topicData.messages.map(function (m) { return String(m.id); }));
@@ -5678,7 +5744,7 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
 
     setTimeout(() => hydrateReactionsFromLegacy(postsData.map(d => d.postId)), 0);
     setTimeout(() => hydrateIpFromLegacy(postsData, container), 0);
-    setTimeout(() => scrollToHashAfterBuild(container), 100);
+    setTimeout(() => scrollToHashAfterBuild(container, topicData), 100);
 
     return { count: postsData.length, source: 'api' };
 }
