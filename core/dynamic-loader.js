@@ -314,11 +314,7 @@ whenBodyReady(() => {
                     loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@5f93a66a1f7466c9e5bca084f4b1c85c897235e8/modules/modern-chat.min.js")
                 ];
 
-                if (onPage(PAGE_GATES.mediaContent)) {
-                    enhTasks.push(
-                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@99795bee3dbb6aa888a08d2c09a835dda58f00a1/modules/posts.min.js")
-                    );
-                }
+
 
                 if (onPage(PAGE_GATES.editor)) {
                     enhTasks.push(
