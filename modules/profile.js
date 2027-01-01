@@ -128,6 +128,14 @@ var ProfileModule = (function (Utils) {
         return ta.value;
     }
 
+    function toPatesttSearchUrl(href) {
+        if (!href) return '';
+        return String(href).replace(
+            /^(https?:\/\/)msg\.forumcommunity\.net(?=\/|\?|$)/i,
+            '$1patestt.forumcommunity.net'
+        );
+    }
+
     // ---- Avatars: same logic and colours as the post cards (posts.js) --------
     // API avatar -> optimised image; no / default avatar -> a letter on a colour
     // hashed from the nickname, so a member looks identical in a post and here.
@@ -357,8 +365,14 @@ var ProfileModule = (function (Utils) {
             reactionsSent: parseCount(txt(root.querySelector('.st-emoji-profile-sent a'))),
             hasReactions: !!root.querySelector('.st-emoji-profile-received a, .st-emoji-profile-sent a'),
             pmHref: (function () { var a = root.querySelector('.profile-mp a[href]'); return a ? a.getAttribute('href') : ''; })(),
-            postsHref: (function () { var a = root.querySelector('a.member_posts[href]'); return a ? a.getAttribute('href') : ''; })(),
-            topicsHref: (function () { var a = root.querySelector('.profile-search a[href]'); return a ? a.getAttribute('href') : ''; })(),
+            postsHref: (function () {
+                var a = root.querySelector('a.member_posts[href]');
+                return toPatesttSearchUrl(a ? a.getAttribute('href') : '');
+            })(),
+            topicsHref: (function () {
+                var a = root.querySelector('.profile-search a[href]');
+                return toPatesttSearchUrl(a ? a.getAttribute('href') : '');
+            })(),
             canFriend: !!root.querySelector('form[name="addmem"]'),
             avatarEditHref: (function () { var a = root.querySelector('h2 > a[href*="UserCP"]'); return a ? a.getAttribute('href') : ''; })(),
             domAvatar: (function () {
