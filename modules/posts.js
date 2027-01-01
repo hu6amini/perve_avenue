@@ -5837,6 +5837,62 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
         console.log('[PostsModule] Summary conversion ready - ' + postsData.length + ' posts');
     }
 
+    function resolveMemberPostsMid(root) {
+        const params = new URLSearchParams(window.location.search);
+        const fromQuery = params.get('MID') || params.get('mid');
+        if (fromQuery && /^\d+$/.test(fromQuery)) return fromQuery;
+
+        const fromRootId = (root?.id || '').match(/^m(\d+)$/);
+        if (fromRootId) return fromRootId[1];
+
+        const nickLink = root?.querySelector('.nick a[href*="MID="]');
+        const fromLink = nickLink?.href?.match(/MID=(\d+)/);
+        return fromLink ? fromLink[1] : null;
+    }
+
+    async function fetchMemberPostsApi(mid, st, page) {
+        const params = new URLSearchParams({
+            member_posts: String(mid),
+            cookie: '1'
+        });
+        if (page != null && page > 0) {
+            params.set('page', String(page));
+        } else if (st != null && st > 0) {
+            params.set('st', String(st));
+        } else {
+            params.set('st', '0');
+        }
+
+        const url = '/api.php?' + params.toString();
+        const res = await fetch(url, {
+            credentials: 'same-origin',
+            cache: 'no-store'
+        });
+        if (!res.ok) {
+            throw new Error('HTTP ' + res.status + ' ' + res.statusText);
+        }
+        const data = await res.json();
+        if (!data || !Array.isArray(data.posts)) {
+            throw new Error('Invalid member_posts API payload');
+        }
+        return data;
+    }
+
+    function buildMemberPostLinksFromApi(post, forumId) {
+        const topicId = post?.topic?.id != null ? String(post.topic.id) : '';
+        const postId = post?.id != null ? String(post.id) : '';
+        const fId = post?.forum?.id != null ? String(post.forum.id) : (forumId ? String(forumId) : '');
+
+        const topicLink = topicId
+            ? '/?t=' + encodeURIComponent(topicId) + (postId ? '#entry' + encodeURIComponent(postId) : '')
+            : null;
+        const forumLink = fId
+            ? '/?f=' + encodeURIComponent(fId)
+            : null;
+
+        return { topicLink, forumLink };
+    }
+
     async function convertMemberPosts() {
         if (conversionInProgress) { conversionPending = true; return; }
         conversionInProgress = true;
@@ -5845,58 +5901,75 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
             const root = document.querySelector('.topic.member_posts');
             if (!root) return;
 
+            const mid = resolveMemberPostsMid(root);
+            if (!mid) {
+                console.warn('[PostsModule] Member posts API skipped: missing MID');
+                return;
+            }
+
+            const urlParams = new URLSearchParams(window.location.search);
+            const rawSt = urlParams.get('st');
+            const rawPage = urlParams.get('page');
+            const st = rawSt != null ? (parseInt(rawSt, 10) || 0) : 0;
+            const page = rawPage != null ? (parseInt(rawPage, 10) || 0) : 0;
+
+            const apiData = await fetchMemberPostsApi(mid, st, page);
             const container = getPostsContainer();
             setSanitizedHTML(container, '');
             convertedPostIds.clear();
 
-            const titleEl = root.querySelector('.mback .mtitle b[class*="user"], .mback .mtitle .user' + (root.id ? root.id.replace(/^m/, '') : ''));
-            const headerNick = titleEl ? titleEl.textContent.trim() : 'Unknown';
-            const rootMidMatch = (root.id || '').match(/^m(\d+)$/);
-            const fallbackMid = rootMidMatch ? rootMidMatch[1] : null;
+            const memberInfo = apiData.member || {};
+            const authorId = memberInfo.id != null ? String(memberInfo.id) : String(mid);
+            const authorName = decodeHtmlEntities(memberInfo.name || '') || 'Unknown';
+            const joinedDate = memberInfo.joined ? new Date(memberInfo.joined) : null;
+            const joinDateFormatted = (joinedDate && !isNaN(joinedDate.getTime()))
+                ? joinedDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+                : 'Unknown join date';
 
-            const items = Array.from(root.querySelectorAll('ol.List > li.post, .post[id^="ee"]'));
-            if (!items.length) return;
+            await fetchMultipleUsers([authorId]);
+            const apiUser = userDataCache.get(authorId) || null;
+            const rank = deriveRankFromTitles(apiData.titles, apiUser?.messages ?? 0);
+            const userTitle = apiUser?.title ? sanitizeHTML(apiUser.title) : (rank?.title || 'Member');
+            const rankIconClass = rank?.iconClass || 'fa-medal fa-regular';
 
-            const mids = fallbackMid ? [fallbackMid] : [];
             const postsData = [];
-
-            for (let i = 0; i < items.length; i++) {
-                const $post = items[i];
-                const postId = getPostId($post);
+            for (let i = 0; i < apiData.posts.length; i++) {
+                const p = apiData.posts[i];
+                const postId = p?.id != null ? String(p.id) : '';
                 if (!postId || convertedPostIds.has(postId)) continue;
 
-                const whenSpan = $post.querySelector('.when');
-                const rawDate = whenSpan
-                    ? (whenSpan.getAttribute('title') || whenSpan.textContent.replace(/^Posted:\s*/i, '').trim())
-                    : null;
-                const postDate = parseDateFromTitle(rawDate);
-                const relativeTime = postDate ? getRelativeTimeString(postDate) : 'Recently';
+                const postDate = p.date ? new Date(p.date) : null;
+                const relativeTime = (postDate && !isNaN(postDate.getTime()))
+                    ? getRelativeTimeString(postDate)
+                    : 'Recently';
 
-                const contentTable = $post.querySelector('td.Item table.color');
-                const contentHtml = contentTable
-                    ? transformContentPipeline(contentTable, { removeEmptyParagraphs: true })
-                    : '';
+                const rawContent = p.content || '';
+                let contentHtml = transformContentHtmlString(rawContent);
+                contentHtml = contentHtml.replace(/<p>\s*<\/p>/g, '');
 
-                const links = getMemberPostLinks($post);
-                const mid = getMidFromPost($post) || fallbackMid;
-                if (mid) mids.push(String(mid));
+                const links = buildMemberPostLinksFromApi(p, apiData.idForum);
+                const likes = parseInt(p.points, 10) || 0;
 
                 postsData.push({
                     postId,
-                    mid,
-                    originalPost: $post,
-                    username: getUsername($post) !== 'Unknown' ? getUsername($post) : headerNick,
-                    groupText: getGroupText($post) || 'Member',
-                    postCount: getPostCount($post) || '0',
-                    reputation: getReputation($post) || '0',
-                    isOnline: getIsOnline($post),
-                    ...getUserTitleAndIcon($post),
+                    mid: authorId,
+                    originalPost: null,
+                    username: authorName,
+                    groupText: decodeHtmlEntities(apiUser?.group?.name) || 'Member',
+                    postCount: apiUser?.messages ?? 0,
+                    reputation: apiUser?.reputation ?? 0,
+                    isOnline: apiUser?.status === 'online',
+                    joinDate: joinDateFormatted,
+                    userTitle,
+                    rankIconClass,
                     contentHtml,
-                    editInfo: getEditInfo($post),
-                    likes: getLikes($post),
+                    editInfo: extractEditInfoFromContent(rawContent),
+                    likes,
                     isLiked: false,
-                    ...getReactionData($post),
-                    ipInfo: getPostIpInfo($post),
+                    hasReactions: false,
+                    reactionCount: 0,
+                    reactions: [],
+                    ipInfo: null,
                     relativeTime,
                     postDate,
                     topicLink: links.topicLink,
@@ -5904,20 +5977,13 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
                     availableActions: { share: true },
                     isMemberPostsPage: true,
                     hideFooter: false,
-                    postNumber: i + 1
+                    postNumber: st + i + 1
                 });
                 convertedPostIds.add(postId);
             }
 
-            if (mids.length) await fetchMultipleUsers(mids);
-
             for (const data of postsData) {
-                const apiUser = data.mid ? userDataCache.get(String(data.mid)) : null;
-                const completeData = {
-                    ...data,
-                    apiUser,
-                    userTitle: apiUser?.title ? sanitizeHTML(apiUser.title) : (data.userTitle || 'Member')
-                };
+                const completeData = { ...data, apiUser };
                 const cardHtml = generateModernPost(completeData);
                 const card = createElementFromHTML(cardHtml);
                 if (!card) continue;
@@ -5931,9 +5997,9 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
             waitForLightGallery();
             setTimeout(fixBrokenWeservImages, 300);
             stripLegacyEntryAnchors();
-            console.log('[PostsModule] Member posts ready - ' + postsData.length + ' posts converted');
+            console.log('[PostsModule] Member posts ready (API) - ' + postsData.length + ' posts converted');
         } catch (err) {
-            console.error('[PostsModule] Member posts conversion error:', err);
+            console.error('[PostsModule] Member posts API conversion error:', err);
         } finally {
             conversionInProgress = false;
             if (conversionPending) convertMemberPosts();
