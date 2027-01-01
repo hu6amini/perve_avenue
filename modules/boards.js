@@ -2342,54 +2342,54 @@ function extractBlogThumbnailFallback(topicId) {
     }
 
    async function convertBlogArticlesViaApi(container) {
-    const params = new URLSearchParams(window.location.search);
-    const forumId = params.get('f');
-    if (!forumId || !/^\d+$/.test(forumId)) return null;
-    const st = params.get('st');
-    if (st && !/^\d+$/.test(st)) return null;
+        const params = new URLSearchParams(window.location.search);
+        const forumId = params.get('f');
+        if (!forumId || !/^\d+$/.test(forumId)) return null;
+        const st = params.get('st');
+        if (st && !/^\d+$/.test(st)) return null;
 
-    const section = await fetchSectionFromApi(forumId, st);
-    const rawItems = section && (Array.isArray(section.threads) ? section.threads : section.articles);
-    if (!rawItems || !rawItems.length) return null;
+        const section = await fetchBlogSectionFromApi(forumId, st);
+        const rawItems = section && (Array.isArray(section.articles) ? section.articles : section.threads);
+        if (!rawItems || !rawItems.length) return null;
 
-    const metaById = extractBlogArticleMetaMap();
-    const rowById = new Map();
-    metaById.forEach(function (meta, id) {
-        rowById.set(id, {
-            classList: { contains: function (c) { return c === 'on' && meta.isUnread; } },
-            querySelector: function () { return { className: meta.statusIconClass }; }
+        const metaById = extractBlogArticleMetaMap();
+        const rowById = new Map();
+        metaById.forEach(function (meta, id) {
+            rowById.set(id, {
+                classList: { contains: function (c) { return c === 'on' && meta.isUnread; } },
+                querySelector: function () { return { className: meta.statusIconClass }; }
+            });
         });
-    });
 
-    const topics = rawItems.map(function (item) {
-        const data = buildTopicDataFromApi(item, rowById);
-        if (!data.thumbnailUrl) {
-            data.thumbnailUrl = extractBlogThumbnailFallback(data.topicId);
-        }
-        return data;
-    });
+        const topics = rawItems.map(function (item) {
+            const data = buildTopicDataFromApi(item, rowById);
+            if (!data.thumbnailUrl) {
+                data.thumbnailUrl = extractBlogThumbnailFallback(data.topicId);
+            }
+            return data;
+        });
 
-    await fetchAllRelevantUsersByMidList(topics.map(function (t) { return t.lastPosterMid; }));
+        await fetchAllRelevantUsersByMidList(topics.map(function (t) { return t.lastPosterMid; }));
 
-    const sectionName = (section.info && section.info.name)
-        ? _decodeEntities(String(section.info.name)) : 'Blog';
+        const sectionName = (section.info && section.info.name)
+            ? _decodeEntities(String(section.info.name)) : 'Blog';
 
-    container.innerHTML =
-        '<section class="topic-list-section blog-list-section">' +
-            '<header class="topic-list-header">' +
-                '<h2 class="topic-list-title">' + escapeHtml(sectionName) + '</h2>' +
-            '</header>' +
-            '<div class="modern-cards-grid">' +
-                topics.map(function (data, index) {
-                    return generateTopicCard(data, placeholderColorFor(data.topicId || index));
-                }).join('') +
-            '</div>' +
-        '</section>';
+        container.innerHTML =
+            '<section class="topic-list-section blog-list-section">' +
+                '<header class="topic-list-header">' +
+                    '<h2 class="topic-list-title">' + escapeHtml(sectionName) + '</h2>' +
+                '</header>' +
+                '<div class="modern-cards-grid">' +
+                    topics.map(function (data, index) {
+                        return generateTopicCard(data, placeholderColorFor(data.topicId || index));
+                    }).join('') +
+                '</div>' +
+            '</section>';
 
-    applyEmojiNow(container);
-    attachProfileTipsToCards(container);
-    return { count: topics.length };
-}
+        applyEmojiNow(container);
+        attachProfileTipsToCards(container);
+        return { count: topics.length };
+    }
 
     async function convertTopics() {
         if (conversionInProgress) return;
@@ -2882,6 +2882,7 @@ function extractBlogThumbnailFallback(topicId) {
 
         safeRegister('boards-module-board-list', CONFIG.BOARD_LIST_SELECTOR, function () { convertBoards(); });
         safeRegister('boards-module-topic-list', CONFIG.FORUM_WRAPPER_SELECTOR, function () { convertTopics(); });
+        safeRegister('boards-module-blog-list', 'div.blog ol.List', function () { if (isBlogFeedPage()) convertTopics(); });
         safeRegister('boards-module-latest-posts', CONFIG.LATEST_POSTS_SELECTOR, function () { convertLatestPosts(); });
         safeRegister('boards-module-stats', CONFIG.STATS_SELECTOR, function () { convertStats(); });
         safeRegister('boards-module-online-page', CONFIG.ONLINE_PAGE_SELECTOR, function () { convertOnlinePage(); });
@@ -2890,7 +2891,6 @@ function extractBlogThumbnailFallback(topicId) {
 
         console.log('[BoardsModule] Registered with ForumCoreObserver');
     }
-
     // =========================================================================
     // INITIALIZATION
     // =========================================================================
