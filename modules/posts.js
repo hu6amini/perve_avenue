@@ -5035,129 +5035,6 @@ function resolveApiHashTarget(hash, topicData) {
         finally { conversionInProgress = false; if (conversionPending) convertMessages(); }
     }
 
-    async function convertMemberPosts() {
-        if (conversionInProgress) { conversionPending = true; return; }
-        conversionInProgress = true;
-        conversionPending = false;
-        try {
-            const container = getPostsContainer();
-            setSanitizedHTML(container, '');
-            convertedPostIds.clear();
-
-            const listItems = Array.from(document.querySelectorAll('.topic.member_posts ol.List > li.post'))
-                .filter(isValidPost);
-            if (!listItems.length) return;
-
-            const topicScope = document.querySelector('.topic.member_posts');
-            const midMatch = topicScope && topicScope.id ? topicScope.id.match(/^m(\d+)$/) : null;
-            const fallbackMid = midMatch ? midMatch[1] : null;
-            const headerNick = topicScope
-                ? topicScope.querySelector('.mtitle .user' + (fallbackMid || '') + ', .mtitle b')
-                : null;
-            const fallbackUsername = headerNick ? headerNick.textContent.trim() : 'Unknown';
-
-            const midsSet = new Set();
-            const postsData = [];
-
-            for (let i = 0; i < listItems.length; i++) {
-                const $post = listItems[i];
-                try {
-                    const postId = getPostId($post);
-                    if (!postId || convertedPostIds.has(postId)) continue;
-
-                    const mid = getMidFromPost($post) || fallbackMid;
-                    if (mid) midsSet.add(String(mid));
-
-                    const whenSpan = $post.querySelector('.when');
-                    const rawWhen = whenSpan
-                        ? (whenSpan.getAttribute('title') || whenSpan.textContent.replace(/^Posted:?\s*/i, '').trim())
-                        : null;
-                    const postDate = parseDateFromTitle(rawWhen);
-                    const relativeTime = postDate ? getRelativeTimeString(postDate) : 'Recently';
-
-                    const links = getMemberPostLinks($post);
-                    const contentTable = $post.querySelector('table.color');
-                    const contentHtml = contentTable
-                        ? transformContentPipeline(contentTable, { removeEmptyParagraphs: true })
-                        : '';
-
-                    const metaBarHtml = (links.topicLink || links.forumLink)
-                        ? '<div class="member-post-context">' +
-                            (links.topicLink && isSafeUrl(links.topicLink)
-                                ? '<a class="member-context-topic" href="' + escapeHtml(links.topicLink) + '">' + escapeHtml(links.topicTitle || 'Topic') + '</a>'
-                                : '') +
-                            (links.forumLink && isSafeUrl(links.forumLink)
-                                ? '<span class="member-context-sep">·</span><a class="member-context-forum" href="' + escapeHtml(links.forumLink) + '">' + escapeHtml(links.forumName || 'Forum') + '</a>'
-                                : '') +
-                          '</div>'
-                        : '';
-
-                    const rankInfo = getUserTitleAndIcon($post) || { title: 'Member', iconClass: 'fa-medal fa-regular' };
-                    const scrapedName = getUsername($post);
-
-                    postsData.push({
-                        postId,
-                        mid: mid ? String(mid) : null,
-                        originalPost: $post,
-                        username: scrapedName && scrapedName !== 'Unknown' ? scrapedName : fallbackUsername,
-                        groupText: getGroupText($post) || 'Member',
-                        postCount: getPostCount($post),
-                        reputation: getReputation($post),
-                        isOnline: getIsOnline($post),
-                        userTitle: rankInfo.title,
-                        rankIconClass: rankInfo.iconClass,
-                        contentHtml: metaBarHtml + contentHtml,
-                        editInfo: getEditInfo($post),
-                        likes: getLikes($post),
-                        isLiked: false,
-                        hasReactions: false,
-                        reactionCount: 0,
-                        reactions: [],
-                        ipInfo: getPostIpInfo($post),
-                        relativeTime,
-                        postDate,
-                        isMemberPostsPage: true,
-                        topicLink: links.topicLink,
-                        forumLink: links.forumLink,
-                        availableActions: {},
-                        postNumber: i + 1
-                    });
-                    convertedPostIds.add(postId);
-                } catch (itemErr) {
-                    console.warn('[PostsModule] Skipping malformed member post:', itemErr);
-                }
-            }
-
-            if (midsSet.size) await fetchMultipleUsers([...midsSet]);
-
-            for (const data of postsData) {
-                const apiUser = data.mid ? userDataCache.get(data.mid) : null;
-                const completeData = { ...data, apiUser };
-                const card = createElementFromHTML(generateModernPost(completeData));
-                if (!card) continue;
-                container.appendChild(card);
-                postProcessCard(card, completeData, { applyEmoji: true });
-            }
-
-            attachEventHandlers();
-            initQuotesAndSpoilers();
-            whenTippyReady(function () { autoTippyFromTitle(container); });
-            waitForLightGallery();
-            setTimeout(fixBrokenWeservImages, 300);
-            stripLegacyEntryAnchors();
-            setTimeout(function () { scrollToHashAfterBuild(container); }, 100);
-            console.log('[PostsModule] Member posts ready - ' + postsData.length + ' posts converted');
-        } catch (err) {
-            console.error('[PostsModule] Member posts conversion error:', err);
-        } finally {
-            conversionInProgress = false;
-            if (conversionPending) {
-                conversionPending = false;
-                setTimeout(() => convertMemberPosts(), 0);
-            }
-        }
-    }
-
     // ============================================================================
 // API-SOURCED CONVERSION (v3.4)
 // ============================================================================
@@ -5871,7 +5748,7 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
     return { count: postsData.length, source: 'api' };
 }
 
-async function convertAllPosts() {
+        async function convertAllPosts() {
         if (conversionInProgress) { conversionPending = true; return; }
         conversionInProgress = true;
         conversionPending = false;
@@ -5882,10 +5759,6 @@ async function convertAllPosts() {
                     console.log('[PostsModule] API path ready - ' + apiResult.count + ' posts converted');
                     return;
                 }
-            }
-            if (document.body.id === 'search' && document.querySelector('.topic.member_posts')) {
-                await convertMemberPosts();
-                return;
             }
             console.warn('[PostsModule] API conversion unavailable or disabled; skipping legacy fallback.');
         } catch (err) {
@@ -6003,7 +5876,6 @@ async function convertAllPosts() {
                 globalThis.forumObserver.register({
                     id: 'posts-module', selector: CONFIG.POST_SELECTOR, priority: 'high',
                     callback: (node) => {
-                        if (document.body.id === 'search') return;
                         if (!isValidPost(node)) return;
                         const postId = getPostId(node);
                         if (!postId || convertedPostIds.has(postId)) return;
@@ -6039,6 +5911,13 @@ async function convertAllPosts() {
                 });
             }
 
+            // React to in-page hash changes so pasting #entry<postId>,
+            // #lastpost, or #newpost into an already-loaded tab also
+            // retargets the scroll. The fresh-load case is handled by
+            // scrollToHashAfterBuild inside convertAllPosts / convertMessages.
+            //
+            // Note: getPostsContainer resolves CONFIG.CONTAINER_ID
+            // (#modern-posts-container), creating it if needed.
             if (hashChangeController) hashChangeController.abort();
             hashChangeController = new AbortController();
             window.addEventListener('hashchange', function () {
@@ -6046,6 +5925,9 @@ async function convertAllPosts() {
                 if (container) scrollToHashAfterBuild(container);
             }, { signal: hashChangeController.signal });
 
+            // Keep relative timestamps fresh ("2 minutes ago" stays honest
+            // as time passes). 60s tick is imperceptible for anything older
+            // than an hour; newest posts stay accurate.
             if (!_relativeTimeTicker) {
                 _relativeTimeTicker = setInterval(function () {
                     if (document.hidden) return;
