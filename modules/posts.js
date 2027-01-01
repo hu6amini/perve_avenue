@@ -2739,8 +2739,14 @@ function setupTooltipObserver() {
 
     function buildProfileHovercardHtml(data) {
         const user = data.apiUser || {};
-        const avatarData = getUserAvatarData(user, data.username, data.mid);
-        const profileUrl = data.mid ? '/?act=Profile&MID=' + data.mid : '#';
+        const rawMid = data.mid ?? user?.id ?? '';
+        const mid = /^\d+$/.test(String(rawMid).trim()) ? String(rawMid).trim() : '';
+
+        const avatarData = getUserAvatarData(user, data.username, mid || data.mid);
+        const profileUrl = mid ? '/?act=Profile&MID=' + mid : '#';
+        const messageUrl = mid
+            ? 'https://msg.forumcommunity.net/?act=Msg&CODE=4&MID=' + mid + '&c=660892'
+            : '';
 
         let avatarHtml = '';
         if (avatarData.type === 'img') {
@@ -2766,6 +2772,10 @@ function setupTooltipObserver() {
         const isOnline = (user?.status === 'online') || data.isOnline;
         const groupClass = 'group-' + sanitizeGroupName(groupName);
 
+        const messageBtnHtml = (!isGuest() && messageUrl)
+            ? '<a class="mp-btn mp-btn--primary" href="' + escapeHtml(messageUrl) + '" rel="nofollow"><i class="fa-regular fa-envelope" aria-hidden="true"></i> Message</a>'
+            : '';
+
         return '<div class="tip-profile ' + groupClass + '">' +
             '<div class="tip-profile-header">' +
                 '<div class="tip-profile-avatar">' + avatarHtml + '</div>' +
@@ -2780,7 +2790,10 @@ function setupTooltipObserver() {
                 '<div class="tip-profile-stat"><i class="fa-regular fa-thumbs-up"></i><span class="tip-profile-stat-value">' + formatNumber(reputation) + '</span><span class="tip-profile-stat-label">rep</span></div>' +
                 '<div class="tip-profile-stat"><i class="fa-regular fa-user-plus"></i><span class="tip-profile-stat-value">' + escapeHtml(joinDate) + '</span><span class="tip-profile-stat-label">joined</span></div>' +
             '</div>' +
-            '<div class="tip-profile-footer"><a class="tip-profile-link" href="' + escapeHtml(profileUrl) + '">View Profile <i class="fa-regular fa-angle-right"></i></a></div>' +
+            '<div class="tip-profile-footer">' +
+                messageBtnHtml +
+                '<a class="tip-profile-link" href="' + escapeHtml(profileUrl) + '">View Profile <i class="fa-regular fa-angle-right"></i></a>' +
+            '</div>' +
         '</div>';
     }
 
