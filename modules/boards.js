@@ -2398,6 +2398,19 @@ function extractBlogThumbnailFallback(topicId) {
             const container = getOrCreateContainer(CONFIG.TOPIC_CONTAINER_ID);
             if (!container) return;
 
+            // Blog feed uses <div class="blog">, not <div class="forum">
+            if (ENABLE_API_BOARDS && isBlogFeedPage()) {
+                try {
+                    const blogResult = await convertBlogArticlesViaApi(container);
+                    if (blogResult) {
+                        console.log('[BoardsModule] Blog feed modernised via API (' + blogResult.count + ' articles)');
+                        return;
+                    }
+                } catch (e) {
+                    console.warn('[BoardsModule] Blog API path threw:', e);
+                }
+            }
+
             const forumWrapper = document.querySelector(CONFIG.FORUM_WRAPPER_SELECTOR);
             if (!forumWrapper) return;
 
@@ -2408,17 +2421,6 @@ function extractBlogThumbnailFallback(topicId) {
 
             // API path first (section pages only). Legacy rows are only
             // consulted for icon class + unread state.
-            if (ENABLE_API_BOARDS && isBlogFeedPage()) {
-    try {
-        const blogResult = await convertBlogArticlesViaApi(container);
-        if (blogResult) {
-            console.log('[BoardsModule] Blog feed modernised via API (' + blogResult.count + ' articles)');
-            return;
-        }
-    } catch (e) {
-        console.warn('[BoardsModule] Blog API path threw:', e);
-    }
-}
             if (ENABLE_API_BOARDS && document.body.id === 'forum') {
                 try {
                     const apiResult = await convertTopicsViaApi(container, Array.from(topicRows));
@@ -2438,7 +2440,7 @@ function extractBlogThumbnailFallback(topicId) {
 
             const modernHtml = buildModernTopicList(forumWrapper);
             container.innerHTML = modernHtml || '';
-        applyEmojiNow(container);
+            applyEmojiNow(container);
             attachProfileTipsToCards(container);
             console.log('[BoardsModule] Topic list modernized (' + topicRows.length + ' topics)');
         } catch (err) {
