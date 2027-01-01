@@ -542,6 +542,16 @@ const highlightCode = (codeText) => {
         return false;
     }
 
+    function isBlogFeedPage() {
+    if (document.body.id !== 'blog') return false;
+    return !new URLSearchParams(window.location.search).get('t');
+}
+
+    function isBlogArticlePage() {
+    if (document.body.id !== 'blog') return false;
+    return Boolean(new URLSearchParams(window.location.search).get('t'));
+}
+
     // ============================================================================
     // RELATIVE TIME & DATE PARSING
     // ============================================================================
@@ -5627,6 +5637,8 @@ function isTopicDataStale(topicData) {
 
 async function convertAllPostsViaApi() {
     if (document.body.id !== 'topic' && document.body.id !== 'blog') return null;
+    if (document.body.id === 'blog' && !isBlogArticlePage()) return null;
+
     const urlParams = new URLSearchParams(window.location.search);
     const topicId = urlParams.get('t');
     if (!topicId) return null;
@@ -6051,6 +6063,7 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
                 globalThis.forumObserver.register({
                     id: 'posts-module', selector: CONFIG.POST_SELECTOR, priority: 'high',
                     callback: (node) => {
+                        if (isBlogFeedPage()) return;
                         if (!isValidPost(node)) return;
                         const postId = getPostId(node);
                         if (!postId || convertedPostIds.has(postId)) return;
