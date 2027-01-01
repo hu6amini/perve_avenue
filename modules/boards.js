@@ -2201,6 +2201,38 @@ function extractBlogThumbnailFallback(topicId) {
         }
     }
 
+   async function fetchBlogSectionFromApi(forumId, st) {
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, CONFIG.API_TIMEOUT);
+    try {
+        const stNum = st ? parseInt(st, 10) : 0;
+        const url = '/api.php?f=' + encodeURIComponent(forumId) +
+            (stNum > 0 ? '&st=' + stNum : '');
+        const prefetched = globalThis.ForumApiPrefetch
+            ? globalThis.ForumApiPrefetch.start(url) : null;
+        let data = prefetched ? await prefetched : null;
+        if (!data) {
+            const r = await fetch(url, {
+                credentials: 'same-origin',
+                cache: 'no-store',
+                signal: controller.signal
+            });
+            if (!r.ok) return null;
+            data = await r.json();
+        }
+        const list = Array.isArray(data && data.articles)
+            ? data.articles
+            : (Array.isArray(data && data.threads) ? data.threads : null);
+        if (!list || list.length === 0) return null;
+        return Object.assign({}, data, { articles: list });
+    } catch (e) {
+        console.warn('[BoardsModule] Blog API fetch failed:', e);
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
     // desc is an <img> tag, sometimes entity-escaped. <template> parsing
     // never loads or executes anything.
     function thumbnailFromApiDesc(desc) {
@@ -2876,6 +2908,10 @@ function extractBlogThumbnailFallback(topicId) {
         var hasStats = !!document.querySelector(CONFIG.STATS_SELECTOR);
         var hasOnline = !!document.querySelector(CONFIG.ONLINE_PAGE_SELECTOR);
 
+       if (!hasForum && ENABLE_API_BOARDS && isBlogFeedPage()) {
+            hasForum = true;
+         }
+       
         if (document.body.id === 'search') {
             if (hasForum) {
                 const wrapper = document.querySelector(CONFIG.FORUM_WRAPPER_SELECTOR);
