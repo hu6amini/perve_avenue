@@ -5978,8 +5978,9 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
     convertMemberPosts().catch(err => console.error('[PostsModule] Member posts conversion error', err));
 } else if (document.body.id === 'send' && document.querySelector('.summary')) {
     convertSummaryPosts().catch(err => console.error('[PostsModule] Summary conversion error', err));
-} else {
+} } else {
     convertAllPosts().catch(err => console.error('[PostsModule] Init error', err));
+}
             if (typeof globalThis.forumObserver !== 'undefined' && globalThis.forumObserver) {
                 globalThis.forumObserver.register({
                     id: 'posts-module', selector: CONFIG.POST_SELECTOR, priority: 'high',
