@@ -5837,6 +5837,109 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
         console.log('[PostsModule] Summary conversion ready - ' + postsData.length + ' posts');
     }
 
+    async function convertMemberPosts() {
+        if (conversionInProgress) { conversionPending = true; return; }
+        conversionInProgress = true;
+        conversionPending = false;
+        try {
+            const root = document.querySelector('.topic.member_posts');
+            if (!root) return;
+
+            const container = getPostsContainer();
+            setSanitizedHTML(container, '');
+            convertedPostIds.clear();
+
+            const titleEl = root.querySelector('.mback .mtitle b[class*="user"], .mback .mtitle .user' + (root.id ? root.id.replace(/^m/, '') : ''));
+            const headerNick = titleEl ? titleEl.textContent.trim() : 'Unknown';
+            const rootMidMatch = (root.id || '').match(/^m(\d+)$/);
+            const fallbackMid = rootMidMatch ? rootMidMatch[1] : null;
+
+            const items = Array.from(root.querySelectorAll('ol.List > li.post, .post[id^="ee"]'));
+            if (!items.length) return;
+
+            const mids = fallbackMid ? [fallbackMid] : [];
+            const postsData = [];
+
+            for (let i = 0; i < items.length; i++) {
+                const $post = items[i];
+                const postId = getPostId($post);
+                if (!postId || convertedPostIds.has(postId)) continue;
+
+                const whenSpan = $post.querySelector('.when');
+                const rawDate = whenSpan
+                    ? (whenSpan.getAttribute('title') || whenSpan.textContent.replace(/^Posted:\s*/i, '').trim())
+                    : null;
+                const postDate = parseDateFromTitle(rawDate);
+                const relativeTime = postDate ? getRelativeTimeString(postDate) : 'Recently';
+
+                const contentTable = $post.querySelector('td.Item table.color');
+                const contentHtml = contentTable
+                    ? transformContentPipeline(contentTable, { removeEmptyParagraphs: true })
+                    : '';
+
+                const links = getMemberPostLinks($post);
+                const mid = getMidFromPost($post) || fallbackMid;
+                if (mid) mids.push(String(mid));
+
+                postsData.push({
+                    postId,
+                    mid,
+                    originalPost: $post,
+                    username: getUsername($post) !== 'Unknown' ? getUsername($post) : headerNick,
+                    groupText: getGroupText($post) || 'Member',
+                    postCount: getPostCount($post) || '0',
+                    reputation: getReputation($post) || '0',
+                    isOnline: getIsOnline($post),
+                    ...getUserTitleAndIcon($post),
+                    contentHtml,
+                    editInfo: getEditInfo($post),
+                    likes: getLikes($post),
+                    isLiked: false,
+                    ...getReactionData($post),
+                    ipInfo: getPostIpInfo($post),
+                    relativeTime,
+                    postDate,
+                    topicLink: links.topicLink,
+                    forumLink: links.forumLink,
+                    availableActions: { share: true },
+                    isMemberPostsPage: true,
+                    hideFooter: false,
+                    postNumber: i + 1
+                });
+                convertedPostIds.add(postId);
+            }
+
+            if (mids.length) await fetchMultipleUsers(mids);
+
+            for (const data of postsData) {
+                const apiUser = data.mid ? userDataCache.get(String(data.mid)) : null;
+                const completeData = {
+                    ...data,
+                    apiUser,
+                    userTitle: apiUser?.title ? sanitizeHTML(apiUser.title) : (data.userTitle || 'Member')
+                };
+                const cardHtml = generateModernPost(completeData);
+                const card = createElementFromHTML(cardHtml);
+                if (!card) continue;
+                container.appendChild(card);
+                postProcessCard(card, completeData, { applyEmoji: true });
+            }
+
+            attachEventHandlers();
+            initQuotesAndSpoilers();
+            whenTippyReady(function () { autoTippyFromTitle(container); });
+            waitForLightGallery();
+            setTimeout(fixBrokenWeservImages, 300);
+            stripLegacyEntryAnchors();
+            console.log('[PostsModule] Member posts ready - ' + postsData.length + ' posts converted');
+        } catch (err) {
+            console.error('[PostsModule] Member posts conversion error:', err);
+        } finally {
+            conversionInProgress = false;
+            if (conversionPending) convertMemberPosts();
+        }
+    }
+
     // ============================================================================
     // INITIALIZE
     // ============================================================================
@@ -5869,9 +5972,14 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
                 if (document.body.id === 'send' && document.querySelector('.summary')) convertSummaryPosts().catch(err => console.error('[PostsModule] Summary conversion error', err));
                 return;
             }
-            if (document.body.id === 'msg') convertMessages().catch(err => console.error('[PostsModule] Messages conversion error', err));
-            else if (document.body.id === 'send' && document.querySelector('.summary')) convertSummaryPosts().catch(err => console.error('[PostsModule] Summary conversion error', err));
-            else convertAllPosts().catch(err => console.error('[PostsModule] Init error', err));
+            if (document.body.id === 'msg') {
+    convertMessages().catch(err => console.error('[PostsModule] Messages conversion error', err));
+} else if (document.body.id === 'search' && document.querySelector('.topic.member_posts')) {
+    convertMemberPosts().catch(err => console.error('[PostsModule] Member posts conversion error', err));
+} else if (document.body.id === 'send' && document.querySelector('.summary')) {
+    convertSummaryPosts().catch(err => console.error('[PostsModule] Summary conversion error', err));
+} else {
+    convertAllPosts().catch(err => console.error('[PostsModule] Init error', err));
             if (typeof globalThis.forumObserver !== 'undefined' && globalThis.forumObserver) {
                 globalThis.forumObserver.register({
                     id: 'posts-module', selector: CONFIG.POST_SELECTOR, priority: 'high',
