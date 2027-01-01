@@ -248,7 +248,7 @@ whenBodyReady(() => {
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@a7c4f3f376effd5366363ed6846a585375cf270d/modules/posts.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@6ea9e7e212f2b33fbf823333669fc2c1fcac8e59/modules/modals.min.js"),
                 loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4b6c36ab3cde44f79c3ddb4f7dfbeed8b98a83b6/modules/quote-queue.min.js"),
-                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@45c93fdae604f66e5dbaf8bf7d6ef41c508f8341/modules/profile.min.js"),
+                loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@189bbe12b31c016a674ab42de5daf03563cae33b/modules/profile.min.js"),
                 ...(IS_SIGNATURE_PAGE ? [loadScript(EDITOR_MODULE_URL)] : [])
             ]);
             const failedD = resultsD.filter((r) => r.status === "rejected");
