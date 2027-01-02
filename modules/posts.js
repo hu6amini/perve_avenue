@@ -5969,7 +5969,9 @@ let topicData = await fetchTopicPage(topicId, postStartOffset);
                     : 'Recently';
 
                 const rawContent = p.content || '';
-                let contentHtml = transformContentHtmlString(rawContent);
+                let cleanedContent = rawContent;
+                try { cleanedContent = hashtagScan(rawContent, true).html; } catch (e) {}
+                let contentHtml = transformContentHtmlString(cleanedContent);
                 contentHtml = contentHtml.replace(/<p>\s*<\/p>/g, '');
 
                 const links = buildMemberPostLinksFromApi(p, apiData.idForum);
