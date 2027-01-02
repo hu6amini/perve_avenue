@@ -28,6 +28,7 @@ const ForumTopMenuModule = (function () {
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 227 60.08" aria-hidden="true" focusable="false">' +
         '<path fill="currentColor" d="M9.39 41.3V60.08H0V0H16.9A19.93 19.93 0 0 1 31.51 6a19.82 19.82 0 0 1 6 14.61 19.88 19.88 0 0 1-6 14.6 19.9 19.9 0 0 1-14.6 6ZM16.9 9.39H9.39V31.91H16.9a10.86 10.86 0 0 0 8-3.3 10.83 10.83 0 0 0 3.3-8 10.84 10.84 0 0 0-3.3-8 10.86 10.86 0 0 0-8-3.3ZM57 60.07H47.68V0H85.24V9.39H57V22.53H70.36v9.38H57V50.69H85.38v9.39H57ZM112.56 0a19.9 19.9 0 0 1 14.61 6 19.9 19.9 0 0 1 6 14.61 20.5 20.5 0 0 1-2.52 9.28 20.33 20.33 0 0 1-6 7.47 19.71 19.71 0 0 1 4.73 7 20.54 20.54 0 0 1 1.94 8.22v7.51H122V52.56A11.29 11.29 0 0 0 110.68 41.3h-5.63V60.08H95.67V0Zm-7.51 31.91h7.51a10.83 10.83 0 0 0 8-3.3 10.87 10.87 0 0 0 3.31-8 10.89 10.89 0 0 0-3.31-8 10.83 10.83 0 0 0-8-3.3h-7.51Zm60 28.16h-9.31l-7.06-30L141.62 0h9.61l1.13 4.66 1.13 4.73 3.45 14.79L160.39 39l3.46-14.79L167.3 9.39l1.13-4.73L169.56 0h9.61l-7.06 30-7.06 30Zm33.57 0H189.3V0h37.56V9.39H198.62V22.53H212v9.38H198.62V50.69H227v9.39H198.62Z"/>' +
         '</svg>';
+    const LOGO_BADGE_HTML = '<span class="mfn-logo-badge" aria-hidden="true">AVE</span>';
 
     let navEl = null;
     let lastY = 0;
@@ -1864,7 +1865,13 @@ const AVATAR_COLORS = [
         const nav = h('nav', { id: CONFIG.NAV_ID, className: 'mfn', 'aria-label': 'Primary' });
         const inner = h('div', { className: 'mfn-inner' });
 
-        inner.appendChild(h('a', { className: 'mfn-logo', href: '/', 'aria-label': 'Home', innerHTML: LOGO_SVG }));
+        const logoLink = h('a', {
+            className: 'mfn-logo',
+            href: '/',
+            'aria-label': 'Perve Avenue — Home',
+            innerHTML: LOGO_SVG + LOGO_BADGE_HTML
+        });
+        inner.appendChild(logoLink);
 
         let searchForm = null;
 
