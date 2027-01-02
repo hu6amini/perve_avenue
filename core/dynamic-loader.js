@@ -316,7 +316,7 @@ whenBodyReady(() => {
 
                 if (onPage(PAGE_GATES.mediaContent)) {
                     enhTasks.push(
-                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@4c2792949f4510c1011b2cf9ddee7f21d9b7d4b9/modules/posts.min.js")
+                    loadScript("https://cdn.jsdelivr.net/gh/hu6amini/perve_avenue@c473fabab5e6d0f4f9779cf329c9ca5e1879b40b/modules/posts.min.js")
                     );
                 }
 
