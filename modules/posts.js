@@ -2796,7 +2796,7 @@ function setupTooltipObserver() {
             '</div>' +
         '</div>';
     }
-
+    
     function attachTips(card, data) {
         if (!card || !data) return;
 
