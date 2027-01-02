@@ -55,9 +55,15 @@ const ForumBoardsModule = (function () {
         AVATAR_SIZE_MINI: 20,
         AVATAR_SIZE_SMALL: 32,
         AVATAR_SIZE_ONLINE: 32,
+        AVATAR_SIZE_TIP: 56,
+        AVATAR_SIZE_TIP_FETCH: 60,
         WESERV_CDN: 'https://images.weserv.nl/',
         CACHE: '1y',
         QUALITY: 80,
+
+        // Profile hovercard PM button (matches posts.js)
+        MESSAGE_URL_BASE: 'https://msg.forumcommunity.net/?act=Msg&CODE=4&MID=',
+        MESSAGE_FORUM_ID: '660892',
 
         // Collapse
         COLLAPSE_STORAGE_PREFIX: 'board-cat-',
@@ -379,7 +385,7 @@ function placeholderColorFor(key) {
             '&w=' + width + '&h=' + height + '&fit=cover&a=attention&il';
     }
 
-    function getUserAvatarData(user, username, userId) {
+    function getUserAvatarData(user, username, userId, size) {
         function isDefaultAvatarUrl(url) {
             return url && url.includes('style_images/default_avatar.png');
         }
@@ -389,7 +395,8 @@ function placeholderColorFor(key) {
             if (avatarUrl.startsWith('http://') && window.location.protocol === 'https:') {
                 avatarUrl = avatarUrl.replace('http://', 'https://');
             }
-            const optimized = optimizeImageUrl(avatarUrl, CONFIG.AVATAR_SIZE_ONLINE, CONFIG.AVATAR_SIZE_ONLINE);
+            const targetSize = size || CONFIG.AVATAR_SIZE_ONLINE;
+            const optimized = optimizeImageUrl(avatarUrl, targetSize, targetSize);
             if (optimized) return { type: 'img', url: optimized };
         }
         const initial = username ? username.charAt(0).toUpperCase() : '?';
@@ -431,23 +438,178 @@ function placeholderColorFor(key) {
     }
 
     // -----------------------------------------------------------------------
-    // PROFILE TIP
+    // PROFILE TIP (self-contained, matching posts.js)
     // -----------------------------------------------------------------------
-    // Hovercard on user avatars / author names, mirroring the tip posts.js
-    // already attaches on post cards and editor-module.js attaches on the
-    // "Replying as:" header. The card markup carries the MID (from the
-    // profile href) and the username; the user object comes from the
-    // module's own userDataCache, which is populated before the cards are
-    // rendered.
-    //
-    // ForumPostsModule.attachProfileTip is the single implementation of the
-    // hovercard — reusing it keeps the markup, group-colour logic, and
-    // online-dot rendering identical across post cards, reply headers,
-    // similar-topic cards, and now boards cards.
+    // Builds and attaches the exact same .tip-profile hovercard as posts.js
+    // (including 56x56 avatar, founder/group styling, online status dot, stats,
+    // View Profile link, and PM Message button for logged-in users) so boards,
+    // topics, latest posts, stats, online, members, and group pages work even
+    // when posts.js is not loaded.
+    function isGuest() {
+        return document.body.classList.contains('guest');
+    }
+
+    function isTippyAvailable() {
+        return typeof window.tippy === 'function';
+    }
+
+    let tippyReadyCallbacks = [];
+    let tippyPollTimer = null;
+    function whenTippyReady(cb) {
+        if (isGuest()) return;
+        if (isTippyAvailable()) { cb(); return; }
+        tippyReadyCallbacks.push(cb);
+        if (tippyPollTimer) return;
+        const start = Date.now();
+        tippyPollTimer = setInterval(function () {
+            if (isTippyAvailable()) {
+                clearInterval(tippyPollTimer);
+                tippyPollTimer = null;
+                const cbs = tippyReadyCallbacks.slice();
+                tippyReadyCallbacks = [];
+                cbs.forEach(function (fn) { try { fn(); } catch (e) {} });
+            } else if (Date.now() - start > 8000) {
+                clearInterval(tippyPollTimer);
+                tippyPollTimer = null;
+                tippyReadyCallbacks = [];
+            }
+        }, 50);
+    }
+
+    function initTippyOn(el, opts) {
+        if (!el || el._tippy || !isTippyAvailable()) return;
+        try {
+            window.tippy(el, Object.assign({
+                allowHTML: true,
+                theme: 'emerald',
+                animation: 'fade',
+                placement: 'top',
+                offset: [0, 8],
+                arrow: true,
+                appendTo: document.body,
+                delay: [200, 80],
+                touch: false
+            }, opts || {}));
+        } catch (e) { /* silent */ }
+    }
+
+    function applyTip(el, htmlContent, options) {
+        if (!el || el._tippy) return;
+        options = options || {};
+
+        if (isGuest() || !htmlContent) {
+            if (!el.hasAttribute('title')) {
+                const text = String(htmlContent || '')
+                    .replace(/<[^>]*>/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                if (text) el.setAttribute('title', text);
+            }
+            return;
+        }
+
+        el.setAttribute('data-tippy-content', htmlContent);
+        if (options.placement) el.setAttribute('data-tippy-placement', options.placement);
+        if (options.interactive) el.setAttribute('data-tippy-interactive', 'true');
+        if (options.maxWidth) el.setAttribute('data-tippy-maxwidth', String(options.maxWidth));
+        if (options.hideOnClick === false) el.setAttribute('data-tippy-hideonclick', 'false');
+
+        const tipOpts = {
+            placement: el.getAttribute('data-tippy-placement') || 'top',
+            interactive: el.getAttribute('data-tippy-interactive') === 'true',
+            maxWidth: el.getAttribute('data-tippy-maxwidth') ? parseInt(el.getAttribute('data-tippy-maxwidth'), 10) : 320,
+            hideOnClick: el.getAttribute('data-tippy-hideonclick') !== 'false'
+        };
+        if (options.delay !== undefined) {
+            tipOpts.delay = options.delay;
+        }
+
+        if (isTippyAvailable()) {
+            initTippyOn(el, tipOpts);
+        } else {
+            whenTippyReady(function () {
+                initTippyOn(el, tipOpts);
+            });
+        }
+    }
+
+    function buildProfileHovercardHtml(data) {
+        const user = data.apiUser || {};
+        const rawMid = data.mid ?? user?.id ?? '';
+        const mid = /^\d+$/.test(String(rawMid).trim()) ? String(rawMid).trim() : '';
+
+        const avatarData = getUserAvatarData(user, data.username, mid || data.mid, CONFIG.AVATAR_SIZE_TIP_FETCH);
+        const profileUrl = mid ? '/?act=Profile&MID=' + mid : '#';
+        const messageUrl = mid
+            ? CONFIG.MESSAGE_URL_BASE + mid + '&c=' + encodeURIComponent(CONFIG.MESSAGE_FORUM_ID)
+            : '';
+
+        let avatarHtml = '';
+        if (avatarData.type === 'img') {
+            avatarHtml = '<img class="tip-avatar-img" src="' + escapeHtml(avatarData.url) + '" alt="" width="' + CONFIG.AVATAR_SIZE_TIP + '" height="' + CONFIG.AVATAR_SIZE_TIP + '" loading="lazy">';
+        } else {
+            avatarHtml = '<div class="tip-avatar-initial" style="background-color:#' + escapeHtml(avatarData.bgColor) + '">' + escapeHtml(avatarData.initial) + '</div>';
+        }
+
+        let groupName = data.groupText || user?.group?.name || 'Member';
+        const isFounder = user?.group && ((user.group.class?.includes('founder')) || (user.group.bodyclass?.includes('founder')));
+        if (isFounder) groupName = 'Founder';
+
+        const postCount = user?.messages ?? data.postCount ?? 0;
+        const reputation = user?.reputation ?? data.reputation ?? 0;
+
+        let joinDate = 'Unknown';
+        if (user?.registration) {
+            joinDate = new Date(user.registration).toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+        } else if (data.joinDate) {
+            joinDate = data.joinDate;
+        }
+
+        const isOnline = (user?.status === 'online') || data.isOnline;
+        const groupClass = 'group-' + sanitizeGroupName(groupName);
+
+        const messageBtnHtml = (!isGuest() && messageUrl)
+            ? '<a class="tip-profile-action" data-tooltip-action="message" href="' + escapeHtml(messageUrl) + '" rel="nofollow"><i class="fa-regular fa-envelope" aria-hidden="true"></i> Message</a>'
+            : '';
+
+        return '<div class="tip-profile ' + groupClass + '">' +
+            '<div class="tip-profile-header">' +
+                '<div class="tip-profile-avatar">' + avatarHtml + '</div>' +
+                '<div class="tip-profile-names">' +
+                    '<a class="tip-profile-username" href="' + escapeHtml(profileUrl) + '">' + escapeHtml(data.username) + '</a>' +
+                    '<span class="tip-profile-group">' + escapeHtml(groupName) + '</span>' +
+                '</div>' +
+                '<span class="tip-profile-status ' + (isOnline ? 'online' : 'offline') + '"></span>' +
+            '</div>' +
+            '<div class="tip-profile-stats">' +
+                '<div class="tip-profile-stat"><i class="fa-regular fa-message"></i><span class="tip-profile-stat-value">' + formatNumber(postCount) + '</span><span class="tip-profile-stat-label">posts</span></div>' +
+                '<div class="tip-profile-stat"><i class="fa-regular fa-thumbs-up"></i><span class="tip-profile-stat-value">' + formatNumber(reputation) + '</span><span class="tip-profile-stat-label">rep</span></div>' +
+                '<div class="tip-profile-stat"><i class="fa-regular fa-user-plus"></i><span class="tip-profile-stat-value">' + escapeHtml(joinDate) + '</span><span class="tip-profile-stat-label">joined</span></div>' +
+            '</div>' +
+            '<div class="tip-profile-footer">' +
+                messageBtnHtml +
+                '<a class="tip-profile-link" href="' + escapeHtml(profileUrl) + '">View Profile <i class="fa-regular fa-angle-right"></i></a>' +
+            '</div>' +
+        '</div>';
+    }
+
+    function attachProfileTip(element, data) {
+        if (!element || !data) return;
+        const hovercardHtml = buildProfileHovercardHtml(data);
+        const fallback = 'View profile of ' + (data.username || 'this user');
+        applyTip(element, hovercardHtml || fallback, {
+            placement: 'right-start',
+            interactive: true,
+            maxWidth: 300,
+            delay: [250, 80],
+            hideOnClick: false
+        });
+    }
+
     function attachBoardProfileTip(el, user, username, mid) {
         if (!el || !username || !mid) return;
 
-        var tipData = {
+        const tipData = {
             mid:        String(mid),
             username:   username,
             apiUser:    user || null,
@@ -457,29 +619,14 @@ function placeholderColorFor(key) {
             isOnline:   !!(user && user.status === 'online')
         };
 
-        // Guests don't get hovercards — applyTip falls back to a title-only
-        // tooltip. Leave any existing title alone in that case; only strip
-        // it when we know tippy is going to take over, otherwise we'd lose
-        // the native tooltip and gain nothing.
-        var isGuest = document.body.classList.contains('guest');
-
-        var attempts = 0;
-        function tryAttach() {
-            var PM = window.ForumPostsModule;
-            if (PM && typeof PM.attachProfileTip === 'function') {
-                if (!isGuest && el.hasAttribute('title')) el.removeAttribute('title');
-                PM.attachProfileTip(el, tipData);
-                return;
-            }
-            if (++attempts < 25) setTimeout(tryAttach, 200);
+        // Leave existing native title alone for guests; strip for logged-in
+        // users so tippy's hovercard replaces it without a double tooltip.
+        if (!isGuest() && el.hasAttribute('title')) {
+            el.removeAttribute('title');
         }
-        tryAttach();
+        attachProfileTip(el, tipData);
     }
 
-    // Walk every user-bearing element in a freshly-rendered boards container
-    // and attach the profile hovercard. Scoped to the container so it can be
-    // called once per convert* function without touching unrelated markup
-    // already on the page.
     // Walk every user-bearing element in a freshly-rendered boards container
     // and attach the profile hovercard. Scoped to the container so it can be
     // called once per convert* function without touching unrelated markup
@@ -549,15 +696,6 @@ function placeholderColorFor(key) {
             var mid = extractMidFromUrl(el.getAttribute('href') || '');
             if (!mid) return;
             var username = (el.getAttribute('title') || '').trim();
-            if (!username) return;
-            attachBoardProfileTip(el, userDataCache.get(mid), username, mid);
-        });
-
-        // Stats section: newest member link inside .stats-grid.
-        container.querySelectorAll('.stats-grid a[href*="MID="]').forEach(function (el) {
-            var mid = extractMidFromUrl(el.getAttribute('href') || '');
-            if (!mid) return;
-            var username = el.textContent.trim();
             if (!username) return;
             attachBoardProfileTip(el, userDataCache.get(mid), username, mid);
         });
@@ -1553,6 +1691,10 @@ function placeholderColorFor(key) {
 
             const membersContainer = getOrCreateContainer(CONFIG.GROUP_MEMBERS_CONTAINER_ID);
             if (membersContainer) {
+                const groupRows = groupWrapper.querySelectorAll('ol.big_list > li');
+                if (groupRows.length > 0) {
+                    await fetchAllRelevantUsersByMidList(extractMidsFromElements(Array.from(groupRows), '.nick a'));
+                }
                 const membersHtml = buildModernGroupMembers(groupWrapper);
                 membersContainer.innerHTML = membersHtml;
                 attachProfileTipsToCards(membersContainer);
@@ -2729,15 +2871,11 @@ function extractBlogThumbnailFallback(topicId) {
                 }
             }
 
-            var usersToFetch = onlineData.users.slice();
-            if (statsData.newestMember && statsData.newestMember.mid) {
-                usersToFetch.push({ mid: String(statsData.newestMember.mid) });
-            }
-            await fetchOnlineUsers(usersToFetch);
+            await fetchAllRelevantUsersByMidList(onlineData.users.map(function (u) { return u.mid; }));
 
             var modernHtml = buildModernStats(onlineData, statsData);
             container.innerHTML = modernHtml || '';
-            applyEmojiNow(container);
+        applyEmojiNow(container);
             attachProfileTipsToCards(container);
 
             setTimeout(function () {
@@ -2878,6 +3016,7 @@ function extractBlogThumbnailFallback(topicId) {
 
     return {
         initialize: initialize,
+        attachProfileTip: attachProfileTip,
         refresh: async function () {
             userDataCache.clear();
             await initialize();
