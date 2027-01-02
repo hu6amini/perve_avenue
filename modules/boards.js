@@ -480,6 +480,10 @@ function placeholderColorFor(key) {
     // and attach the profile hovercard. Scoped to the container so it can be
     // called once per convert* function without touching unrelated markup
     // already on the page.
+    // Walk every user-bearing element in a freshly-rendered boards container
+    // and attach the profile hovercard. Scoped to the container so it can be
+    // called once per convert* function without touching unrelated markup
+    // already on the page.
     function attachProfileTipsToCards(container) {
         if (!container) return;
 
@@ -545,6 +549,15 @@ function placeholderColorFor(key) {
             var mid = extractMidFromUrl(el.getAttribute('href') || '');
             if (!mid) return;
             var username = (el.getAttribute('title') || '').trim();
+            if (!username) return;
+            attachBoardProfileTip(el, userDataCache.get(mid), username, mid);
+        });
+
+        // Stats section: newest member link inside .stats-grid.
+        container.querySelectorAll('.stats-grid a[href*="MID="]').forEach(function (el) {
+            var mid = extractMidFromUrl(el.getAttribute('href') || '');
+            if (!mid) return;
+            var username = el.textContent.trim();
             if (!username) return;
             attachBoardProfileTip(el, userDataCache.get(mid), username, mid);
         });
@@ -2716,11 +2729,15 @@ function extractBlogThumbnailFallback(topicId) {
                 }
             }
 
-            await fetchAllRelevantUsersByMidList(onlineData.users.map(function (u) { return u.mid; }));
+            var usersToFetch = onlineData.users.slice();
+            if (statsData.newestMember && statsData.newestMember.mid) {
+                usersToFetch.push({ mid: String(statsData.newestMember.mid) });
+            }
+            await fetchOnlineUsers(usersToFetch);
 
             var modernHtml = buildModernStats(onlineData, statsData);
             container.innerHTML = modernHtml || '';
-        applyEmojiNow(container);
+            applyEmojiNow(container);
             attachProfileTipsToCards(container);
 
             setTimeout(function () {
