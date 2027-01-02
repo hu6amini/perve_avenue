@@ -46,7 +46,6 @@ const ForumBoardsModule = (function () {
         GROUP_INFO_SELECTOR: 'div.group .list',
         GROUP_INFO_CONTAINER_ID: 'modern-group-info',
         GROUP_MEMBERS_CONTAINER_ID: 'modern-group-members',
-        GROUP_MEMBERS_ROW_SELECTOR: 'div.group .skin_tbl:last-of-type ol.big_list > li',
 
         // Shared
         WRAPPER_ID: 'modern-forum-wrapper',
@@ -353,9 +352,6 @@ function placeholderColorFor(key) {
         }
     }
 
-    async function fetchUserData(mid) {
-        return fetchUserDataWithTimeout(mid);
-    }
 
     function getColorFromNickname(nickname, userId) {
         let hash = 0;
@@ -1499,7 +1495,7 @@ function placeholderColorFor(key) {
             }
             const columnMapping = titleDiv ? getGroupColumnMapping(titleDiv) : null;
 
-            await fetchMemberUsers(Array.from(rows));
+            await fetchAllRelevantUsersByMidList(extractMidsFromElements(Array.from(rows), '.nick a'));
 
             let html = '<section class="member-list-section">' +
                 '<header class="member-list-header">' +
@@ -1691,87 +1687,15 @@ function placeholderColorFor(key) {
         return results;
     }
 
-    async function fetchAllRelevantUsers(boardRows, topicRows) {
-        const mids = new Set();
-        boardRows.forEach(function (row) {
-            const whoLink = row.querySelector('.zz .who a');
-            if (whoLink) {
-                const mid = extractMidFromUrl(whoLink.getAttribute('href'));
-                if (mid) mids.add(mid);
-            }
+    function extractMidsFromElements(elements, linkSelector) {
+        const mids = [];
+        elements.forEach(function (el) {
+            const link = el.querySelector(linkSelector);
+            if (!link) return;
+            const mid = extractMidFromUrl(link.getAttribute('href'));
+            if (mid) mids.push(mid);
         });
-        topicRows.forEach(function (row) {
-            const whoLink = row.querySelector('.zz .who a');
-            if (whoLink) {
-                const mid = extractMidFromUrl(whoLink.getAttribute('href'));
-                if (mid) mids.add(mid);
-            }
-        });
-        const midsArray = Array.from(mids);
-        if (midsArray.length === 0) return;
-        try {
-            await mapWithConcurrencyLimit(midsArray, async function (mid) {
-                await fetchUserDataWithTimeout(mid);
-            });
-        } catch (e) {
-            console.warn('[BoardsModule] User data fetch failed, using initials only');
-        }
-    }
-
-    async function fetchLatestPostAuthors(latestPostElements) {
-        const mids = new Set();
-        latestPostElements.forEach(function (div) {
-            const whoLink = div.querySelector('.who a');
-            if (whoLink) {
-                const mid = extractMidFromUrl(whoLink.getAttribute('href'));
-                if (mid) mids.add(mid);
-            }
-        });
-        const midsArray = Array.from(mids);
-        if (midsArray.length === 0) return;
-        try {
-            await mapWithConcurrencyLimit(midsArray, async function (mid) {
-                await fetchUserDataWithTimeout(mid);
-            });
-        } catch (e) {
-            console.warn('[BoardsModule] Latest post author fetch failed');
-        }
-    }
-
-    async function fetchOnlineUsers(onlineUsers) {
-        const mids = new Set();
-        onlineUsers.forEach(function (u) {
-            if (u.mid) mids.add(u.mid);
-        });
-        const midsArray = Array.from(mids);
-        if (midsArray.length === 0) return;
-        try {
-            await mapWithConcurrencyLimit(midsArray, async function (mid) {
-                await fetchUserDataWithTimeout(mid);
-            });
-        } catch (e) {
-            console.warn('[BoardsModule] Online user fetch failed');
-        }
-    }
-
-    async function fetchMemberUsers(memberRows) {
-        const mids = new Set();
-        memberRows.forEach(function (row) {
-            const nickLink = row.querySelector('.nick a');
-            if (nickLink) {
-                const mid = extractMidFromUrl(nickLink.getAttribute('href'));
-                if (mid) mids.add(mid);
-            }
-        });
-        const midsArray = Array.from(mids);
-        if (midsArray.length === 0) return;
-        try {
-            await mapWithConcurrencyLimit(midsArray, async function (mid) {
-                await fetchUserDataWithTimeout(mid);
-            });
-        } catch (e) {
-            console.warn('[BoardsModule] Member user fetch failed');
-        }
+        return mids;
     }
 
     // =========================================================================
@@ -1852,7 +1776,10 @@ function placeholderColorFor(key) {
     // =========================================================================
     // COLLAPSIBLE CATEGORY TOGGLE
     // =========================================================================
+    let categoryToggleAttached = false;
     function attachCategoryToggleEvents() {
+        if (categoryToggleAttached) return;
+        categoryToggleAttached = true;
         document.addEventListener('click', function (e) {
             const btn = e.target.closest('.category-toggle-btn');
             if (!btn) return;
@@ -1922,7 +1849,7 @@ function placeholderColorFor(key) {
             rows.forEach(function (row) { allForumRows.push(row); });
         });
 
-        await fetchAllRelevantUsers(allForumRows, []);
+        await fetchAllRelevantUsersByMidList(extractMidsFromElements(allForumRows, '.zz .who a'));
 
         const modernHtml = buildModernBoardList(categories);
         container.innerHTML = modernHtml || '';
@@ -2179,7 +2106,8 @@ function extractBlogThumbnailFallback(topicId) {
     return unwrapWeservUrl(normalized);
 }
    
-    async function fetchSectionFromApi(forumId, st) {
+    async function fetchForumSectionApi(forumId, st, options) {
+        const isBlog = Boolean(options && options.isBlog);
         const controller = new AbortController();
         const timer = setTimeout(function () { controller.abort(); }, CONFIG.API_TIMEOUT);
         try {
@@ -2199,43 +2127,18 @@ function extractBlogThumbnailFallback(topicId) {
                 if (!r.ok) return null;
                 data = await r.json();
             }
+            if (isBlog) {
+                try { if (globalThis.ForumApiCache) globalThis.ForumApiCache.set(url, data); } catch (e) {}
+                const list = Array.isArray(data && data.articles)
+                    ? data.articles
+                    : (Array.isArray(data && data.threads) ? data.threads : null);
+                if (!list || list.length === 0) return null;
+                return Object.assign({}, data, { articles: list });
+            }
             if (!data || !Array.isArray(data.threads) || data.threads.length === 0) return null;
             return data;
         } catch (e) {
-            console.warn('[BoardsModule] Section API fetch failed:', e);
-            return null;
-        } finally {
-            clearTimeout(timer);
-        }
-    }
-
-   async function fetchBlogSectionFromApi(forumId, st) {
-        const controller = new AbortController();
-        const timer = setTimeout(function () { controller.abort(); }, CONFIG.API_TIMEOUT);
-        try {
-            const stNum = st ? parseInt(st, 10) : 0;
-            const url = '/api.php?f=' + encodeURIComponent(forumId) +
-                (stNum > 0 ? '&st=' + stNum : '');
-            const prefetched = globalThis.ForumApiPrefetch
-                ? globalThis.ForumApiPrefetch.start(url) : null;
-            let data = prefetched ? await prefetched : null;
-            if (!data) {
-                const r = await fetch(url, {
-                    credentials: 'same-origin',
-                    cache: 'no-store',
-                    signal: controller.signal
-                });
-                if (!r.ok) return null;
-                data = await r.json();
-            }
-            try { if (globalThis.ForumApiCache) globalThis.ForumApiCache.set(url, data); } catch (e) {}
-            const list = Array.isArray(data && data.articles)
-                ? data.articles
-                : (Array.isArray(data && data.threads) ? data.threads : null);
-            if (!list || list.length === 0) return null;
-            return Object.assign({}, data, { articles: list });
-        } catch (e) {
-            console.warn('[BoardsModule] Blog API fetch failed:', e);
+            console.warn('[BoardsModule] ' + (isBlog ? 'Blog' : 'Section') + ' API fetch failed:', e);
             return null;
         } finally {
             clearTimeout(timer);
@@ -2252,7 +2155,7 @@ function extractBlogThumbnailFallback(topicId) {
             return tpl.content.querySelector('img');
         }
         let img = findImg(desc);
-        if (!img) img = findImg(_decodeEntities(desc));
+        if (!img) img = findImg(decodeHtmlEntities(desc));
         if (!img) return null;
         let url = img.getAttribute('data-original') || img.getAttribute('src') || '';
         if (url.indexOf('//') === 0) url = 'https:' + url;
@@ -2267,16 +2170,16 @@ function extractBlogThumbnailFallback(topicId) {
         const id = String(thread.id);
         const row = rowById.get(id) || null;
 
-        const title = _decodeEntities(String(thread.title || '')) || 'Unknown Topic';
+        const title = decodeHtmlEntities(String(thread.title || '')) || 'Unknown Topic';
         const topicUrl = '/?t=' + id;
         const pages = parseInt(stats.pages, 10) || 1;
 
         const lastDate = last.date ? new Date(last.date) : null;
         const hasLastDate = lastDate && !isNaN(lastDate.getTime());
 
-        const starterName = _decodeEntities(String(start.name || ''));
+        const starterName = decodeHtmlEntities(String(start.name || ''));
         const starterMid = start.id ? String(start.id) : null;
-        const lastPosterName = _decodeEntities(String(last.name || '')) || starterName;
+        const lastPosterName = decodeHtmlEntities(String(last.name || '')) || starterName;
         const lastPosterMid = last.id ? String(last.id) : starterMid;
 
         let statusIconClass = 'fa-regular fa-folder';
@@ -2315,7 +2218,7 @@ function extractBlogThumbnailFallback(topicId) {
         const st = params.get('st');
         if (st && !/^\d+$/.test(st)) return null;
 
-        const section = await fetchSectionFromApi(forumId, st);
+        const section = await fetchForumSectionApi(forumId, st);
         if (!section) return null;
 
         const rowById = new Map();
@@ -2329,7 +2232,7 @@ function extractBlogThumbnailFallback(topicId) {
         await fetchAllRelevantUsersByMidList(topics.map(function (t) { return t.lastPosterMid; }));
 
         const sectionName = section.info && section.info.name
-            ? _decodeEntities(String(section.info.name)) : 'Forum';
+            ? decodeHtmlEntities(String(section.info.name)) : 'Forum';
 
         var html =
             '<section class="topic-list-section">' +
@@ -2346,120 +2249,6 @@ function extractBlogThumbnailFallback(topicId) {
         applyEmojiNow(container);
         attachProfileTipsToCards(container);
         return { count: topics.length };
-    }
-
-   function normalizeBlogArticle(item) {
-        if (!item || typeof item !== 'object') return item;
-        const info = item.info || {};
-        const stats = info.stats || {};
-        const start = info.start || {};
-        const last = info.last || {};
-
-        return {
-            id: item.id != null ? item.id : item.article_id,
-            title: item.title || item.name || '',
-            desc: item.desc || item.thumbnail || item.image || '',
-            info: {
-                status: info.status || item.status || '',
-                pinned: info.pinned != null ? info.pinned : !!item.pinned,
-                stats: {
-                    replies: stats.replies != null ? stats.replies : (item.replies || item.comments || 0),
-                    views: stats.views != null ? stats.views : (item.views || 0),
-                    pages: stats.pages != null ? stats.pages : (item.pages || 1)
-                },
-                start: {
-                    id: start.id != null ? start.id : (item.author_id || item.mid || null),
-                    name: start.name || item.author || item.author_name || '',
-                    date: start.date || item.date || item.created_at || ''
-                },
-                last: {
-                    id: last.id != null ? last.id : (start.id != null ? start.id : (item.author_id || item.mid || null)),
-                    name: last.name || start.name || item.author || item.author_name || '',
-                    date: last.date || item.last_date || start.date || item.date || item.created_at || ''
-                }
-            }
-        };
-    }
-
-    async function convertBlogArticlesViaApi(container) {
-        const params = new URLSearchParams(window.location.search);
-        const forumId = params.get('f');
-        if (!forumId || !/^\d+$/.test(forumId)) return null;
-        const st = params.get('st');
-        if (st && !/^\d+$/.test(st)) return null;
-
-        const section = await fetchBlogSectionFromApi(forumId, st);
-        const rawItems = section && (Array.isArray(section.articles) ? section.articles : section.threads);
-        if (!rawItems || !rawItems.length) return null;
-
-        const metaById = extractBlogArticleMetaMap();
-        const rowById = new Map();
-        metaById.forEach(function (meta, id) {
-            rowById.set(id, {
-                classList: { contains: function (c) { return c === 'on' && meta.isUnread; } },
-                querySelector: function () { return { className: meta.statusIconClass }; }
-            });
-        });
-
-        const topics = rawItems.map(function (item) {
-            const data = buildTopicDataFromApi(normalizeBlogArticle(item), rowById);
-            if (!data.thumbnailUrl) {
-                data.thumbnailUrl = extractBlogThumbnailFallback(data.topicId);
-            }
-            return data;
-        });
-
-        await fetchAllRelevantUsersByMidList(topics.map(function (t) { return t.lastPosterMid; }));
-
-        const sectionName = (section.info && section.info.name)
-            ? _decodeEntities(String(section.info.name)) : 'Blog';
-
-        container.innerHTML =
-            '<section class="topic-list-section blog-list-section">' +
-                '<header class="topic-list-header">' +
-                    '<h2 class="topic-list-title">' + escapeHtml(sectionName) + '</h2>' +
-                '</header>' +
-                '<div class="modern-cards-grid">' +
-                    topics.map(function (data, index) {
-                        return generateTopicCard(data, placeholderColorFor(data.topicId || index));
-                    }).join('') +
-                '</div>' +
-            '</section>';
-
-        applyEmojiNow(container);
-        attachProfileTipsToCards(container);
-        return { count: topics.length };
-    }function normalizeBlogArticle(item) {
-        if (!item || typeof item !== 'object') return item;
-        const info = item.info || {};
-        const stats = info.stats || {};
-        const start = info.start || {};
-        const last = info.last || {};
-
-        return {
-            id: item.id != null ? item.id : item.article_id,
-            title: item.title || item.name || '',
-            desc: item.desc || item.thumbnail || item.image || '',
-            info: {
-                status: info.status || item.status || '',
-                pinned: info.pinned != null ? info.pinned : !!item.pinned,
-                stats: {
-                    replies: stats.replies != null ? stats.replies : (item.replies || item.comments || 0),
-                    views: stats.views != null ? stats.views : (item.views || 0),
-                    pages: stats.pages != null ? stats.pages : (item.pages || 1)
-                },
-                start: {
-                    id: start.id != null ? start.id : (item.author_id || item.mid || null),
-                    name: start.name || item.author || item.author_name || '',
-                    date: start.date || item.date || item.created_at || ''
-                },
-                last: {
-                    id: last.id != null ? last.id : (start.id != null ? start.id : (item.author_id || item.mid || null)),
-                    name: last.name || start.name || item.author || item.author_name || '',
-                    date: last.date || item.last_date || start.date || item.date || item.created_at || ''
-                }
-            }
-        };
     }
 
     function normalizeBlogArticle(item) {
@@ -2502,7 +2291,7 @@ function extractBlogThumbnailFallback(topicId) {
         const st = params.get('st');
         if (st && !/^\d+$/.test(st)) return null;
 
-        const section = await fetchBlogSectionFromApi(forumId, st);
+        const section = await fetchForumSectionApi(forumId, st, { isBlog: true });
         const rawItems = section && (Array.isArray(section.articles) ? section.articles : section.threads);
         if (!rawItems || !rawItems.length) return null;
 
@@ -2526,7 +2315,7 @@ function extractBlogThumbnailFallback(topicId) {
         await fetchAllRelevantUsersByMidList(topics.map(function (t) { return t.lastPosterMid; }));
 
         const sectionName = (section.info && section.info.name)
-            ? _decodeEntities(String(section.info.name)) : 'Blog';
+            ? decodeHtmlEntities(String(section.info.name)) : 'Blog';
 
         container.innerHTML =
             '<section class="topic-list-section blog-list-section">' +
@@ -2544,7 +2333,7 @@ function extractBlogThumbnailFallback(topicId) {
         attachProfileTipsToCards(container);
         return { count: topics.length };
     }
-   
+
     async function convertTopics() {
         if (conversionInProgress) return;
         conversionInProgress = true;
@@ -2590,7 +2379,7 @@ function extractBlogThumbnailFallback(topicId) {
             if (!topicList) return;
             if (topicRows.length === 0) return;
 
-            await fetchAllRelevantUsers([], Array.from(topicRows));
+            await fetchAllRelevantUsersByMidList(extractMidsFromElements(Array.from(topicRows), '.zz .who a'));
 
             const modernHtml = buildModernTopicList(forumWrapper);
             container.innerHTML = modernHtml || '';
@@ -2640,7 +2429,7 @@ function extractBlogThumbnailFallback(topicId) {
 
         const limitedDivs = Array.from(allTopicDivs).slice(0, CONFIG.LATEST_POSTS_LIMIT);
 
-        await fetchLatestPostAuthors(limitedDivs);
+        await fetchAllRelevantUsersByMidList(extractMidsFromElements(limitedDivs, '.who a'));
 
         const modernHtml = buildLatestPostsList(limitedDivs);
         container.innerHTML = modernHtml || '';
@@ -2840,15 +2629,6 @@ function extractBlogThumbnailFallback(topicId) {
     function _isNum(v) {
         return v !== null && v !== '' && v !== undefined && isFinite(Number(v));
     }
-    function _fmtNum(v) {
-        return Number(v).toLocaleString('en-US');
-    }
-    function _decodeEntities(str) {
-        if (!str || typeof str !== 'string' || str.indexOf('&') === -1) return str || '';
-        var ta = document.createElement('textarea');
-        ta.innerHTML = str;
-        return ta.value;
-    }
 
     async function getStatsFromApi() {
         var idx = await fetchForumIndex();
@@ -2859,12 +2639,12 @@ function extractBlogThumbnailFallback(topicId) {
         if (!_isNum(st.members) || !_isNum(st.posts) || !_isNum(st.topics)) return null;
 
         var stats = {
-            posts: _fmtNum(st.posts),
-            topics: _fmtNum(st.topics),
-            members: _fmtNum(st.members)
+            posts: formatNumber(st.posts),
+            topics: formatNumber(st.topics),
+            members: formatNumber(st.members)
         };
-        if (_isNum(st.totalVisits)) stats.totalVisits = _fmtNum(st.totalVisits);
-        if (_isNum(st.monthVisits)) stats.monthlyVisits = _fmtNum(st.monthVisits);
+        if (_isNum(st.totalVisits)) stats.totalVisits = formatNumber(st.totalVisits);
+        if (_isNum(st.monthVisits)) stats.monthlyVisits = formatNumber(st.monthVisits);
         if (_isNum(st.topForum))    stats.topForum = st.topForum + 'º';
         // stats.topMembers is the "most users ever online" record (24 on the
         // live board, matching .usersrecord). Only the count is exposed — the
@@ -2872,7 +2652,7 @@ function extractBlogThumbnailFallback(topicId) {
         if (_isNum(st.topMembers))  stats.mostOnline = { count: String(parseInt(st.topMembers, 10)) };
         if (_isNum(st.lastMemberId) && st.lastMemberName) {
             stats.newestMember = {
-                name: _decodeEntities(String(st.lastMemberName)),
+                name: decodeHtmlEntities(String(st.lastMemberName)),
                 url: '/?act=Profile&MID=' + st.lastMemberId,
                 mid: String(st.lastMemberId)
             };
@@ -2894,7 +2674,7 @@ function extractBlogThumbnailFallback(topicId) {
                 var name = u.nickname || u.name || u.username;
                 if (id == null || !name) { ok = false; return; }
                 list.push({
-                    username: _decodeEntities(String(name)),
+                    username: decodeHtmlEntities(String(name)),
                     profileUrl: '/?act=Profile&MID=' + id,
                     mid: String(id),
                     groupClass: u.group && u.group.name ? getGroupClass(u) : 'group-member'
@@ -2936,7 +2716,7 @@ function extractBlogThumbnailFallback(topicId) {
                 }
             }
 
-            await fetchOnlineUsers(onlineData.users);
+            await fetchAllRelevantUsersByMidList(onlineData.users.map(function (u) { return u.mid; }));
 
             var modernHtml = buildModernStats(onlineData, statsData);
             container.innerHTML = modernHtml || '';
@@ -2982,22 +2762,7 @@ function extractBlogThumbnailFallback(topicId) {
             if (!legacyOnline) return;
 
             var rows = legacyOnline.querySelectorAll(CONFIG.ONLINE_ROW_SELECTOR);
-            var mids = [];
-            for (var i = 0; i < rows.length; i++) {
-                var nickLink = rows[i].querySelector('.nick a');
-                if (nickLink) {
-                    var mid = extractMidFromUrl(nickLink.getAttribute('href'));
-                    if (mid) mids.push(mid);
-                }
-            }
-
-            try {
-                await mapWithConcurrencyLimit(mids, async function (mid) {
-                    await fetchUserDataWithTimeout(mid);
-                });
-            } catch (e) {
-                console.warn('[BoardsModule] Online user fetch failed');
-            }
+            await fetchAllRelevantUsersByMidList(extractMidsFromElements(Array.from(rows), '.nick a'));
 
             var modernHtml = buildModernOnlineList(legacyOnline);
             container.innerHTML = modernHtml || '';
