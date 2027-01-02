@@ -2366,6 +2366,59 @@
 .tip-profile-link i { font-size: 0.75em; transition: transform 0.2s ease; }
 .tip-profile-link:hover i { transform: translateX(2px); }
 
+/* Compact hovercard footer layout & Message action pill */
+.tip-profile-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm, 8px);
+    text-align: left;
+}
+
+.tip-profile-footer:has(> :only-child) {
+    justify-content: flex-end;
+}
+
+.tip-profile-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm, 8px);
+    border: 1px solid color-mix(in srgb, var(--primary-color) 55%, transparent);
+    background: linear-gradient(135deg, var(--lamp), var(--primary-color));
+    color: var(--ink, #111827);
+    font-size: var(--text-xs, 12px);
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+    text-decoration: none;
+    flex-shrink: 0;
+    transition: transform 0.15s ease, filter 0.15s ease, box-shadow 0.15s ease;
+}
+
+.tip-profile-action:hover,
+.tip-profile-action:focus-visible {
+    filter: brightness(1.08);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--lamp) 35%, transparent);
+    transform: translateY(-1px);
+}
+
+.tip-profile-action:active {
+    transform: translateY(0);
+}
+
+.tip-profile-action i {
+    font-size: 11px;
+}
+
+.tip-profile-link {
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
 /* ------------------------------------------------------------
    12. LIKES / REPORT / NOTIFY MODALS
    ------------------------------------------------------------ */
